@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TerraForge: Deep Excavation</string>
+    <string name="title_terraforge">TerraForge: Deep Excavation</string>
+    <string name="character_creator_title">Character Creator</string>
+    <string name="character_creator_subtitle">Mix pieces across all 3 sprites · Custom colors</string>
+    <string name="load_world_format">Load World: %1$s</string>
+    <string name="generate_new_world">Generate New World</string>
+    <string name="blank_random_hint">Blank = Random Name &amp; 5-Digit Seed</string>
+    <string name="optional_world_name">Optional World Name</string>
+    <string name="optional_seed">Optional 5-Digit Seed</string>
+    <string name="roll_random_world_name">Roll Random World Name</string>
+    <string name="roll_random_seed">Roll Random 5-Digit Seed</string>
+    <string name="generate_and_launch">Generate &amp; Launch</string>
+    <string name="ui_scale_label">UI Scale</string>
+    <string name="reset_label">Reset</string>
+    <string name="randomize_label">Randomize</string>
+    <string name="save_and_back">Save &amp; Back</string>
+    <string name="animation_preview">Animation Preview</string>
+    <string name="preview_equipped_armor">Preview Equipped Armor</string>
+    <string name="tab_parts_pieces">Parts &amp; Pieces (10 Slots)</string>
+    <string name="tab_colors_palettes">Colors &amp; Palettes</string>
+    <string name="flip_facing">Flip facing direction</string>
+    <string name="toggle_animation">Play or pause animation</string>
+    <string name="world_loading_title">Excavating Strata &amp; Settling Basins…</string>
+    <string name="open_world_map">Open Fullscreen World Map</string>
+    <string name="zoom_in">Zoom In</string>
+    <string name="zoom_out">Zoom Out</string>
+    <string name="open_inventory_menu">Open Inventory &amp; Crafting Menu</string>
+    <string name="action_min_strike">Action: Min Strike</string>
+    <string name="action_scoop_pour">Action: Scoop/Pour</string>
+    <string name="action_build_plant">Action: Build/Plant</string>
+    <string name="tab_inventory_craft">Inventory &amp; Craft</string>
+    <string name="tab_modifiers">Modifiers</string>
+    <string name="tab_bosses_locked">Bosses (Locked)</string>
+    <string name="tab_biome_atlas">Biome Atlas</string>
+    <string name="tab_world_save">World &amp; Save</string>
+    <string name="resume_game">Resume Game</string>
+    <string name="equipped_gear">Equipped Gear</string>
+    <string name="unequip_label">Unequip</string>
+    <string name="equip_label">Equip</string>
+    <string name="inventory_quickslots_title">Inventory &amp; Quickslots (1–8)</string>
+    <string name="inventory_swap_hint">Tap two slots to swap · 64 px = 1 block</string>
+    <string name="crafting_workshop_title">Crafting Workshop</string>
+    <string name="craft_button">Craft</string>
+    <string name="reforge_title">Select Weapon, Tool, or Armor</string>
+    <string name="reforge_subtitle">Modifiers expand your weapon\'s swing-arc angle, increase per-pixel carving budget, and unlock elemental weather synergies.</string>
+    <string name="reforge_button">Reforge Modifier</string>
+    <string name="boss_locked_header">Biome, Depth &amp; Time-of-Day Enemies Active · Tiered Bosses Locked</string>
+    <string name="boss_spawning_blocked">Spawning Blocked in This Version</string>
+    <string name="biome_atlas_title">World Biome Topology &amp; Dynamic Weather Engine</string>
+    <string name="world_settings_title">World Telemetry &amp; Local Save</string>
+    <string name="save_world_now">Save World Now</string>
+    <string name="save_and_exit">Save &amp; Exit to Title</string>
+    <string name="chisel_precision_title">Chisel 2×2 Precision View</string>
+    <string name="chisel_carve">Carve</string>
+    <string name="chisel_restore">Restore</string>
+    <string name="world_map_title">World Map</string>
+    <string name="center_on_player">Center</string>
+    <string name="fit_whole_world">Fit</string>
+    <string name="close_label">Close</string>
+    <string name="store_matching">Store Matching</string>
+    <string name="take_all">Take All</string>
+</resources>

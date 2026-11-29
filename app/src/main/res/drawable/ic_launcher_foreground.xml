@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pixel-art Pickaxe & Ruby Gem Foreground -->
+    <path
+        android:fillColor="#B52B36"
+        android:pathData="M34,28h40v10h-40zM28,34h12v12h-12zM68,34h12v12h-12z" />
+    <path
+        android:fillColor="#593B25"
+        android:pathData="M50,38h8v44h-8z" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M48,26h12v12h-12z" />
+</vector>

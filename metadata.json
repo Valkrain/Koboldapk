@@ -1,0 +1,6 @@
+{
+  "name": "TerraForge: Deep Excavation",
+  "description": "A mobile-focused 2D landscape sandbox survival RPG featuring sub-tile pixel destruction, fluid physics, dynamic weather cycles, 6 procedural biomes, base building, gear modifiers, and an extensible tiered boss framework.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

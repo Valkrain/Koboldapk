@@ -1,0 +1,348 @@
+================================================================================
+SECTION 1: CORE GRID, SUB-PIXEL & WORLD GEOMETRY CONSTANTS
+================================================================================
+WORLD_WIDTH_TILES                = 420 tiles
+WORLD_HEIGHT_TILES               = 360 tiles
+TOTAL_WORLD_TILES                = 151,200 tiles (420 * 360)
+TILE_SIZE_PX                     = 16x16 world pixels per tile
+PIXELS_PER_BLOCK_SIDE            = 8 sub-pixels per side (8x8 grid per tile)
+PIXELS_PER_FULL_BLOCK            = 64 sub-pixels per tile (8 * 8)
+SUB_PIXEL_SIZE_PX                = 2x2 world pixels per sub-pixel (16 / 8)
+WORLD_WIDTH_PX                   = 6,720 world pixels (420 * 16)
+WORLD_HEIGHT_PX                  = 5,760 world pixels (360 * 16)
+MAP_EDGE_PORTAL_RESERVED_TILES   = 14 tiles at West (0..13) and East (406..419) edges
+
+Bitwise Sub-Pixel Indexing Formulas:
+- Tile Linear Index:             idx = ty * WORLD_WIDTH + tx
+- Sub-Pixel Bitmask Row Offset:  rowIdx = idx * 8 + py          (where py in 0..7)
+- Sub-Pixel Column Bitmask:      bit = 1 << px                  (where px in 0..7)
+  * In pixelRows[rowIdx]:        bit == 0 -> sub-pixel intact; bit == 1 -> sub-pixel destroyed
+  * In sandOverlayRows[rowIdx]:  bit == 1 -> free-flowing sand grain occupies missing gap
+- Cellular Fluid Sub-Pixel Index: fluidIdx = (idx << 6) | (py << 3) | px
+- Tile Fluid Fill Ratio:         fluids[idx] = activeFluidSubPixels / 64.0
+
+================================================================================
+SECTION 2: ALL SPRITE & ENTITY SIZES (IN PIXELS)
+================================================================================
+[2.1 Player Character Sprite Sheet & Collision Hitbox]
+- Master Sprite Sheet Size:      768x896 px (12 columns x 7 rows)
+- Individual Frame Cell Size:    64x128 px (4x scale of 16x32 native pixel canvas)
+- Native Pixel-Art Grid Cell:    16x32 native pixels
+- Foot Ground Baseline in Cell:  y = 124 px (feet rest at y = 123 px)
+- Player Physical Hitbox Size:   12x26 world pixels (width = 12 px, height = 26 px)
+- Archetype Vertical Joint Landmarks (in 64x128 cell, baseline y = 124):
+  * Heroic Build:                crownY=12, neckY=32, shoulderY=36, waistY=64, hipY=76
+  * Slender Build:               crownY=8,  neckY=24, shoulderY=28, waistY=60, hipY=72
+  * Chibi Build:                 crownY=20, neckY=52, shoulderY=52, waistY=72, hipY=84
+
+[2.2 Enemy Archetype Sprite & Hitbox Sizes (1:1 World-Pixel Canvas)]
+1.  meadow_slime      (Meadow Slime)       : 18x14 px | Hopper | Grasslands (Day)
+2.  night_wraith      (Night Wraith)       : 20x26 px | Flyer  | Surface (Night)
+3.  briar_beetle      (Briar Beetle)       : 20x14 px | Walker | Verdant Frontier (Day)
+4.  timber_fang       (Timber Fang)        : 26x18 px | Walker | Verdant Frontier (Night)
+5.  dune_scorpion     (Dune Scorpion)      : 24x16 px | Walker | Scorched Dunes (Day/Night)
+6.  scarab_flyer      (Scarab Flyer)       : 18x15 px | Flyer  | Scorched Dunes (Night)
+7.  cavern_bat        (Cavern Bat)         : 18x14 px | Flyer  | Shallow Underground / Crystal Grottos
+8.  granite_crawler   (Granite Crawler)    : 20x15 px | Walker | Shallow Underground
+9.  quartz_sentinel   (Quartz Sentinel)    : 22x28 px | Flyer  | Crystal Grottos
+10. spore_stalker     (Spore Stalker)      : 20x22 px | Hopper | Mycelial Abyss
+11. abyssal_floater   (Abyssal Floater)    : 20x24 px | Flyer  | Mycelial Abyss
+12. magma_imp         (Magma Imp)          : 20x22 px | Flyer  | Obsidian Underworld
+13. basalt_brute      (Basalt Brute)       : 28x28 px | Walker | Obsidian Underworld
+
+[2.3 Tiles, Flora, Furniture & Projectiles / Particles]
+- Standard Terrain Block Tile:   16x16 world px (8x8 sub-pixels of 2x2 px each)
+- Dropped Material Pixel Entity: 3x3 world px (with 1px highlight corner)
+- Combat / Weather Particle:     2.0x2.0 to 3.8x3.8 world px
+- Enemy Health Bar:              width = max(18, enemy.width) px, height = 3 px (+1px #14181F border)
+- Contact Shadow Under Entities: width = max(8, round(entity.width * (0.55 + 0.4 * shadowFactor))) px, height = 2 px
+- UI Item Icons (ItemIcon.tsx):  16x16 native SVG pixel grid rendered at 24x24 to 36x36 CSS px
+- Tree Sapling Tile:             16x16 px (single rooted tile)
+- Bush Clusters:                 2x2 tiles (32x32 px) or 3x2 tiles (48x32 px)
+- Desert Cacti:                  Saguaro = 1–3 tiles wide x 3–6 tiles tall (16..48 x 48..96 px); Barrel = 16x16 px
+- Natural Mature Trees:
+  * Small Tree:                  trunk height 4–6 tiles (64–96 px), canopy radius 2–3 tiles (80–112 px wide)
+  * Medium Tree:                 trunk height 7–10 tiles (112–160 px), canopy radius 3–4 tiles (112–144 px wide)
+  * Giant Tree:                  trunk height 11–15 tiles (176–240 px), canopy radius 5–6 tiles (176–208 px wide)
+
+================================================================================
+SECTION 3: WORLD GENERATION & BIOME FORMULAS
+================================================================================
+[3.1 Seed & Overworld Flank Parity Formula (50/50 West/East Split)]
+- Seed Range:                    10000..99999 (roll = floor(random() * 90000) + 10000)
+- Murmur3 32-bit Finalizer:
+  h = (seed | 0) ^ 0x9e3779b9
+  h = imul(h ^ (h >>> 16), 0x85ebca6b)
+  h = imul(h ^ (h >>> 13), 0xc2b2ae35)
+  h = (h ^ (h >>> 16)) >>> 0
+  desertOnWest = ((h ^ (seed | 0)) & 1) === 0
+- Overworld Biome Horizontal Partition:
+  * West Flank   (tx < 0.31 * WORLD_WIDTH = 130):  scorched_dunes if desertOnWest else verdant_frontier
+  * Center       (130 <= tx <= 289):               grasslands
+  * East Flank   (tx > 0.69 * WORLD_WIDTH = 289):  verdant_frontier if desertOnWest else scorched_dunes
+
+[3.2 Vertical Depth & Subterranean Biome Partition]
+- Base Surface Reference Y:      baseSurfaceY = floor(0.16 * WORLD_HEIGHT) = 57 tiles
+- Underground Threshold Y:       undergroundThreshold = floor(0.31 * WORLD_HEIGHT) = 111 tiles
+- Mid-Abyss Threshold Y:         midAbyssY = floor(0.56 * WORLD_HEIGHT) = 201 tiles
+- Underworld Threshold Y:        underworldThreshold = floor(0.81 * WORLD_HEIGHT) = 291 tiles
+- Lateral Cavern Split X:        splitX = WORLD_WIDTH * 0.5 + sin(ty * 0.12) * 18
+  * If ty >= 291:                                  obsidian_underworld
+  * Else if ty >= 111:
+    - If ty >= 201 OR tx >= splitX:                mycelial_abyss
+    - Else:                                        crystal_grottos
+
+[3.3 Surface Heightmap Formula]
+- Standard FBM Offset:
+  n1 = fbm2D(x * 0.032, 0, seed, 3 octaves)
+  n2 = fbm2D(x * 0.100, 10, seed + 77, 2 octaves)
+  standardOffset = (n1 - 0.5) * 22 + (n2 - 0.5) * 7
+- Desert Dune Wave Offset:
+  duneWave = sin(x * 0.048 + (seed % 31) * 0.4) * 4.4
+           + sin(x * 0.024 + 1.4) * 3.2
+           + (fbm2D(x * 0.036, 5, seed + 313, 2) - 0.5) * 3.2
+- Dune Blend Weight (14-tile transition feather):
+  duneBlend = clamp((boundaryX - x) / 14, 0, 1)
+- Final Surface Y:
+  blendedOffset = round(standardOffset * (1 - duneBlend * 0.78) + duneWave * (duneBlend * 0.9))
+  surfaceHeights[x] = clamp(baseSurfaceY + blendedOffset, 18, baseSurfaceY + 18)
+  * Spawn Plateau Flattening: for x in [centerX - 8 .. centerX + 8], surfaceHeights[x] = surfaceHeights[centerX]
+
+[3.4 Soil, Sand & Cavern Carving Thresholds]
+- Desert Loose Sand Depth:
+  rawSandDepth = 14 + round(fbm2D(x * 0.055, 3, seed + 411, 2) * 6)   (14..20 tiles deep)
+  edgeTaper = clamp((distIntoDesert + 2) / 9, 0, 1)                    (for distIntoDesert <= 7)
+  localSandDepth = max(4, round(rawSandDepth * (0.35 + 0.65 * edgeTaper)))
+- Grasslands Loam Dirt Depth:
+  grasslandsDirtDepth = 14 + round(fbm2D(x * 0.06, 7, seed + 517, 2) * 4) (14..18 tiles deep)
+- Verdant Frontier Dirt Depth:   7 tiles
+- Mycelial Abyss Fungal Soil:    fbm2D(x * 0.12, y * 0.12, seed + 303, 2) > 0.42 -> FUNGAL_SOIL else STONE
+- Obsidian Underworld Composition: fbm2D(x * 0.14, y * 0.14, seed + 505, 2) > 0.68 -> OBSIDIAN else BASALT
+
+[3.5 Tree Sapling Growth Formula]
+- Growth Check Interval:         Every 4.0 in-game hours (240 in-game minutes)
+- Growth Probability per Check:  25% chance (Math.random() < 0.25)
+- Size Class Roll on Maturity:   Small = 30%, Medium = 50%, Giant = 20%
+- Headroom Requirement:          Clear sky/canopy space above sapling matching rolled size class (falls back to smaller class if obstructed)
+
+================================================================================
+SECTION 4: DYNAMIC ROOM BACKGROUND WALLS & ENCLOSURE MECHANICS
+================================================================================
+- Flood-Fill Max Room Size:      MAX_ROOM_INTERIOR_TILES = 1,800 tiles
+- Room Boundary Definition:      Any solid block (BLOCK_REGISTRY[bId].solid === true) OR BlockId.DOOR
+- Interior Props (Non-Boundary): Platforms, Tables, Chairs, Beds, Chests, Workstations, Torches, Saplings
+- Valid Enclosed Room Criteria:
+  1. Flood-fill from tile (tx, ty) does not exceed 1,800 tiles.
+  2. Flood-fill never leaks to map border or open sky above surfaceHeights[x].
+  3. At least 1 BlockId.DOOR exists on the room's perimeter boundary.
+- Dominant Material Voting Formula:
+  Each perimeter boundary tile casts 1 vote for its material family:
+  * Oak Wood / Plank / Door      -> DYNAMIC_OAK_WALL
+  * Birch Wood / Plank / Door    -> DYNAMIC_BIRCH_WALL
+  * Ironwood Wood / Plank / Door -> DYNAMIC_IRONWOOD_WALL
+  * Stone / Brick / Ore / Glass  -> DYNAMIC_STONE_WALL
+  * Dirt / Grass                 -> DYNAMIC_DIRT_WALL
+  * Sand / Sandstone             -> DYNAMIC_SANDSTONE_WALL
+  * Snow / Permafrost / Cryo     -> DYNAMIC_ICE_WALL
+  * Fungal Soil                  -> DYNAMIC_FUNGAL_WALL
+  * Basalt / Obsidian / Infernal -> DYNAMIC_BASALT_WALL
+- Newly Enclosed Sub-Room Rule:
+  If a newly enclosed room is partitioned inside or adjacent to an existing player room, it inherits the surrounding room's wall ID; otherwise it uses the highest-vote outline material wall ID.
+- Breach Rule:
+  When a boundary block or door is broken and breaks enclosure, all tiles in that component immediately revert to getNaturalBackgroundWallAt(world, tx, ty).
+
+================================================================================
+SECTION 5: PLAYER PHYSICS, FLUIDS, SAND & WEATHER MECHANICS
+================================================================================
+[5.1 Frame Delta Normalization]
+- Reference Frame Step:          16.6667 ms (60 FPS -> dtFactor = dtMs / 16.6667)
+
+[5.2 Player Movement & Sub-Pixel Collision Physics]
+- Gravity Acceleration:          vy = min(9.8, vy + 0.36 * dtFactor)
+  * In Water/Fluid Buoyancy:     gravity scaled by 0.45x, max fall speed clamped, swim impulse vy = -3.8
+- Horizontal Move Speed:         targetVx = moveDir * 2.55 * gearSpeedMultiplier * weatherMoveMultiplier
+- Ground & Air Acceleration:     vx += (targetVx - vx) * min(1, (onGround ? 0.28 : 0.16) * dtFactor)
+- Jump Velocity:                 vy = -6.75 (normal)
+- Automatic Sub-Pixel Step-Up:   Up to 4 sub-pixels (8 world pixels = half a tile) when moving horizontally on ground
+- Knockback & Invulnerability:
+  * Cactus Prickle:              baseDmg = 6, netDmg = max(2, 6 - floor(defense * 0.35)), i-frames = 36 frames, vx = ±3.1, vy = -2.5
+  * Enemy Contact:               netDmg = max(2, rawContactDamage - floor(defense * 0.45)), i-frames = 42 frames, vx = ±3.4, vy = -2.8
+
+[5.3 Granular Sand & Dual-Layer Sand Overlay Physics]
+- Simulation Cadence:            Every 32 ms inside active camera window
+- Standalone Sand (BlockId.SAND):
+  Each 2x2 sub-pixel grain checks directly below (px, py+1). If blocked, checks diagonal down-left (px-1, py+1) and down-right (px+1, py+1).
+- Dual-Layer Sand Overlay (sandOverlayRows):
+  When falling sand enters a non-SAND block that has carved-out missing sub-pixels (pixelRows bit == 1), the sand grain occupies sandOverlayRows[(idx << 3) + py] bit px without overwriting the host block's BlockId.
+- Host Block Destruction Promotion:
+  If a host block reaches 64/64 destroyed pixels while containing overlay sand grains, it promotes into BlockId.SAND with those exact grains intact.
+
+[5.4 Cellular Fluid & Sky-Borne Monsoon Rain Physics]
+- Fluid Types & Viscosity:
+  * FluidType.WATER (1):         flows every step, extinguishes magma into OBSIDIAN
+  * FluidType.ACID  (2):         flows every step, corrodes organic/soft sub-pixels
+  * FluidType.MAGMA (3):         high viscosity (flows every 3rd fluid tick), ignites/melts snow & ice
+- Cellular Fluid Sub-Pixel Rule:
+  For each fluid sub-pixel (px, py) from bottom-to-top:
+  1. Try move straight down to (px, py+1).
+  2. If blocked, scan horizontal run left/right along row py or down-diagonal (px±1, py+1) to equalize water surface level across adjacent tiles and through carved 2px holes.
+- Monsoon Downpour Sky-Borne Water Spawning:
+  * Only spawns in columns where getBiomeAtTile(tx, surfaceHeights[tx]) is in ['grasslands', 'verdant_frontier'].
+  * Spawns 1 physical FluidType.WATER sub-pixel at the top of the visible sky viewport and falls downward at 12–16 sub-pixels per step until striking terrain, a roof, or a puddle.
+- Natural Porous Soil Drainage & Evaporation:
+  * Water resting on natural surface GRASS, DIRT, or SAND absorbs downward / drains at shallow puddle levels (<= 14/64 sub-pixels) and evaporates under clear skies so flat ground does not flood permanently while basins and carved pits retain pools.
+
+[5.5 Biome-Restricted Weather & Shelter Haze Formula]
+- Weather Biome Restrictions:
+  * clear:                       All overworld biomes
+  * monsoon_rain:                grasslands, verdant_frontier (moveSpeedMult = 0.92, miningYieldMult = 1.15, hazeAlpha = 0.14)
+  * sandstorm:                   scorched_dunes               (moveSpeedMult = 0.82, miningYieldMult = 1.20, hazeAlpha = 0.22)
+  * blizzard:                    frostpeak_tundra, verdant_frontier (moveSpeedMult = 0.78, miningYieldMult = 1.15, hazeAlpha = 0.24)
+  * ashfall:                     grasslands, scorched_dunes   (moveSpeedMult = 0.90, miningYieldMult = 1.25, hazeAlpha = 0.18)
+- Shelter Haze Exposure Interpolation:
+  Target exposure = 1.0 when player is above surface, in a biome permitting active weather, below no solid roof (ty < roofY), and outside any background wall (wallId === WallId.NONE); otherwise Target = 0.0.
+  hazeExposure += (targetExposure - hazeExposure) * min(1, dtMs * 0.0045)
+
+================================================================================
+SECTION 6: MINING, TOOL POWER & COMBAT DAMAGE FORMULAS
+================================================================================
+[6.1 Mining & Sub-Pixel Carving Formula]
+- Tool Class Efficiency Multiplier:
+  * Matching preferredTool (e.g. pickaxe on stone/ore, axe on wood, shovel on dirt/sand/snow): 1.0x..1.35x
+  * Mismatched tool on hard rock/ore: 0.35x
+- Weather Vulnerability Multiplier:
+  If activeWeather === block.weatherVulnerability.weather -> multiply damage by block.weatherVulnerability.multiplier (1.3x..1.5x)
+- Sub-Pixel Damage Against Block Resistance:
+  effectivePower = toolBasePower * modifierPowerMult * toolClassMult * weatherMult
+  carvedSubPixels = clamp(round((effectivePower / max(0.4, block.pixelHp * (1 + block.materialResistance))) * 8), 1, 64)
+- Full Tile Break Threshold:
+  When destroyedPixelCounts[idx] >= 64 (or non-solid prop is struck), the block clears to BlockId.AIR and drops remaining pixel bundles.
+
+[6.2 Player Weapon Swing Damage Against Enemies]
+- Swing Arc Cone Check:
+  distToEnemy <= outerRadiusPx + max(enemy.width, enemy.height) * 0.55
+  AND |normalizeAngle(angleToEnemy - aimAngle)| <= arcHalfRadians + 0.32
+- Damage Mitigation Formula:
+  mitigatedDamage = max(1, round(rawWeaponDamage - enemyDef.defense * 0.45))
+- Enemy Knockback Formula:
+  kbScale = Math.max(0.2, 1 - enemyDef.knockbackResistance)
+  enemy.vx = knockDir * (3.2 + min(2.4, rawWeaponDamage * 0.08)) * kbScale
+  enemy.vy = -2.4 * kbScale
+  enemy.hitFlashTimerMs = 140 ms
+  enemy.invulnerableTimerMs = 180 ms
+
+================================================================================
+SECTION 7: ENEMY SPAWNING, STATS & MULTI-PHASE LOCOMOTION FORMULAS
+================================================================================
+[7.1 Global Spawning Rules & Safe-Zone Protection]
+- Max Active Enemies Global Cap: MAX_ACTIVE_ENEMIES = 5
+- Spawn Attempt Interval:        ENEMY_SPAWN_INTERVAL_MS = 12,000 ms (12 seconds)
+- Spawn Distance Ring from Player: MIN_SPAWN_DIST_TILES = 16 tiles (256 px) to MAX_SPAWN_DIST_TILES = 32 tiles (512 px), strictly off-screen (2-tile margin outside camera viewport)
+- Despawn Distance Threshold:    DESPAWN_DIST_TILES = 48 tiles (768 px) for >= 6,000 ms (or immediately if > 62 tiles)
+- Daytime Threshold:             isDaytime = (sunBrightness >= 0.42)
+  * Nocturnal Night Wraiths despawn automatically in daytime when > 18 tiles from player.
+- Safe-Zone Exclusions (Spawn Rejected If Any True):
+  1. Tile has a dynamic room wall (wallId >= WallId.WOOD_HOUSE_WALL) or house wall.
+  2. Tile is within SAFE_SPAWN_BED_RADIUS_TILES = 18 tiles (Euclidean radius) of any placed BlockId.BED.
+  3. Tile is within 18 tiles of player's initial world spawn point (player.spawnX, player.spawnY).
+  4. Tile contains liquid (fluids[idx] > 0.08) or solid blocks in a 2x2 clearance box.
+
+[7.2 Complete Enemy Archetype Stats Table]
+ID                | Size(px) | Style  | HP  | Dmg | Def | Speed | JumpVy | KBRes | Loot Drop ID            | Drop Qty
+------------------+----------+--------+-----+-----+-----+-------+--------+-------+-------------------------+---------
+meadow_slime      | 18x14    | hopper |  32 |   7 |   1 |  1.15 |  -5.4  | 0.10  | gelatinous_core         | 1..2
+night_wraith      | 20x26    | flyer  |  46 |  12 |   2 |  1.45 |   0.0  | 0.20  | shadow_essence          | 1..2
+briar_beetle      | 20x14    | walker |  44 |  10 |   4 |  1.25 |  -4.6  | 0.30  | chitin_husk             | 1..2
+timber_fang       | 26x18    | walker |  58 |  14 |   3 |  1.75 |  -5.8  | 0.25  | chitin_husk             | 1..3
+dune_scorpion     | 24x16    | walker |  54 |  13 |   4 |  1.40 |  -4.8  | 0.30  | venom_stinger           | 1..2
+scarab_flyer      | 18x15    | flyer  |  48 |  12 |   3 |  1.60 |   0.0  | 0.15  | venom_stinger           | 1..2
+cavern_bat        | 18x14    | flyer  |  38 |  10 |   2 |  1.65 |   0.0  | 0.10  | echo_wing               | 1..2
+granite_crawler   | 20x15    | walker |  56 |  12 |   5 |  1.15 |  -5.0  | 0.40  | chitin_husk             | 1..2
+quartz_sentinel   | 22x28    | flyer  |  82 |  17 |   7 |  1.35 |   0.0  | 0.45  | resonant_geode          | 1..2
+spore_stalker     | 20x22    | hopper |  96 |  19 |   6 |  1.40 |  -5.8  | 0.35  | bioluminescent_gland    | 1..2
+abyssal_floater   | 20x24    | flyer  |  88 |  18 |   5 |  1.30 |   0.0  | 0.25  | bioluminescent_gland    | 1..3
+magma_imp         | 20x22    | flyer  | 115 |  23 |   8 |  1.65 |   0.0  | 0.35  | infernal_cinder_heart   | 1..2
+basalt_brute      | 28x28    | walker | 145 |  26 |  11 |  1.15 |  -5.2  | 0.60  | infernal_cinder_heart   | 1..3
+
+[7.3 Signature Multi-Phase Enemy Movement State Machines ('idle' -> 'windup' -> 'active' -> 'recover')]
+1. Gelatinous & Fungal Hoppers (meadow_slime, spore_stalker):
+   - Ground Friction Rule:       vx = 0 immediately whenever onGround === true (never slides along ground).
+   - Gravity:                    vy = min(9.2, vy + 0.34 * dtFactor)
+   - Alternating Jump Profile:   isHighVaultJump = ((enemy.hopCycleIndex & 1) === 1)
+   - Phase 1 ('idle' Pause):     Stationary rest between jumps for 1150..1530 ms (Meadow Slime) or 980..1300 ms (Spore Stalker).
+   - Phase 2 ('windup' Shake):
+     * Even Jump (Low/Long):     duration = 380 ms, shakeOffsetX = round(sin(phaseTimerMs * 0.13) * 1.35) px,
+                                 scaleX = 1 + 0.19 * windupRatio + ripple, scaleY = 1 - 0.18 * windupRatio - ripple
+     * Odd Jump (High/Steep):    duration = 580 ms, shakeOffsetX = round(sin(phaseTimerMs * 0.16) * 2.00) px,
+                                 scaleX = 1 + 0.31 * windupRatio + ripple, scaleY = 1 - 0.29 * windupRatio - ripple
+   - Phase 3 ('active' Ballistic Leap):
+     * Even Jump (Low/Long Arc): vy = def.jumpVy * 0.72, vx = facing * def.speed * (2.22 + random() * 0.16),
+                                 ascending stretch: scaleX = 0.87, scaleY = 1.14
+     * Odd Jump (High/Steep Arc):vy = def.jumpVy * 1.28, vx = facing * def.speed * (1.24 + random() * 0.12),
+                                 ascending stretch: scaleX = 0.76, scaleY = 1.27
+   - Phase 4 ('recover' Landing Squash):
+     * Triggered on touchdown (!wasOnGround && onGround).
+     * Even Jump Landing:        duration = 230 ms, scaleX = 1 + 0.21 * recoverRatio, scaleY = 1 - 0.19 * recoverRatio, 4 splash particles.
+     * Odd Jump Landing:         duration = 320 ms, scaleX = 1 + 0.32 * recoverRatio, scaleY = 1 - 0.28 * recoverRatio, 7 splash particles.
+     * When recover expires:     enemy.hopCycleIndex = (enemy.hopCycleIndex + 1) % 2, transition to 'idle'.
+
+2. Pouncing Lupine Predator (timber_fang):
+   - 'idle' (Stalking Prowl):    Moves at 0.85 * speed for 1050..1550 ms. When onGround and player distance is 2.0..10.5 tiles, enters 'windup'.
+   - 'windup' (Crouch Telegraph):380 ms stationary crouch (vx = 0), shakeOffsetX = ±1 px, scaleX = 1 + 0.14 * windupRatio, scaleY = 1 - 0.18 * windupRatio, rear paw dust burst.
+   - 'active' (Pounce Lunge):    540 ms leap with vx = facing * speed * 2.15, vy = -4.3, scaleX = 1.14, scaleY = 0.91.
+   - 'recover' (Landing Skid):   260 ms deceleration skid (vx *= 0.65^dtFactor), scaleX = 1 + 0.10 * recoverRatio, scaleY = 1 - 0.10 * recoverRatio.
+
+3. Heavy Tectonic Golem (basalt_brute):
+   - 'idle' (Planted Stance):    320 ms stationary (vx = 0).
+   - 'windup' (Shoulder Heave):  260 ms stationary heave (vx = 0, scaleX = 0.96, scaleY = 1 + 0.07 * windupRatio).
+   - 'active' (Heavy Stride):    380 ms surge at vx = facing * speed * 1.55.
+   - 'recover' (Seismic Stomp):  300 ms planted stomp (vx = 0, scaleX = 1 + 0.09 * recoverRatio, scaleY = 1 - 0.08 * recoverRatio) + 6 basalt/ember spark particles.
+
+4. Chitin & Carapace Skitterers (briar_beetle, dune_scorpion, granite_crawler):
+   - 'idle' (Alert Pause):       280..450 ms stationary pause (vx = 0, legs planted still).
+   - 'windup' (Strike Coil):     220 ms shudder when within 4.8 tiles of player (vx = 0, shakeOffsetX = ±1 px, scaleX = 1.09, scaleY = 0.90).
+   - 'active' (Skitter Burst):   460..720 ms rapid multi-legged dash at 1.42x..1.65x speed (leg animation frequency = animPhase * 6.5).
+
+5. Distinct Flyer Families:
+   - abyssal_floater (Medusa Jet Pulse):
+     * 'windup' (460 ms):        Contracts bell (scaleX = 1 - 0.13 * windupRatio, scaleY = 1 + 0.13 * windupRatio) while drifting slowly.
+     * 'active' (540 ms):        Fires directional jet pulse (vx = dirX * speed * 1.75, vy = dirY * speed * 1.55 - 0.65, scaleX = 1.13, scaleY = 0.89) + 4 bioluminescent spore particles.
+     * 'idle'   (420 ms):        Coasts with damping (vx *= 0.92^dtFactor).
+   - cavern_bat & scarab_flyer (Flutter & Swoop Dive):
+     * 'idle'   (850..1250 ms):  Hovers 28 px above player center with erratic sine flutter (sin(animPhase * 2.6) * 0.95).
+     * 'windup' (260 ms):        Wing-tuck hover telegraph (vy = -0.35, shakeOffsetX = ±1 px) when within 9.5 tiles.
+     * 'active' (460 ms):        Diagonal swoop dive toward player at 1.75x speed.
+     * 'recover'(320 ms):        Pull-up climb (vy -> -1.1).
+   - night_wraith, quartz_sentinel, magma_imp (Phase-Glide & Charged Linear Dart):
+     * 'idle'   (950..1400 ms):  Smooth sine wave glide (sin(animPhase * 1.35) * 0.55) at 0.85x speed.
+     * 'windup' (360 ms):        Stationary charge vibration (shakeOffsetX = ±1.1 px, orbiting shards pull inward 1 px on Quartz Sentinel) + 3 glowing motes when within 11 tiles.
+     * 'active' (420 ms):        Focused linear dart at 1.85x speed (scaleX = 1.08, scaleY = 0.93).
+
+================================================================================
+SECTION 8: CHARACTER & ENEMY ANIMATION SPECIFICATIONS
+================================================================================
+[8.1 Player Character 60-Frame Animation Rows]
+Row 0 | idle       :  8 frames @  7 FPS (loop = true)
+Row 1 | walk       : 12 frames @ 14 FPS (loop = true)
+Row 2 | slash      :  8 frames @ 18 FPS (loop = false)
+Row 3 | jump       :  8 frames @ 12 FPS (loop = false)
+Row 4 | crouch     :  8 frames @  7 FPS (loop = true)
+Row 5 | dash       :  8 frames @ 16 FPS (loop = true)
+Row 6 | hit_defeat :  8 frames @ 11 FPS (loop = false)
+
+[8.2 18-Slot Indexed Grayscale LUT Color Mapping]
+- Fur / Skin Ramp (4 stops):     LUT 12 (Outline), LUT 24 (Dark), LUT 36 (Mid), LUT 48 (Light)
+- Cloth / Cloak Ramp (4 stops):  LUT 60 (Outline), LUT 72 (Dark), LUT 84 (Mid), LUT 96 (Light)
+- Armor / Metal Ramp (4 stops):  LUT 108 (Outline), LUT 120 (Dark), LUT 132 (Mid), LUT 144 (Light)
+- Accents & FX Slots:            LUT 168 (Cream claw/horn/fang), LUT 180 (Gold clasp/trim),
+                                 LUT 192 (FX core glow), LUT 204 (FX mid glow),
+                                 LUT 216 (Pure white sclera/specular), LUT 228 (FX outer spark)
+
+[8.3 Enemy Pixel-Art Shading & Visual Effect Standards]
+- Universal Outer Silhouette:    1px border in #14181F (OUTLINE)
+- 4-Stop Shading Ramp per Enemy: darkColor (deep shadow) -> secondaryColor (mid-tone) -> primaryColor (lit surface) -> accentColor (rim/biomarker)
+- Teeth / Claws / Horns / Bone:  #FEF3C7 (CREAM)
+- Eye & Gem Specular Pinpoint:   1x1 px in #FFFDF7 (SPECULAR)
+- Hit-Flash Override Palette:    dark=#F59E0B, mid=#FDE68A, light=#FFFDF7, accent=#FFFFFF for 140 ms on damage
+- Grounded Contact Shadow Ray:   Projects downward in 2px sub-pixel steps up to 3.5 tiles (56 px);
+                                 shadowFactor = max(0, 1 - distAboveGround / 56), outer alpha = 0.34 * shadowFactor, inner alpha = 0.22 * shadowFactor.
