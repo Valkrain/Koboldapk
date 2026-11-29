@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -168,10 +169,12 @@ fun TitleMenuScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             contentAlignment = Alignment.Center
         ) {
+            val menuScale = (uiScalePercent / 100f).coerceIn(0.75f, 1.25f)
             Surface(
                 modifier = Modifier
                     .widthIn(max = 460.dp)
                     .fillMaxWidth()
+                    .graphicsLayer(scaleX = menuScale, scaleY = menuScale)
                     .verticalScroll(rememberScrollState()),
                 shape = RoundedCornerShape(16.dp),
                 color = TerraForgeColors.ParchmentSurface.copy(alpha = 0.94f),
@@ -522,57 +525,6 @@ fun TitleMenuScreen(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-fun WorldLoadingScreen(
-    worldName: String,
-    worldSeed: Int,
-    progress: Float
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(TerraForgeColors.InkPrimary)
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            modifier = Modifier
-                .widthIn(max = 420.dp)
-                .fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            color = TerraForgeColors.ParchmentSurface,
-            border = BorderStroke(2.dp, TerraForgeColors.LeatherBorder)
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = worldName,
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = TerraForgeColors.InkPrimary
-                )
-                Text(
-                    text = "Seed #$worldSeed · ${stringResource(R.string.world_loading_title)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TerraForgeColors.InkSecondary,
-                    textAlign = TextAlign.Center
-                )
-                LinearProgressIndicator(
-                    progress = { progress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(10.dp)
-                        .clip(RoundedCornerShape(5.dp)),
-                    color = TerraForgeColors.WaxRuby,
-                    trackColor = TerraForgeColors.ParchmentSlot
-                )
             }
         }
     }

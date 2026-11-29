@@ -1,0 +1,272 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Play, RotateCcw, UserRoundPen } from 'lucide-react';
+import { CharacterMiniPreview } from './CharacterCreatorScreen';
+import { CharacterCustomization } from '../types/game';
+import {
+  computeSunBrightness,
+  generateRandomWorldName,
+  rollRandomFiveDigitSeed,
+} from '../engine/worldGen';
+
+export const START_MENU_DAY_BG_URL =
+  '/assets/aistudio/start_menu_forest_cave_day_full_flattened_background_1920x1080_eefef91d.png';
+export const START_MENU_NIGHT_BG_URL =
+  '/assets/aistudio/start_menu_forest_cave_twilight_full_flattened_background_1920x1080_acdd7670.png';
+
+/**
+ * Exact same time advancement multiplier used by the in-game day/night loop in App.tsx:
+ * `worldTimeRef.current = (worldTimeRef.current + dtMs * 0.0000035) % 1.0`
+ */
+const IN_GAME_TIME_PACE_PER_MS = 0.0000035;
+
+interface TitleMenuScreenProps {
+  characterCustomization: CharacterCustomization;
+  savePreview: {
+    exists: boolean;
+    worldName?: string;
+  };
+  worldName: string;
+  seedInput: string;
+  uiScalePercent: number;
+  onChangeUiScalePercent: (percent: number) => void;
+  onChangeWorldName: (name: string) => void;
+  onChangeSeedInput: (seed: string) => void;
+  onOpenCharacterCreator: () => void;
+  onResumeSavedWorld: () => void;
+  onGenerateNewWorld: (seed: number, name: string) => void;
+}
+
+export const TitleMenuScreen: React.FC<TitleMenuScreenProps> = ({
+  characterCustomization,
+  savePreview,
+  worldName,
+  seedInput,
+  uiScalePercent,
+  onChangeUiScalePercent,
+  onChangeWorldName,
+  onChangeSeedInput,
+  onOpenCharacterCreator,
+  onResumeSavedWorld,
+  onGenerateNewWorld,
+}) => {
+  // Start in mid-morning daylight (0.18) and advance continuously at the exact in-game pace
+  const menuTimeRef = useRef<number>(0.18);
+  const [nightBlend, setNightBlend] = useState<number>(0);
+
+  useEffect(() => {
+    let rafId = 0;
+    let lastNow = performance.now();
+
+    const stepTime = (now: number) => {
+      const dtMs = Math.min(100, Math.max(0, now - lastNow));
+      lastNow = now;
+
+      menuTimeRef.current = (menuTimeRef.current + dtMs * IN_GAME_TIME_PACE_PER_MS) % 1.0;
+      const sunBrightness = computeSunBrightness(menuTimeRef.current);
+      // computeSunBrightness ranges from 0.22 (midnight) to 1.0 (high noon)
+      const normalizedDay = Math.max(0, Math.min(1, (sunBrightness - 0.22) / (1.0 - 0.22)));
+      // Smooth hermite S-curve for natural dawn/dusk cross-fade
+      const smoothDay = normalizedDay * normalizedDay * (3 - 2 * normalizedDay);
+      setNightBlend(1 - smoothDay);
+
+      rafId = requestAnimationFrame(stepTime);
+    };
+
+    rafId = requestAnimationFrame(stepTime);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  // Subtle warm golden-amber twilight glaze that peaks at dawn and dusk (nightBlend ≈ 0.5)
+  const twilightGlazeOpacity = Math.max(0, 1 - Math.abs(nightBlend - 0.5) * 2.2) * 0.14;
+
+  return (
+    <div className="relative w-full h-full bg-[#0D131A] text-[#24170F] flex items-center justify-center p-2 sm:p-4 overflow-hidden">
+      {/* FULL-WINDOW SCALED DAYTIME FOREST CAVE BACKGROUND */}
+      <img
+        src={START_MENU_DAY_BG_URL}
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+        className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none [image-rendering:pixelated]"
+      />
+
+      {/* FULL-WINDOW SCALED NIGHTTIME / TWILIGHT FOREST CAVE BACKGROUND (FADES AT EXACT IN-GAME TIME PACE) */}
+      <img
+        src={START_MENU_NIGHT_BG_URL}
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+        style={{ opacity: Number(nightBlend.toFixed(4)) }}
+        className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none [image-rendering:pixelated] transition-opacity duration-150"
+      />
+
+      {/* DAWN / DUSK ATMOSPHERIC TWILIGHT GLAZE */}
+      {twilightGlazeOpacity > 0.005 && (
+        <div
+          className="absolute inset-0 pointer-events-none"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 24%, rgba(251, 146, 60, 0.45), rgba(190, 24, 93, 0.22) 65%, transparent 100%)',
+            opacity: Number(twilightGlazeOpacity.toFixed(4)),
+          }}
+        />
+      )}
+
+      {/* VIEWPORT-PROPORTIONAL START MENU CARD */}
+      <div
+        style={{
+          transform: 'scale(var(--ui-scale, 1))',
+          transformOrigin: 'center center',
+        }}
+        className="relative z-10 w-full max-w-[440px] bg-[#E6D5B8]/92 backdrop-blur-[2px] border-2 border-[#593B25] rounded-2xl p-4 sm:p-5 shadow-[inset_2px_2px_0_#F7EEDB,0_20px_48px_rgba(12,7,4,0.68)] space-y-2.5"
+      >
+        <div className="text-center">
+          <h1
+            className="font-display text-xl sm:text-2xl font-bold text-[#24170F] tracking-tight"
+            style={{ textWrap: 'balance' }}
+          >
+            TerraForge: Deep Excavation
+          </h1>
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenCharacterCreator}
+          className="w-full min-h-[48px] px-3.5 py-1.5 rounded-xl bg-[#CBB490]/95 hover:bg-[#F7EEDB] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex items-center justify-between gap-2.5 transition-colors"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-10 h-11 rounded-lg bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex items-center justify-center overflow-hidden shrink-0">
+              <CharacterMiniPreview
+                customization={characterCustomization}
+                width={38}
+                height={42}
+                scale={1.2}
+              />
+            </div>
+            <div className="text-left min-w-0">
+              <div className="text-xs sm:text-sm font-bold text-[#24170F] leading-tight">
+                Character Creator
+              </div>
+              <div className="text-[11px] text-[#6E5641] truncate mt-0.5">
+                Mix pieces across all 3 sprites · Custom colors
+              </div>
+            </div>
+          </div>
+          <UserRoundPen className="w-4 h-4 text-[#B52B36] shrink-0" />
+        </button>
+
+        {savePreview.exists && (
+          <button
+            type="button"
+            onClick={onResumeSavedWorld}
+            className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#B52B36] hover:bg-[#9E232D] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45),0_6px_16px_rgba(36,23,15,0.28)] text-[#F7EEDB] font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>Load World: {savePreview.worldName}</span>
+          </button>
+        )}
+
+        <div className="p-3 rounded-xl bg-[#CBB490]/95 border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[#24170F]">
+              Generate New World
+            </span>
+            <span className="text-[10px] text-[#6E5641]">
+              Blank = Random Name &amp; 5-Digit Seed
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={worldName}
+                onChange={(e) => onChangeWorldName(e.target.value)}
+                placeholder="Optional World Name"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#F7EEDB] border border-[#593B25] text-xs text-[#24170F] placeholder-[#6E5641] focus:outline-none focus:ring-2 focus:ring-[#B52B36]"
+              />
+              <button
+                type="button"
+                onClick={() => onChangeWorldName(generateRandomWorldName())}
+                className="min-w-[34px] min-h-[34px] rounded-lg bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex items-center justify-center transition-colors shrink-0"
+                title="Roll Random Two-Word World Name"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                value={seedInput}
+                onChange={(e) => onChangeSeedInput(e.target.value)}
+                placeholder="Optional 5-Digit Seed"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[#F7EEDB] border border-[#593B25] text-xs font-mono font-semibold text-[#24170F] placeholder-[#6E5641] focus:outline-none focus:ring-2 focus:ring-[#B52B36]"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeSeedInput(String(rollRandomFiveDigitSeed()))
+                }
+                className="min-w-[34px] min-h-[34px] rounded-lg bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex items-center justify-center transition-colors shrink-0"
+                title="Roll Random 5-Digit Seed"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const trimmedSeed = seedInput.trim();
+              const parsedSeed = trimmedSeed ? Math.abs(parseInt(trimmedSeed, 10)) : NaN;
+              const hasCustomSeed = !Number.isNaN(parsedSeed) && parsedSeed > 0;
+              const finalSeed = hasCustomSeed ? parsedSeed : rollRandomFiveDigitSeed();
+              const trimmedName = worldName.trim();
+              const finalName =
+                hasCustomSeed && trimmedName
+                  ? trimmedName
+                  : trimmedName || generateRandomWorldName();
+              onGenerateNewWorld(finalSeed, finalName);
+            }}
+            className="w-full min-h-[40px] px-4 py-2 rounded-lg bg-[#B52B36] hover:bg-[#9E232D] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45),0_6px_14px_rgba(36,23,15,0.25)] text-[#F7EEDB] font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>Generate &amp; Launch</span>
+          </button>
+        </div>
+
+        {/* UI Scale Slider inside Start Menu */}
+        <div className="px-3 py-2 rounded-xl bg-[#CBB490]/95 border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold text-[#24170F]">
+              UI Scale
+            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="font-mono text-[11px] font-bold text-[#B52B36] tabular-nums">
+                {uiScalePercent}%
+              </span>
+              {uiScalePercent !== 100 && (
+                <button
+                  type="button"
+                  onClick={() => onChangeUiScalePercent(100)}
+                  className="px-1.5 py-0.5 rounded bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25]/70 text-[9px] font-semibold text-[#24170F] transition-colors"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+          <input
+            type="range"
+            min={60}
+            max={140}
+            step={5}
+            value={uiScalePercent}
+            onChange={(e) => onChangeUiScalePercent(Number(e.target.value))}
+            aria-label="UI Scale Percentage"
+            className="w-full accent-[#B52B36] cursor-pointer h-1.5"
+          />
+        </div>
+      </div>
+    </div>
+  );
+};

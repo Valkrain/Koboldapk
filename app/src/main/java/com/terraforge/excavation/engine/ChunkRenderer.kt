@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.terraforge.excavation.data.FurnitureRegistry
 import com.terraforge.excavation.data.GameRegistry
 import com.terraforge.excavation.model.*
 import kotlin.math.*
@@ -27,6 +28,10 @@ object ChunkRenderer {
     private var tilesetW: Int = 144
     private var tilesetH: Int = 80
     private var lastRenderedSeed: Int = -1
+    private const val MAX_LM_W = 180
+    private const val MAX_LM_H = 120
+    private var lightmapBitmap: Bitmap? = null
+    private var lightmapPixels: IntArray? = null
 
     fun clearAllCaches() {
         chunkBitmaps.fill(null)
@@ -159,52 +164,110 @@ object ChunkRenderer {
                 val species = fMeta and 0x03
 
                 if (blockId != BlockId.AIR) {
-                    val blockMeta = GameRegistry.BLOCK_REGISTRY[blockId]
-                    if (blockMeta != null) {
-                        if (blockMeta.isFurniture || blockId == BlockId.WORKBENCH || blockId == BlockId.WOOD_PLATFORM) {
-                            rasterizePropToChunk(
-                                context = context,
-                                blockId = blockId,
-                                species = species,
-                                floraMeta = fMeta,
-                                tilePixelLeft = tilePixelLeft,
-                                tilePixelTop = tilePixelTop,
-                                light = light
-                            )
-                        } else if (blockId == BlockId.TORCH) {
-                            rasterizeTorchToChunk(tilePixelLeft, tilePixelTop)
-                        } else if (blockId == BlockId.TREE_SAPLING) {
-                            rasterizeSaplingToChunk(tilePixelLeft, tilePixelTop, species, light)
-                        } else {
-                            rasterizeSubPixelBlockToChunk(
-                                world = world,
-                                idx = idx,
-                                tx = tx,
-                                ty = ty,
-                                blockId = blockId,
-                                species = species,
-                                floraMeta = fMeta,
-                                blockMeta = blockMeta,
-                                tilePixelLeft = tilePixelLeft,
-                                tilePixelTop = tilePixelTop,
-                                light = light
-                            )
+                    if (blockId == BlockId.BEDROCK) {
+                        for (py in 0 until TILE_SIZE) {
+                            val rowOffset = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+                            for (px in 0 until TILE_SIZE) {
+                                scratchPixels[rowOffset + px] = 0xFF000000.toInt()
+                            }
+                        }
+                    } else {
+                        val blockMeta = GameRegistry.BLOCK_REGISTRY[blockId]
+                        if (blockMeta != null) {
+                            val isCraftedPlaced = blockId != BlockId.SAND &&
+                                blockId != BlockId.CACTUS &&
+                                blockId != BlockId.LEAVES &&
+                                blockId != BlockId.BERRY_BUSH &&
+                                ((fMeta and WorldEngine.PLAYER_PLACED_BIT) != 0 ||
+                                    blockId == BlockId.WOOD_PLANK ||
+                                    blockId == BlockId.STONE_BRICK ||
+                                    blockId == BlockId.GLASS)
+
+                            if (FurnitureRegistry.isFurnitureBlockId(blockId) ||
+                                blockId == BlockId.WORKBENCH ||
+                                blockId == BlockId.WOOD_PLATFORM ||
+                                blockId == BlockId.FURNACE ||
+                                blockId == BlockId.ANVIL ||
+                                blockId == BlockId.RUNIC_FORGE ||
+                                blockId == BlockId.BOSS_ALTAR
+                            ) {
+                                val drew = FurnitureAtlasRenderer.rasterizeFurnitureOrPlatformToChunk(
+                                    context = context,
+                                    scratchPixels = scratchPixels,
+                                    world = world,
+                                    tx = tx,
+                                    ty = ty,
+                                    tileIdx = idx,
+                                    blockId = blockId,
+                                    tilePixelLeft = tilePixelLeft,
+                                    tilePixelTop = tilePixelTop
+                                ) { argb, px, py ->
+                                    val subLight = world.getSubPixelLightFloat(idx, px shr 1, py shr 1)
+                                    shadeArgbTinted(argb, subLight, tintRgb)
+                                }
+                                if (!drew) {
+                                    rasterizePropToChunk(
+                                        context = context,
+                                        blockId = blockId,
+                                        species = species,
+                                        floraMeta = fMeta,
+                                        tilePixelLeft = tilePixelLeft,
+                                        tilePixelTop = tilePixelTop,
+                                        light = light,
+                                        tintRgb = tintRgb
+                                    )
+                                }
+                            } else if (blockId == BlockId.TORCH) {
+                                rasterizeTorchToChunk(tilePixelLeft, tilePixelTop)
+                            } else if (blockId == BlockId.TREE_SAPLING) {
+                                rasterizeSaplingToChunk(tilePixelLeft, tilePixelTop, species, light, tintRgb)
+                            } else if (isCraftedPlaced) {
+                                rasterizeCraftedBlockToChunk(
+                                    world = world,
+                                    idx = idx,
+                                    tx = tx,
+                                    blockId = blockId,
+                                    species = species,
+                                    tilePixelLeft = tilePixelLeft,
+                                    tilePixelTop = tilePixelTop,
+                                    tintRgb = tintRgb
+                                )
+                            } else {
+                                rasterizeSubPixelBlockToChunk(
+                                    world = world,
+                                    idx = idx,
+                                    tx = tx,
+                                    ty = ty,
+                                    blockId = blockId,
+                                    species = species,
+                                    floraMeta = fMeta,
+                                    blockMeta = blockMeta,
+                                    tilePixelLeft = tilePixelLeft,
+                                    tilePixelTop = tilePixelTop,
+                                    light = light
+                                )
+                            }
                         }
                     }
-                } else if (ty + 1 < h) {
-                    val belowIdx = (ty + 1) * w + tx
-                    if (WorldEngine.hasGrassOverlay(world, belowIdx) &&
-                        world.fluids[idx] <= 0.1f &&
-                        world.fluids[belowIdx] <= 0.25f &&
-                        (world.pixelRows[belowIdx * PIXELS_PER_BLOCK_SIDE] and 0xFF) == 0 &&
-                        world.destroyedPixelCounts[belowIdx] < 16
-                    ) {
-                        rasterizeGrassTuftsAndFlowers(
+                } else {
+                    val drewBeam = FurnitureAtlasRenderer.rasterizeAutoPlatformBeamToChunk(
+                        context = context,
+                        scratchPixels = scratchPixels,
+                        world = world,
+                        tx = tx,
+                        ty = ty,
+                        tilePixelLeft = tilePixelLeft,
+                        tilePixelTop = tilePixelTop
+                    ) { argb, px, py ->
+                        val subLight = world.getSubPixelLightFloat(idx, px shr 1, py shr 1)
+                        shadeArgbTinted(argb, subLight, tintRgb)
+                    }
+                    if (!drewBeam && ty + 1 < h) {
+                        rasterizeBiomeGroundFlora(
                             world = world,
                             idx = idx,
                             tx = tx,
                             ty = ty,
-                            belowFloraMeta = world.floraMeta[belowIdx],
                             tilePixelLeft = tilePixelLeft,
                             tilePixelTop = tilePixelTop,
                             tintRgb = tintRgb
@@ -227,18 +290,21 @@ object ChunkRenderer {
         isBottomDirection: Boolean = false
     ): Boolean {
         if (ntx !in 0 until world.width || nty !in 0 until world.height) return false
-        val nId = BlockId.fromInt(world.blocks[nty * world.width + ntx])
+        val nIdx = nty * world.width + ntx
+        val nId = BlockId.fromInt(world.blocks[nIdx])
+        val isOpenDoor = nId == BlockId.DOOR && (world.floraMeta[nIdx] and WorldEngine.DOOR_OPEN_BIT) != 0
+        val isNeighborSolid = (GameRegistry.BLOCK_REGISTRY[nId]?.solid == true) && !isOpenDoor
         return when (selfId) {
             BlockId.LEAVES, BlockId.BERRY_BUSH -> nId != BlockId.LEAVES && nId != BlockId.BERRY_BUSH
             BlockId.WOOD -> {
-                if (isBottomDirection && (GameRegistry.BLOCK_REGISTRY[nId]?.solid == true)) false
+                if (isBottomDirection && isNeighborSolid) false
                 else nId != BlockId.WOOD && nId != BlockId.LEAVES
             }
             BlockId.CACTUS -> {
                 if (isBottomDirection && (nId == BlockId.SAND || nId == BlockId.SANDSTONE)) false
                 else nId != BlockId.CACTUS
             }
-            else -> GameRegistry.BLOCK_REGISTRY[nId]?.solid != true
+            else -> !isNeighborSolid
         }
     }
 
@@ -293,7 +359,8 @@ object ChunkRenderer {
         val hasLeftOpen = isTileEdgeExposedToAir(world, blockId, tx - 1, ty)
         val hasRightOpen = isTileEdgeExposedToAir(world, blockId, tx + 1, ty)
 
-        val isRipeBerryBush = blockId == BlockId.BERRY_BUSH && (floraMeta and WorldEngine.BERRY_RIPE_BIT) != 0
+        val isRipeBerryBush = (blockId == BlockId.BERRY_BUSH || blockId == BlockId.CACTUS) &&
+            (floraMeta and WorldEngine.BERRY_RIPE_BIT) != 0
         val hasGrassOverlay = (blockId == BlockId.DIRT && (floraMeta and WorldEngine.GRASS_OVERLAY_BIT) != 0) ||
             blockId == BlockId.GRASS
 
@@ -495,8 +562,18 @@ object ChunkRenderer {
             }
         }
 
-        // 3. Desert Cactus (4-stop ribbed cylinder + #FEF3C7 cream spines)
+        // 3. Desert Cactus (4-stop ribbed cylinder + #FEF3C7 cream spines + fruiting ruby Prickly Pear crown)
         if (blockId == BlockId.CACTUS) {
+            if (isRipeBerryBush && py in 1..6 && px in 4..11) {
+                val isBorder = px == 4 || px == 11 || py == 1 || py == 6
+                return when {
+                    isBorder -> outlineArgb
+                    px == 6 && py == 2 -> berrySpecArgb
+                    px in 5..7 && py in 2..3 -> 0xFFFB7185.toInt()
+                    (px == 8 && py == 4) || (px == 10 && py == 3) -> 0xFFFEF3C7.toInt()
+                    else -> berryRubyArgb
+                }
+            }
             if (isInnerRimHighlight) return accentArgb
             if (isInnerEdgeShadow) return secondaryArgb
             val spineDot = (px == 2 || px == 7 || px == 13) && (py + ty * 3) % 5 == 1
@@ -634,7 +711,8 @@ object ChunkRenderer {
         floraMeta: Int,
         tilePixelLeft: Int,
         tilePixelTop: Int,
-        light: Float
+        light: Float,
+        tintRgb: Int
     ) {
         val woodKey = when (species) {
             1 -> "birch"
@@ -675,13 +753,13 @@ object ChunkRenderer {
                 for (px in 0 until bw) {
                     val argb = bmp.getPixel(px, py)
                     if (((argb ushr 24) and 0xFF) > 100) {
-                        scratchPixels[dstRow + px] = shadeArgb(argb, light)
+                        scratchPixels[dstRow + px] = shadeArgbTinted(argb, light, tintRgb)
                     }
                 }
             }
         } else {
             val meta = GameRegistry.BLOCK_REGISTRY[blockId]
-            val col = shadeArgb((meta?.primaryColorHex ?: 0xFF854D0EL).toInt(), light)
+            val col = shadeArgbTinted((meta?.primaryColorHex ?: 0xFF854D0EL).toInt(), light, tintRgb)
             val maxH = if (blockId == BlockId.WOOD_PLATFORM) 5 else TILE_SIZE
             for (py in 0 until maxH) {
                 val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
@@ -742,26 +820,34 @@ object ChunkRenderer {
         }
     }
 
-    private fun rasterizeSaplingToChunk(tilePixelLeft: Int, tilePixelTop: Int, species: Int, light: Float) {
-        val outlineCol = shadeArgb(0xFF14181F.toInt(), light)
-        val stemCol = shadeArgb(0xFF92491D.toInt(), light)
-        val leafDark = shadeArgb(
+    private fun rasterizeSaplingToChunk(
+        tilePixelLeft: Int,
+        tilePixelTop: Int,
+        species: Int,
+        light: Float,
+        tintRgb: Int
+    ) {
+        val outlineCol = shadeArgbTinted(0xFF14181F.toInt(), light, tintRgb)
+        val stemCol = shadeArgbTinted(0xFF92491D.toInt(), light, tintRgb)
+        val leafDark = shadeArgbTinted(
             when (species) {
                 1 -> 0xFF15803D.toInt()
                 2 -> 0xFF115E59.toInt()
                 else -> 0xFF14532D.toInt()
             },
-            light
+            light,
+            tintRgb
         )
-        val leafMid = shadeArgb(
+        val leafMid = shadeArgbTinted(
             when (species) {
                 1 -> 0xFF4ADE80.toInt()
                 2 -> 0xFF14B8A6.toInt()
                 else -> 0xFF22C55E.toInt()
             },
-            light
+            light,
+            tintRgb
         )
-        val leafHi = shadeArgb(0xFF86EFAC.toInt(), light)
+        val leafHi = shadeArgbTinted(0xFF86EFAC.toInt(), light, tintRgb)
 
         fun put(px: Int, py: Int, argb: Int) {
             if (px !in 0 until TILE_SIZE || py !in 0 until TILE_SIZE) return
@@ -806,67 +892,386 @@ object ChunkRenderer {
         return Triple(meta.primaryColorHex, meta.secondaryColorHex, meta.accentColorHex)
     }
 
-    private fun rasterizeGrassTuftsAndFlowers(
+    private fun rasterizeCraftedBlockToChunk(
         world: WorldBuffers,
         idx: Int,
         tx: Int,
-        ty: Int,
-        belowFloraMeta: Int,
+        blockId: BlockId,
+        species: Int,
         tilePixelLeft: Int,
         tilePixelTop: Int,
         tintRgb: Int
     ) {
-        val variant = (belowFloraMeta and WorldEngine.GRASS_FLORA_MASK) ushr WorldEngine.GRASS_FLORA_SHIFT
-        val hash = (tx * 73 + ty * 37 + variant * 19) and 0xFF
-        val outlineCol = 0xFF14181F.toInt()
-        val turfDeep = 0xFF15803D.toInt()
-        val turfMid = 0xFF22C55E.toInt()
-        val turfTip = 0xFF86EFAC.toInt()
+        val craftedPx = FurnitureAtlasRenderer.getCraftedBlock16x16Pixels(blockId, species)
+        val rowBase = idx * PIXELS_PER_BLOCK_SIDE
+        val rawSandPrimary = 0xFFEAB308.toInt()
+        val rawSandAccent = 0xFFFEF08A.toInt()
+        for (subY in 0 until PIXELS_PER_BLOCK_SIDE) {
+            val destroyedMask = world.pixelRows[rowBase + subY]
+            val sandMask = world.sandOverlayRows[rowBase + subY]
+            for (subX in 0 until PIXELS_PER_BLOCK_SIDE) {
+                val bit = 1 shl subX
+                val isDestroyed = (destroyedMask and bit) != 0
+                val hasSand = (sandMask and bit) != 0
+                if (isDestroyed && !hasSand) continue
+                val subLight = world.getSubPixelLightFloat(idx, subX, subY)
+                for (dy in 0..1) {
+                    val py = subY * 2 + dy
+                    val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+                    for (dx in 0..1) {
+                        val px = subX * 2 + dx
+                        val argb = if (isDestroyed && hasSand) {
+                            if ((px + py + tx) % 3 == 0) rawSandAccent else rawSandPrimary
+                        } else {
+                            craftedPx[py * 16 + px]
+                        }
+                        if (((argb ushr 24) and 0xFF) > 60) {
+                            scratchPixels[dstRow + px] = shadeArgbTinted(argb, subLight, tintRgb)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-        fun paintPx(px: Int, py: Int, argb: Int) {
-            if (px !in 0 until TILE_SIZE || py !in 0 until TILE_SIZE) return
-            val subLight = world.getSubPixelLightFloat(idx, px shr 1, py shr 1)
-            scratchPixels[(tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft + px] =
-                shadeArgbTinted(argb, subLight, tintRgb)
+    private fun floraDecorHash(x: Int, y: Int, seed: Int): Int {
+        var h = x * 374761393 + y * 668265263 + seed * 1442695041
+        h = (h xor (h ushr 13)) * 1274126177
+        return (h xor (h ushr 16)) and 0x7FFFFFFF
+    }
+
+    /**
+     * Chunk-baked pixel-art biome ground flora matching web `drawChunkBakedGroundFlora`:
+     * Woodland mushrooms & arching ferns, 6 wildflower palettes, varied meadow blades,
+     * desert mini-cacti & sagebrush, tundra heather & frost grass, and glowing fungal shoots.
+     */
+    private fun rasterizeBiomeGroundFlora(
+        world: WorldBuffers,
+        idx: Int,
+        tx: Int,
+        ty: Int,
+        tilePixelLeft: Int,
+        tilePixelTop: Int,
+        tintRgb: Int
+    ) {
+        if (ty <= 1 || ty >= world.height - 2) return
+        if (world.fluids[idx] > 0.1f || WallId.fromInt(world.walls[idx]) != WallId.NONE) return
+
+        val belowIdx = (ty + 1) * world.width + tx
+        val belowBlock = BlockId.fromInt(world.blocks[belowIdx])
+        if (world.destroyedPixelCounts[belowIdx] > 0 &&
+            (world.pixelRows[belowIdx * PIXELS_PER_BLOCK_SIDE] and 0xFF) != 0
+        ) return
+
+        val hasGrass = WorldEngine.hasGrassOverlay(world, belowIdx)
+        if (!hasGrass &&
+            belowBlock != BlockId.GRASS &&
+            belowBlock != BlockId.DIRT &&
+            belowBlock != BlockId.SAND &&
+            belowBlock != BlockId.SNOW &&
+            belowBlock != BlockId.FUNGAL_SOIL
+        ) return
+
+        fun fillRect(x0: Int, y0: Int, w: Int, h: Int, argb: Int) {
+            for (dy in 0 until h) {
+                val py = y0 + dy
+                if (py !in 0 until TILE_SIZE) continue
+                for (dx in 0 until w) {
+                    val px = x0 + dx
+                    if (px !in 0 until TILE_SIZE) continue
+                    val subLight = world.getSubPixelLightFloat(idx, px shr 1, py shr 1)
+                    scratchPixels[(tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft + px] =
+                        shadeArgbTinted(argb, subLight, tintRgb)
+                }
+            }
         }
 
-        // Crisp dark-backed grass blades sprouting cleanly from soil turf
-        val b1 = 2 + (hash % 3)
-        val b2 = 7 + ((hash shr 2) % 3)
-        val b3 = 12 + ((hash shr 4) % 2)
+        val h = floraDecorHash(tx, ty, world.seed + 9187)
+        val roll = h % 100
+        val sub = (h ushr 8) % 16
+        val centerDist = abs(tx - world.width / 2)
 
-        paintPx(b1 - 1, 15, outlineCol); paintPx(b1, 15, turfDeep); paintPx(b1, 14, turfMid); paintPx(b1 + 1, 13, turfTip)
-        paintPx(b2 - 1, 15, outlineCol); paintPx(b2, 15, turfDeep); paintPx(b2, 14, turfMid); paintPx(b2, 13, turfTip)
-        if ((hash and 1) == 0) {
-            paintPx(b3 + 1, 15, outlineCol); paintPx(b3, 15, turfDeep); paintPx(b3, 14, turfMid); paintPx(b3 - 1, 13, turfTip)
+        // 1. Grasslands & Verdant Woodland Floor
+        if (hasGrass || belowBlock == BlockId.GRASS || (belowBlock == BlockId.DIRT && ty <= world.surfaceHeights[tx])) {
+            val surfaceBiome = WorldEngine.getBiomeAtTile(tx, ty, world.width, world.height, world.desertOnWest)
+            val isGrasslands = surfaceBiome == BiomeId.GRASSLANDS
+            if (roll >= (if (isGrasslands) 84 else 66)) return
+
+            var isShaded = false
+            if (!isGrasslands) {
+                for (dy in 1..5) {
+                    if (ty - dy < 0) break
+                    val aboveB = BlockId.fromInt(world.blocks[(ty - dy) * world.width + tx])
+                    if (aboveB == BlockId.LEAVES || aboveB == BlockId.WOOD) {
+                        isShaded = true
+                        break
+                    }
+                }
+            }
+
+            if (isShaded && roll < 14) {
+                val mx = 3 + (sub % 5)
+                val capCol = when (sub % 3) { 0 -> 0xFFD9463E; 1 -> 0xFFD97706; else -> 0xFFE7D5B8 }.toInt()
+                val spotCol = (if (sub % 3 == 0) 0xFFFEF3C7 else 0xFFFFFBEB).toInt()
+                fillRect(mx + 2, 12, 2, 4, 0xFFE5D3B3.toInt())
+                fillRect(mx + 7, 13, 1, 3, 0xFFE5D3B3.toInt())
+                fillRect(mx, 10, 6, 2, capCol); fillRect(mx + 1, 9, 4, 1, capCol)
+                fillRect(mx + 5, 12, 4, 2, capCol)
+                fillRect(mx + 1, 10, 1, 1, spotCol); fillRect(mx + 4, 10, 1, 1, spotCol)
+                return
+            }
+
+            if (!isGrasslands && ((isShaded && roll < 40) || roll < 22)) {
+                val ox = 2 + (sub % 3)
+                fillRect(ox + 4, 12, 2, 4, 0xFF166534.toInt())
+                fillRect(ox + 2, 11, 2, 3, 0xFF166534.toInt()); fillRect(ox + 6, 11, 2, 3, 0xFF166534.toInt())
+                fillRect(ox + 1, 9, 3, 2, 0xFF22A352.toInt()); fillRect(ox + 6, 9, 3, 2, 0xFF22A352.toInt())
+                fillRect(ox + 4, 8, 2, 4, 0xFF22A352.toInt())
+                fillRect(ox, 8, 2, 1, 0xFF4ADE80.toInt()); fillRect(ox + 8, 8, 2, 1, 0xFF4ADE80.toInt())
+                fillRect(ox + 4, 7, 2, 1, 0xFF4ADE80.toInt())
+                return
+            }
+
+            val flowerCutoff = if (isGrasslands) 44 else 36
+            if (roll < flowerCutoff && centerDist > 1) {
+                val palettes = arrayOf(
+                    0xFFF43F5E.toInt() to 0xFFFDA4AF.toInt(),
+                    0xFFFACC15.toInt() to 0xFFFEF08A.toInt(),
+                    0xFF60A5FA.toInt() to 0xFFBFDBFE.toInt(),
+                    0xFFC084FC.toInt() to 0xFFF3E8FF.toInt(),
+                    0xFFFB923C.toInt() to 0xFFFED7AA.toInt(),
+                    0xFFFFFFFF.toInt() to 0xFFFEF9C3.toInt()
+                )
+                val (petal, hl) = palettes[sub % palettes.size]
+                val fx1 = 2 + (sub % 4)
+                val fx2 = 9 + ((sub ushr 1) % 3)
+                fillRect(fx1 + 1, 11, 1, 5, 0xFF15803D.toInt()); fillRect(fx2, 12, 1, 4, 0xFF15803D.toInt())
+                fillRect(fx1 - 1, 14, 1, 2, 0xFF15803D.toInt()); fillRect(fx2 + 2, 13, 1, 3, 0xFF15803D.toInt())
+                fillRect(fx1 + 2, 13, 1, 3, 0xFF22C55E.toInt())
+                fillRect(fx1, 9, 3, 2, petal); fillRect(fx2 - 1, 10, 3, 2, petal)
+                fillRect(fx1 + 1, 9, 1, 1, hl); fillRect(fx2, 10, 1, 1, hl)
+                if (isGrasslands && (h and 3) == 0) {
+                    val (p3, h3) = palettes[(sub + 2) % palettes.size]
+                    val fx3 = 5 + (sub % 3)
+                    fillRect(fx3 + 1, 12, 1, 4, 0xFF15803D.toInt())
+                    fillRect(fx3, 11, 2, 2, p3); fillRect(fx3, 11, 1, 1, h3)
+                }
+                return
+            }
+
+            val blades = 3 + (sub % 3)
+            for (b in 0 until blades) {
+                val bx = 1 + ((b * 3 + (sub % 3)) % 13)
+                val bh = 3 + ((h + b * 7) % 4)
+                val lean = if (((h + b) and 1) == 0) 1 else -1
+                fillRect(bx, 16 - min(3, bh), 1, min(3, bh), (if (b % 2 == 0) 0xFF15803D else 0xFF166534).toInt())
+                fillRect(bx, 16 - bh + 1, 1, max(1, bh - 2), (if (b % 2 == 0) 0xFF22C55E else 0xFF4ADE80).toInt())
+                if (bh >= 5) fillRect((bx + lean).coerceIn(0, 15), 16 - bh, 1, 1, 0xFF86EFAC.toInt())
+            }
+            return
         }
 
-        // Wildflowers with crisp 1px dark silhouette shadow behind petals so they read cleanly over sky
-        if (variant >= 2 || (hash % 5 == 0)) {
-            val fx = (5 + ((hash shr 3) % 6)).coerceIn(3, 12)
-            val stemH = if (variant == 3) 4 else 3
-            for (dy in 0 until stemH) {
-                paintPx(fx - 1, 15 - dy, outlineCol)
-                paintPx(fx, 15 - dy, turfDeep)
+        // 2. Scorched Dunes Desert Flora
+        if (belowBlock == BlockId.SAND) {
+            if (world.destroyedPixelCounts[belowIdx] > 0) return
+            val leftBelow = if (tx > 0) BlockId.fromInt(world.blocks[belowIdx - 1]) else BlockId.AIR
+            val rightBelow = if (tx < world.width - 1) BlockId.fromInt(world.blocks[belowIdx + 1]) else BlockId.AIR
+            if (leftBelow == BlockId.AIR || rightBelow == BlockId.AIR || roll >= 26) return
+            if (roll < 9) {
+                val cx = 5 + (sub % 4)
+                fillRect(cx, 8, 4, 8, 0xFF14532D.toInt())
+                fillRect(cx + 1, 7, 2, 9, 0xFF15803D.toInt())
+                fillRect(cx + 1, 8, 1, 7, 0xFF22C55E.toInt())
+                val armDir = if (sub % 2 == 0) -1 else 1
+                val ax = if (armDir < 0) cx - 2 else cx + 4
+                fillRect(ax, 10, 2, 4, 0xFF15803D.toInt())
+                fillRect(if (armDir < 0) ax else cx + 3, 12, 3, 2, 0xFF15803D.toInt())
+                if (sub % 3 == 0) fillRect(cx + 1, 6, 2, 1, 0xFFF43F5E.toInt())
+            } else {
+                val sx = 2 + (sub % 5)
+                fillRect(sx + 2, 13, 4, 3, 0xFFA16207.toInt())
+                fillRect(sx + 1, 11, 2, 3, 0xFFCA8A04.toInt()); fillRect(sx + 5, 11, 2, 3, 0xFFCA8A04.toInt())
+                fillRect(sx, 10, 1, 2, 0xFFEAB308.toInt()); fillRect(sx + 7, 10, 1, 2, 0xFFEAB308.toInt())
+                fillRect(sx + 3, 10, 2, 3, 0xFFEAB308.toInt())
             }
-            val headY = 15 - stemH
-            val petalColor = when {
-                variant == 2 -> 0xFFFACC15.toInt() // Golden dandelion
-                variant == 3 -> 0xFFFB7185.toInt() // Wild meadow rose
-                else -> 0xFF38BDF8.toInt()         // Sky bluebell
+            return
+        }
+
+        // 3. Frostpeak Tundra Flora
+        if (belowBlock == BlockId.SNOW) {
+            if (roll >= 34) return
+            val fx = 2 + (sub % 4)
+            if (roll < 15) {
+                fillRect(fx + 3, 12, 3, 4, 0xFF1E3A5F.toInt())
+                fillRect(fx + 1, 10, 7, 3, 0xFF0F766E.toInt()); fillRect(fx + 3, 9, 3, 2, 0xFF0F766E.toInt())
+                fillRect(fx + 1, 10, 2, 1, 0xFFE0F2FE.toInt()); fillRect(fx + 4, 9, 2, 1, 0xFFE0F2FE.toInt())
+                fillRect(fx + 6, 10, 2, 1, 0xFFE0F2FE.toInt())
+            } else {
+                fillRect(fx + 2, 13, 1, 3, 0xFF334155.toInt()); fillRect(fx + 6, 12, 1, 4, 0xFF334155.toInt())
+                fillRect(fx + 1, 11, 1, 2, 0xFF7DD3FC.toInt()); fillRect(fx + 5, 10, 1, 2, 0xFF7DD3FC.toInt())
+                fillRect(fx + 8, 12, 1, 2, 0xFF7DD3FC.toInt())
             }
-            // Dark outline framing flower bloom
-            paintPx(fx - 2, headY, outlineCol)
-            paintPx(fx + 2, headY, outlineCol)
-            paintPx(fx, headY - 2, outlineCol)
-            paintPx(fx - 1, headY - 1, outlineCol)
-            paintPx(fx + 1, headY - 1, outlineCol)
-            // Flower petals + specular #FFFDF7 pistil center
-            paintPx(fx - 1, headY, petalColor)
-            paintPx(fx + 1, headY, petalColor)
-            paintPx(fx, headY - 1, petalColor)
-            paintPx(fx, headY + 1, petalColor)
-            paintPx(fx, headY, 0xFFFFFDF7.toInt())
+            return
+        }
+
+        // 4. Bioluminescent Fungal Soil Flora
+        if (belowBlock == BlockId.FUNGAL_SOIL && roll < 42) {
+            val biome = WorldEngine.getBiomeAtTile(tx, ty, world.width, world.height, world.desertOnWest)
+            val glowCap = (if (biome == BiomeId.MYCELIAL_ABYSS || sub % 2 == 0) 0xFF2DD4BF else 0xFFA855F7).toInt()
+            val mx = 3 + (sub % 5)
+            fillRect(mx + 2, 12, 2, 4, 0xFF818CF8.toInt())
+            fillRect(mx, 10, 6, 2, glowCap); fillRect(mx + 1, 9, 4, 1, glowCap)
+            fillRect(mx + 2, 10, 2, 1, 0xFFECFEFF.toInt())
+        }
+    }
+
+    /**
+     * Smooth GPU-interpolated bilinear viewport lightmap pass matching web `renderViewportLightmapPass`.
+     * Writes 1 shadow pixel per visible tile into a reusable ARGB_8888 Bitmap and upscales with FilterQuality.Low.
+     */
+    fun DrawScope.drawViewportLightmapPass(
+        world: WorldBuffers,
+        camLeftWorldX: Float,
+        camTopWorldY: Float,
+        scale: Float,
+        startTx: Int,
+        endTx: Int,
+        startTy: Int,
+        endTy: Int,
+        sunBrightness: Float
+    ) {
+        val clampedStartTx = startTx.coerceIn(0, world.width - 1)
+        val clampedEndTx = endTx.coerceIn(clampedStartTx, world.width - 1)
+        val clampedStartTy = startTy.coerceIn(0, world.height - 1)
+        val clampedEndTy = endTy.coerceIn(clampedStartTy, world.height - 1)
+
+        val lmW = (clampedEndTx - clampedStartTx + 1).coerceIn(1, MAX_LM_W)
+        val lmH = (clampedEndTy - clampedStartTy + 1).coerceIn(1, MAX_LM_H)
+
+        var bmp = lightmapBitmap
+        var pxBuf = lightmapPixels
+        if (bmp == null || pxBuf == null) {
+            bmp = Bitmap.createBitmap(MAX_LM_W, MAX_LM_H, Bitmap.Config.ARGB_8888)
+            pxBuf = IntArray(MAX_LM_W * MAX_LM_H)
+            lightmapBitmap = bmp
+            lightmapPixels = pxBuf
+        }
+
+        val minSun = max(0.22f, sunBrightness)
+        for (ly in 0 until lmH) {
+            val ty = clampedStartTy + ly
+            val worldRow = ty * world.width
+            val lmRow = ly * MAX_LM_W
+            for (lx in 0 until lmW) {
+                val tx = clampedStartTx + lx
+                val idx = worldRow + tx
+                val blockId = BlockId.fromInt(world.blocks[idx])
+                val wallId = WallId.fromInt(world.walls[idx])
+                val surfY = world.surfaceHeights[tx]
+                val isOpenBackdrop = wallId == WallId.NONE
+                val isSkyBackdrop = isOpenBackdrop && ty <= surfY + 3
+
+                if ((blockId == BlockId.AIR && isSkyBackdrop) || blockId == BlockId.BEDROCK) {
+                    pxBuf[lmRow + lx] = 0
+                    continue
+                }
+
+                val refLight = if (isSkyBackdrop) minSun else 1.0f
+                val lightVal = world.lightLevels[idx]
+                if (lightVal >= refLight - 0.015f) {
+                    pxBuf[lmRow + lx] = 0
+                    continue
+                }
+
+                val norm = (lightVal / refLight).coerceIn(0f, 1f)
+                // Soft blend on top of already sub-pixel shaded chunks; keep open un-walled cavern backdrop visible
+                val shadowAlpha = if (blockId == BlockId.AIR && isOpenBackdrop) {
+                    ((1f - norm) * 0.26f).coerceIn(0f, 0.34f)
+                } else {
+                    ((1f - norm) * 0.58f).coerceIn(0f, 0.72f)
+                }
+                val alphaByte = (shadowAlpha * 255f).toInt().coerceIn(0, 255)
+                pxBuf[lmRow + lx] = (alphaByte shl 24) or (5 shl 16) or (8 shl 8) or 14
+            }
+        }
+
+        bmp.setPixels(pxBuf, 0, MAX_LM_W, 0, 0, lmW, lmH)
+
+        val dstX = ((clampedStartTx * TILE_SIZE - camLeftWorldX) * scale).roundToInt()
+        val dstY = ((clampedStartTy * TILE_SIZE - camTopWorldY) * scale).roundToInt()
+        val dstEndX = (((clampedStartTx + lmW) * TILE_SIZE - camLeftWorldX) * scale).roundToInt()
+        val dstEndY = (((clampedStartTy + lmH) * TILE_SIZE - camTopWorldY) * scale).roundToInt()
+
+        drawImage(
+            image = bmp.asImageBitmap(),
+            srcOffset = IntOffset.Zero,
+            srcSize = IntSize(lmW, lmH),
+            dstOffset = IntOffset(dstX, dstY),
+            dstSize = IntSize(max(1, dstEndX - dstX), max(1, dstEndY - dstY)),
+            filterQuality = FilterQuality.Low
+        )
+    }
+
+    /**
+     * Renders 4-stage pixel-art cracks & hit-shake flash over damaged player-placed blocks & furniture props.
+     */
+    fun DrawScope.drawWholeBlockDamageOverlays(
+        world: WorldBuffers,
+        damageMap: Map<Int, WholeBlockDamageRecord>,
+        nowMs: Long,
+        camLeftWorldX: Float,
+        camTopWorldY: Float,
+        scale: Float,
+        minTx: Int,
+        maxTx: Int,
+        minTy: Int,
+        maxTy: Int
+    ) {
+        if (damageMap.isEmpty()) return
+        val crackDark = Color(0xFF14181F).copy(alpha = 0.85f)
+        val crackEdge = Color(0xFFFFFBEB).copy(alpha = 0.28f)
+        val px = scale
+
+        for ((tileIdx, rec) in damageMap) {
+            if (rec.damage <= 0f || rec.maxHp <= 0f) continue
+            val tx = tileIdx % world.width
+            val ty = tileIdx / world.width
+            if (tx !in minTx..maxTx || ty !in minTy..maxTy) continue
+
+            val progress = (rec.damage / rec.maxHp).coerceIn(0f, 1f)
+            val stage = when {
+                progress < 0.25f -> 1
+                progress < 0.50f -> 2
+                progress < 0.75f -> 3
+                else -> 4
+            }
+            val shakeAge = (nowMs - rec.lastHitTimeMs).coerceAtLeast(0L)
+            val shakeOffset = if (shakeAge < 160L) {
+                sin(shakeAge * 0.14f) * (1f - shakeAge / 160f) * 1.4f * scale
+            } else 0f
+
+            val left = (tx * TILE_SIZE - camLeftWorldX) * scale + shakeOffset
+            val top = (ty * TILE_SIZE - camTopWorldY) * scale
+
+            fun crackPixel(cx: Int, cy: Int, w: Int = 2, h: Int = 2) {
+                drawRect(crackDark, Offset(left + cx * px, top + cy * px), Size(w * px, h * px))
+                drawRect(crackEdge, Offset(left + (cx + 1) * px, top + (cy + 1) * px), Size(px, px))
+            }
+
+            // Stage 1: center fracture
+            crackPixel(7, 7); crackPixel(9, 5)
+            // Stage 2: diagonal branches
+            if (stage >= 2) {
+                crackPixel(5, 9); crackPixel(11, 3); crackPixel(9, 9)
+            }
+            // Stage 3: spreading fissures
+            if (stage >= 3) {
+                crackPixel(3, 11); crackPixel(11, 11); crackPixel(5, 5); crackPixel(13, 7)
+            }
+            // Stage 4: imminent shatter
+            if (stage >= 4) {
+                crackPixel(2, 3); crackPixel(12, 13); crackPixel(3, 7); crackPixel(7, 13); crackPixel(7, 2)
+            }
         }
     }
 

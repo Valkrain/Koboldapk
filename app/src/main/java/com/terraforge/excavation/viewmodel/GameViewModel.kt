@@ -1,16 +1,19 @@
 package com.terraforge.excavation.viewmodel
 
 import android.app.Application
-import android.content.Context
-import android.media.AudioManager
-import android.media.ToneGenerator
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.terraforge.excavation.data.FurnitureRegistry
 import com.terraforge.excavation.data.GameRegistry
+import com.terraforge.excavation.engine.AmbientWildlifeEngine
 import com.terraforge.excavation.engine.ChunkRenderer
+import com.terraforge.excavation.engine.ParallaxBackgroundEngine
 import com.terraforge.excavation.engine.ResolvedSwingStats
+import com.terraforge.excavation.engine.WeatherAmbientEngine
 import com.terraforge.excavation.engine.WorldBuffers
 import com.terraforge.excavation.engine.WorldEngine
+import com.terraforge.excavation.engine.WorldParityEngine
+import com.terraforge.excavation.engine.WorldSaveStorage
 import com.terraforge.excavation.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -20,8 +23,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlin.math.*
 import kotlin.random.Random
 
@@ -32,7 +33,6 @@ data class TerraForgeUiState(
     val worldName: String = "Verdant Hollow",
     val worldSeed: Int = 42815,
     val uiScalePercent: Int = 100,
-    val isMuted: Boolean = false,
     val hasSavedWorld: Boolean = false,
     val savedWorldName: String = "",
     val characterCustomization: CharacterCustomization = CharacterCustomization(),
@@ -48,24 +48,25 @@ data class TerraForgeUiState(
     val activeContainerKey: String? = null,
     val activeContainerBlockId: BlockId = BlockId.CHEST,
     val activeContainerSpecies: Int = 0,
+    val activeContainerTitle: String = "Oak Chest",
     val containerStorage: Map<String, List<InventorySlot?>> = emptyMap(),
     val currentBiome: BiomeId = BiomeId.GRASSLANDS,
     val activeWeather: WeatherId = WeatherId.CLEAR,
+    val isPlayerSheltered: Boolean = false,
     val nearbyStations: List<BlockId> = emptyList(),
-    val cameraZoom: Float = 1.75f,
+    val cameraZoom: Float = 1.65f,
     val worldTime: Float = 0.44f,
+    val unlockedWorldTier: Int = 0,
+    val defeatedBossIds: List<String> = emptyList(),
     val settlingProgress: Float = 0f,
     val settlingStageLabel: String = "Carving Strata & 3–5 Block Sandstone Buffer",
     val bannerAlert: BannerAlert? = null,
     val worldRevision: Int = 0
 )
 
-private const val ENABLE_ENEMY_SPAWNING = false
+private const val ENABLE_ENEMY_SPAWNING = true
 
 class GameViewModel(application: Application) : AndroidViewModel(application) {
-    private val prefs = application.getSharedPreferences("terraforge_prefs", Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true }
-
     private val _uiState = MutableStateFlow(TerraForgeUiState())
     val uiState: StateFlow<TerraForgeUiState> = _uiState.asStateFlow()
 
@@ -83,6 +84,10 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var hazeExposure: Float = 0f
         private set
+    var liveViewportWorldW: Float = 420f
+        private set
+    var liveViewportWorldH: Float = 240f
+        private set
 
     val enemies = mutableListOf<EnemyEntity>()
     val combatParticles = mutableListOf<CombatParticleEntity>()
@@ -91,6 +96,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     val fallingTrees = mutableListOf<FallingTreeEntity>()
     val floatingTexts = mutableListOf<FloatingTextEntity>()
     val swingTraces = mutableListOf<SwingArcTrace>()
+    val wholeBlockDamageMap = HashMap<Int, WholeBlockDamageRecord>()
     var activeBobber: FishingBobberState? = null
         private set
 
@@ -114,47 +120,31 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private var lastLitPlayerTy: Int = -1
     private var hudSyncCounter: Int = 0
 
-    private var toneGen: ToneGenerator? = null
-
     init {
         loadPersistedProfile()
         startGameLoop()
     }
 
-    private fun playTone(toneType: Int, durationMs: Int = 35) {
-        if (_uiState.value.isMuted) return
-        try {
-            if (toneGen == null) {
-                toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 45)
-            }
-            toneGen?.startTone(toneType, durationMs)
-        } catch (_: Exception) {
+    fun updateViewportWorldBounds(worldW: Float, worldH: Float) {
+        if (worldW > 32f && worldH > 32f) {
+            liveViewportWorldW = worldW
+            liveViewportWorldH = worldH
         }
     }
 
     private fun loadPersistedProfile() {
-        val customJson = prefs.getString("char_custom", null)
-        val loadedCustom = if (customJson != null) {
-            try {
-                json.decodeFromString<CharacterCustomization>(customJson)
-            } catch (_: Exception) {
-                CharacterCustomization()
-            }
-        } else {
-            CharacterCustomization()
-        }
-        val savedWorldJson = prefs.getString("saved_world", null)
-        val savedName = prefs.getString("saved_world_name", "") ?: ""
-        val uiScale = prefs.getInt("ui_scale_percent", 100).coerceIn(60, 140)
-        val muted = prefs.getBoolean("is_muted", false)
+        val ctx = getApplication<Application>()
+        val loadedCustom = WorldSaveStorage.loadCharacterCustomization(ctx)
+        val hasSave = WorldSaveStorage.hasSavedWorld(ctx)
+        val savedName = WorldSaveStorage.getSavedWorldName(ctx)
+        val uiScale = WorldSaveStorage.loadUiScalePercent(ctx)
 
         _uiState.update {
             it.copy(
                 characterCustomization = loadedCustom,
-                hasSavedWorld = savedWorldJson != null && savedName.isNotEmpty(),
+                hasSavedWorld = hasSave && savedName.isNotEmpty(),
                 savedWorldName = savedName,
-                uiScalePercent = uiScale,
-                isMuted = muted
+                uiScalePercent = uiScale
             )
         }
     }
@@ -169,27 +159,16 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setUiScalePercent(percent: Int) {
         val clamped = percent.coerceIn(60, 140)
-        prefs.edit().putInt("ui_scale_percent", clamped).apply()
+        WorldSaveStorage.saveUiScalePercent(getApplication(), clamped)
         _uiState.update { it.copy(uiScalePercent = clamped) }
     }
 
-    fun toggleMute() {
-        val next = !_uiState.value.isMuted
-        prefs.edit().putBoolean("is_muted", next).apply()
-        _uiState.update { it.copy(isMuted = next) }
-    }
-
     fun openCharacterCreator() {
-        playTone(ToneGenerator.TONE_PROP_BEEP, 30)
         _uiState.update { it.copy(screenState = GameScreenState.CHARACTER_CREATOR) }
     }
 
     fun saveCharacterCustomizationAndExit(next: CharacterCustomization) {
-        playTone(ToneGenerator.TONE_PROP_ACK, 45)
-        try {
-            prefs.edit().putString("char_custom", json.encodeToString(next)).apply()
-        } catch (_: Exception) {
-        }
+        WorldSaveStorage.saveCharacterCustomization(getApplication(), next)
         _uiState.update {
             it.copy(
                 characterCustomization = next,
@@ -206,7 +185,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             ?: s.worldNameInput.trim().takeIf { it.isNotEmpty() }
             ?: GameRegistry.generateRandomWorldName()
 
-        playTone(ToneGenerator.TONE_PROP_ACK, 60)
         _uiState.update {
             it.copy(
                 screenState = GameScreenState.SETTLING_WATER,
@@ -252,7 +230,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             fallingTrees.clear()
             floatingTexts.clear()
             swingTraces.clear()
+            wholeBlockDamageMap.clear()
+            AmbientWildlifeEngine.clear()
             activeBobber = null
+
+            val startBiome = WorldEngine.getBiomeAtTile(spawnTx, spawnTy, generated.width, generated.height, generated.desertOnWest)
+            val globalAvgSurfY = ParallaxBackgroundEngine.computeGlobalAverageSurfaceTileY(generated)
+            ParallaxBackgroundEngine.resetTransitionState(startBiome, globalAvgSurfY)
 
             val starterPlayer = PlayerState(
                 x = generated.spawnX,
@@ -265,6 +249,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             hazeExposure = 0f
             coyoteTimerMs = 0L
             grassSpreadTimerMs = 0L
+            enemySpawnTimerMs = 4000L
             lastLitPlayerTx = spawnTx
             lastLitPlayerTy = spawnTy
 
@@ -274,12 +259,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     player = starterPlayer,
                     inventory = GameRegistry.createStarterInventory(),
                     selectedHotbarIdx = 0,
+                    forceStrikeWithNonTool = false,
                     chiselFocusTx = spawnTx,
                     chiselFocusTy = spawnTy,
                     containerStorage = emptyMap(),
-                    currentBiome = WorldEngine.getBiomeAtTile(spawnTx, spawnTy, generated.width, generated.height, generated.desertOnWest),
+                    currentBiome = startBiome,
                     activeWeather = WeatherId.CLEAR,
+                    isPlayerSheltered = false,
+                    cameraZoom = 1.65f,
                     worldTime = 0.44f,
+                    unlockedWorldTier = 0,
+                    defeatedBossIds = emptyList(),
                     worldRevision = it.worldRevision + 1,
                     bannerAlert = BannerAlert(
                         title = "Welcome to $finalName",
@@ -293,66 +283,24 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeSavedWorld() {
-        val raw = prefs.getString("saved_world", null) ?: return
-        try {
-            val snap = json.decodeFromString<SavedWorldSnapshot>(raw)
-            if (snap.blocks.size != TOTAL_WORLD_TILES) {
-                // World dimensions upgraded to 420x360 Bible spec; regenerate with saved seed & inventory
-                generateAndLaunchNewWorld(seedOverride = snap.worldSeed, nameOverride = snap.worldName)
-                return
+        val ctx = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                screenState = GameScreenState.SETTLING_WATER,
+                settlingProgress = 0.25f,
+                settlingStageLabel = "Loading Local World Archive..."
+            )
+        }
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                WorldSaveStorage.loadWorld(ctx)
             }
+            if (loaded == null) {
+                generateAndLaunchNewWorld()
+                return@launch
+            }
+            val (w, meta) = loaded
             ChunkRenderer.clearAllCaches()
-            val w = WorldBuffers()
-            w.seed = snap.worldSeed
-            w.desertOnWest = WorldEngine.isDesertOnWestForSeed(snap.worldSeed)
-            for (i in 0 until min(w.totalTiles, snap.blocks.size)) {
-                val rawBlock = snap.blocks[i]
-                var fMeta = snap.floraMeta.getOrElse(i) { 0 }
-                if (rawBlock == BlockId.GRASS.id) {
-                    // Migrate legacy Grass blocks to Loam Soil with visual Grass Overlay + flora variant
-                    w.blocks[i] = BlockId.DIRT.id
-                    val variant = (i * 13) and 0x03
-                    fMeta = (fMeta and (WorldEngine.GRASS_OVERLAY_BIT or WorldEngine.GRASS_FLORA_MASK).inv()) or
-                        WorldEngine.GRASS_OVERLAY_BIT or
-                        (variant shl WorldEngine.GRASS_FLORA_SHIFT)
-                } else {
-                    w.blocks[i] = rawBlock
-                }
-                w.walls[i] = snap.walls.getOrElse(i) { 0 }
-                w.naturalWalls[i] = snap.naturalWalls.getOrElse(i) { w.walls[i] }
-                w.destroyedPixelCounts[i] = snap.destroyedCounts.getOrElse(i) { 0 }
-                w.floraMeta[i] = fMeta
-                w.fluids[i] = snap.fluids.getOrElse(i) { 0f }
-                w.fluidTypes[i] = snap.fluidTypes.getOrElse(i) { 0 }
-                w.explored[i] = snap.explored.getOrElse(i) { 0 }
-            }
-            for (i in 0 until min(w.pixelRows.size, snap.pixelRows.size)) {
-                w.pixelRows[i] = snap.pixelRows[i]
-                w.sandOverlayRows[i] = snap.sandOverlayRows.getOrElse(i) { 0 }
-                w.fluidRows[i] = snap.fluidRows.getOrElse(i) { 0 }
-            }
-            if (snap.fluidRows.isEmpty()) {
-                for (i in 0 until w.totalTiles) {
-                    val fType = FluidType.fromInt(w.fluidTypes[i])
-                    if (w.fluids[i] > 0.01f && fType != FluidType.NONE) {
-                        w.setTileFluidVolume(i, fType, w.fluids[i])
-                    }
-                }
-            }
-            for (tx in 0 until w.width) {
-                var sy = 57
-                for (ty in 8 until w.height) {
-                    val bId = BlockId.fromInt(w.blocks[ty * w.width + tx])
-                    if (bId != BlockId.AIR && bId != BlockId.LEAVES && bId != BlockId.WOOD && bId != BlockId.BERRY_BUSH && bId != BlockId.CACTUS) {
-                        sy = ty
-                        break
-                    }
-                }
-                w.surfaceHeights[tx] = sy
-            }
-            w.spawnX = snap.player.spawnX
-            w.spawnY = snap.player.spawnY
-            w.markAllChunksDirty()
             worldBuffers = w
             enemies.clear()
             combatParticles.clear()
@@ -361,70 +309,90 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             fallingTrees.clear()
             floatingTexts.clear()
             swingTraces.clear()
+            wholeBlockDamageMap.clear()
+            AmbientWildlifeEngine.clear()
             activeBobber = null
 
-            livePlayer = snap.player
-            val pTx = (snap.player.x / TILE_SIZE).roundToInt().coerceIn(0, w.width - 1)
-            val pTy = (snap.player.y / TILE_SIZE).roundToInt().coerceIn(0, w.height - 1)
-            WorldEngine.updateLightingAndExploration(w, pTx, pTy, 0.9f)
+            livePlayer = meta.player
+            liveWorldTime = meta.worldTime
+            hazeExposure = 0f
+            enemySpawnTimerMs = 4000L
+
+            val pTx = (meta.player.x / TILE_SIZE).roundToInt().coerceIn(0, w.width - 1)
+            val pTy = (meta.player.y / TILE_SIZE).roundToInt().coerceIn(0, w.height - 1)
+            val startBiome = WorldEngine.getBiomeAtTile(pTx, pTy, w.width, w.height, w.desertOnWest)
+            val globalAvgSurfY = ParallaxBackgroundEngine.computeGlobalAverageSurfaceTileY(w)
+            ParallaxBackgroundEngine.resetTransitionState(startBiome, globalAvgSurfY)
+
+            val sunB = WorldEngine.computeSunBrightness(liveWorldTime)
+            WorldEngine.updateLightingAndExploration(
+                world = w,
+                playerTx = pTx,
+                playerTy = pTy,
+                sunBrightness = sunB,
+                worldTime = liveWorldTime,
+                playerExactX = meta.player.x + meta.player.width * 0.5f,
+                playerExactY = meta.player.y + meta.player.height * 0.5f
+            )
 
             _uiState.update {
                 it.copy(
                     screenState = GameScreenState.PLAYING,
-                    worldName = snap.worldName,
-                    worldSeed = snap.worldSeed,
-                    player = snap.player,
-                    inventory = snap.inventory,
-                    containerStorage = snap.containerStorage,
+                    worldName = meta.worldName,
+                    worldSeed = meta.worldSeed,
+                    player = meta.player,
+                    inventory = meta.inventory.ifEmpty { GameRegistry.createStarterInventory() },
+                    selectedHotbarIdx = meta.selectedHotbarIdx.coerceIn(0, 7),
+                    cameraZoom = meta.cameraZoom.coerceIn(1.1f, 2.75f),
+                    worldTime = meta.worldTime,
+                    activeWeather = meta.activeWeather,
+                    currentBiome = startBiome,
+                    isPlayerSheltered = WeatherAmbientEngine.isPositionSheltered(w, pTx, pTy),
+                    unlockedWorldTier = meta.unlockedWorldTier,
+                    defeatedBossIds = meta.defeatedBossIds,
+                    containerStorage = meta.containerStorage,
                     chiselFocusTx = pTx,
                     chiselFocusTy = pTy,
                     activeDrawerTab = null,
                     isFullMapOpen = false,
                     isChiselModalOpen = false,
                     activeContainerKey = null,
+                    hasSavedWorld = true,
+                    savedWorldName = meta.worldName,
                     worldRevision = it.worldRevision + 1,
                     bannerAlert = BannerAlert(
-                        title = "Resumed ${snap.worldName}",
-                        subtitle = "Seed #${snap.worldSeed} loaded from local storage",
+                        title = "Resumed ${meta.worldName}",
+                        subtitle = "Seed #${meta.worldSeed} loaded from local compressed archive",
                         colorHex = 0xFF166534
                     )
                 )
             }
             bannerClearTimeMs = System.currentTimeMillis() + 3500L
-        } catch (_: Exception) {
-            generateAndLaunchNewWorld()
         }
     }
 
     fun saveWorldNow() {
         val s = _uiState.value
         val w = worldBuffers
-        try {
-            val snap = SavedWorldSnapshot(
-                worldName = s.worldName,
-                worldSeed = s.worldSeed,
-                player = livePlayer,
-                inventory = s.inventory,
-                blocks = w.blocks.toList(),
-                walls = w.walls.toList(),
-                naturalWalls = w.naturalWalls.toList(),
-                destroyedCounts = w.destroyedPixelCounts.toList(),
-                pixelRows = w.pixelRows.toList(),
-                sandOverlayRows = w.sandOverlayRows.toList(),
-                fluidRows = w.fluidRows.toList(),
-                floraMeta = w.floraMeta.toList(),
-                fluids = w.fluids.toList(),
-                fluidTypes = w.fluidTypes.toList(),
-                explored = w.explored.toList(),
-                containerStorage = s.containerStorage
-            )
-            val encoded = json.encodeToString(snap)
-            prefs.edit()
-                .putString("saved_world", encoded)
-                .putString("saved_world_name", s.worldName)
-                .apply()
-            playTone(ToneGenerator.TONE_PROP_ACK, 40)
-            showBanner("World Saved", "${s.worldName} saved to device storage", 0xFF166534)
+        val metadata = WorldSaveMetadata(
+            formatVersion = 2,
+            worldName = s.worldName,
+            worldSeed = s.worldSeed,
+            worldTime = liveWorldTime,
+            activeWeather = s.activeWeather,
+            desertOnWest = w.desertOnWest,
+            player = livePlayer,
+            inventory = s.inventory,
+            selectedHotbarIdx = s.selectedHotbarIdx,
+            cameraZoom = s.cameraZoom,
+            unlockedWorldTier = s.unlockedWorldTier,
+            defeatedBossIds = s.defeatedBossIds,
+            containerStorage = s.containerStorage,
+            edgePortals = w.edgePortals.toList()
+        )
+        val ok = WorldSaveStorage.saveWorld(getApplication(), w, metadata)
+        if (ok) {
+            showBanner("World Saved", "${s.worldName} archived locally (GZIP v2)", 0xFF166534)
             _uiState.update {
                 it.copy(
                     player = livePlayer,
@@ -432,8 +400,20 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     savedWorldName = s.worldName
                 )
             }
-        } catch (_: Exception) {
+        } else {
+            showBanner("Save Error", "Could not write local world archive", 0xFFB52B36)
         }
+    }
+
+    fun deleteSavedWorld() {
+        WorldSaveStorage.deleteSavedWorld(getApplication())
+        _uiState.update {
+            it.copy(
+                hasSavedWorld = false,
+                savedWorldName = ""
+            )
+        }
+        showBanner("Save Deleted", "Local world archive removed", 0xFF92400E)
     }
 
     fun saveAndQuitToTitle() {
@@ -469,7 +449,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectHotbarSlot(idx: Int) {
-        playTone(ToneGenerator.TONE_PROP_BEEP, 20)
         _uiState.update {
             val slot = it.inventory.getOrNull(idx)
             val item = slot?.let { sl -> GameRegistry.ITEM_REGISTRY[sl.itemId] }
@@ -489,7 +468,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openDrawerTab(tab: DrawerTab?) {
-        playTone(ToneGenerator.TONE_PROP_BEEP, 25)
         _uiState.update {
             it.copy(
                 player = livePlayer,
@@ -502,7 +480,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setFullMapOpen(open: Boolean) {
-        playTone(ToneGenerator.TONE_PROP_BEEP, 25)
         _uiState.update {
             it.copy(
                 player = livePlayer,
@@ -514,7 +491,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleChiselModal() {
-        playTone(ToneGenerator.TONE_PROP_BEEP, 25)
         _uiState.update { state ->
             val nextOpen = !state.isChiselModalOpen
             val pTx = ((livePlayer.x + livePlayer.width * 0.5f) / TILE_SIZE).toInt().coerceIn(0, worldBuffers.width - 2)
@@ -570,7 +546,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 playerExactX = pCenterX,
                 playerExactY = pCenterY
             )
-            playTone(ToneGenerator.TONE_PROP_BEEP, 15)
             _frameTick.value += 1L
             _uiState.update { it.copy(worldRevision = it.worldRevision + 1) }
         }
@@ -605,79 +580,102 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Handles direct tap on a world tile (opening a Door, opening a Chest/Crate/Barrel,
-     * setting spawn on a Bed, or harvesting a 2x2 / 3x2 Berry Bush Cluster).
+     * Handles direct tap on a world tile (resolving multi-tile prop origins for 1x3 Doors,
+     * 2x2 Chests/Crates/Barrels, 3x2 Homestead Beds with sleep-until-dawn, or connected Berry Bushes).
      */
     fun interactWithWorldTile(tx: Int, ty: Int): Boolean {
-        if (tx !in 0 until worldBuffers.width || ty !in 0 until worldBuffers.height) return false
+        if (tx !in 1 until (worldBuffers.width - 1) || ty !in 1 until (worldBuffers.height - 1)) return false
         val s = _uiState.value
         val pCenterX = livePlayer.x + livePlayer.width * 0.5f
         val pCenterY = livePlayer.y + livePlayer.height * 0.5f
         val tileCenterX = (tx + 0.5f) * TILE_SIZE
         val tileCenterY = (ty + 0.5f) * TILE_SIZE
-        if (hypot(tileCenterX - pCenterX, tileCenterY - pCenterY) > 5.5f * TILE_SIZE) return false
+        if (hypot(tileCenterX - pCenterX, tileCenterY - pCenterY) > 6.2f * TILE_SIZE) return false
 
-        val idx = ty * worldBuffers.width + tx
-        val blockId = BlockId.fromInt(worldBuffers.blocks[idx])
-        val meta = worldBuffers.floraMeta[idx]
+        val origin = WorldParityEngine.resolvePropOriginTile(worldBuffers, tx, ty)
+        val blockId = origin.blockId
 
         when (blockId) {
             BlockId.DOOR -> {
-                worldBuffers.floraMeta[idx] = meta xor WorldEngine.DOOR_OPEN_BIT
-                worldBuffers.markChunkDirtyAtTile(tx, ty)
-                playTone(ToneGenerator.TONE_PROP_BEEP, 30)
+                val nextOpen = (origin.meta and WorldEngine.DOOR_OPEN_BIT) == 0
+                for (dy in 0 until origin.height) {
+                    val segTy = origin.originTy - dy
+                    if (segTy !in 1 until (worldBuffers.height - 1)) continue
+                    for (dx in 0 until origin.width) {
+                        val segTx = origin.originTx + dx
+                        if (segTx !in 1 until (worldBuffers.width - 1)) continue
+                        val segIdx = segTy * worldBuffers.width + segTx
+                        if (BlockId.fromInt(worldBuffers.blocks[segIdx]) == BlockId.DOOR) {
+                            worldBuffers.floraMeta[segIdx] = WorldParityEngine.packFurnitureMeta(
+                                species = origin.species,
+                                dx = dx,
+                                dy = dy,
+                                doorOpen = nextOpen
+                            )
+                            worldBuffers.markChunkDirtyAtTile(segTx, segTy)
+                        }
+                    }
+                }
+                WorldEngine.updateDynamicRoomsAround(worldBuffers, origin.originTx, origin.originTy)
                 _frameTick.value += 1L
                 return true
             }
             BlockId.CHEST, BlockId.CRATE, BlockId.BARREL -> {
-                val key = "$tx,$ty"
-                val species = meta and 0x03
+                val key = "${origin.originTx},${origin.originTy}"
+                val title = FurnitureRegistry.getContainerDisplayTitle(blockId, origin.species)
                 val existing = s.containerStorage[key] ?: List<InventorySlot?>(12) { null }
-                playTone(ToneGenerator.TONE_PROP_ACK, 35)
                 _uiState.update {
                     it.copy(
                         player = livePlayer,
                         activeContainerKey = key,
                         activeContainerBlockId = blockId,
-                        activeContainerSpecies = species,
+                        activeContainerSpecies = origin.species,
+                        activeContainerTitle = title,
                         containerStorage = it.containerStorage + (key to existing)
                     )
                 }
                 return true
             }
             BlockId.BED -> {
-                val newSpawnX = tx * TILE_SIZE.toFloat()
-                val newSpawnY = (ty - 1) * TILE_SIZE.toFloat()
-                livePlayer = livePlayer.copy(spawnX = newSpawnX, spawnY = newSpawnY)
-                playTone(ToneGenerator.TONE_PROP_ACK, 50)
-                showBanner("Homestead Spawn Point Set", "You will respawn at this Homestead Bed", 0xFF166534)
+                val newSpawnX = (origin.originTx + 1) * TILE_SIZE.toFloat()
+                val newSpawnY = (origin.originTy - 2).coerceAtLeast(2) * TILE_SIZE.toFloat()
+                val sunBrightness = WorldEngine.computeSunBrightness(liveWorldTime)
+                if (sunBrightness < 0.48f) {
+                    liveWorldTime = 0.27f // Dawn 06:30 AM
+                    val regrown = WorldParityEngine.respawnGrasslandsBerryBushes(worldBuffers)
+                    livePlayer = livePlayer.copy(
+                        spawnX = newSpawnX,
+                        spawnY = newSpawnY,
+                        hp = livePlayer.maxHp
+                    )
+                    val subtitle = if (regrown > 0) {
+                        "Spawn set • Rested until dawn & $regrown berry bushes regrew"
+                    } else {
+                        "Spawn set • Rested until dawn & restored full health"
+                    }
+                    showBanner("Rested Until Dawn", subtitle, 0xFF166534)
+                } else {
+                    livePlayer = livePlayer.copy(spawnX = newSpawnX, spawnY = newSpawnY)
+                    showBanner("Homestead Spawn Point Set", "You will respawn at this Homestead Bed", 0xFF166534)
+                }
                 _uiState.update {
-                    it.copy(player = livePlayer)
+                    it.copy(player = livePlayer, worldTime = liveWorldTime)
                 }
                 return true
             }
             BlockId.BERRY_BUSH -> {
-                // Harvest ripe berries across the connected 2x2 / 3x2 bush cluster
+                val cluster = WorldParityEngine.resolveConnectedBushTiles(worldBuffers, tx, ty)
                 var pickedClusters = 0
-                for (dy in -1..1) {
-                    for (dx in -2..2) {
-                        val btx = tx + dx
-                        val bty = ty + dy
-                        if (btx !in 0 until worldBuffers.width || bty !in 0 until worldBuffers.height) continue
-                        val bIdx = bty * worldBuffers.width + btx
-                        if (BlockId.fromInt(worldBuffers.blocks[bIdx]) == BlockId.BERRY_BUSH &&
-                            (worldBuffers.floraMeta[bIdx] and WorldEngine.BERRY_RIPE_BIT) != 0
-                        ) {
-                            worldBuffers.floraMeta[bIdx] = worldBuffers.floraMeta[bIdx] and WorldEngine.BERRY_RIPE_BIT.inv()
-                            worldBuffers.markChunkDirtyAtTile(btx, bty)
-                            pickedClusters++
-                        }
+                for (bIdx in cluster) {
+                    if ((worldBuffers.floraMeta[bIdx] and WorldEngine.BERRY_RIPE_BIT) != 0) {
+                        worldBuffers.floraMeta[bIdx] = worldBuffers.floraMeta[bIdx] and WorldEngine.BERRY_RIPE_BIT.inv()
+                        worldBuffers.markChunkDirtyAtTile(bIdx % worldBuffers.width, bIdx / worldBuffers.width)
+                        pickedClusters++
                     }
                 }
                 if (pickedClusters > 0) {
                     val yieldCount = Random.nextInt(1, 3) + (pickedClusters / 2)
                     addItemToInventory("wild_berry", yieldCount)
-                    playTone(ToneGenerator.TONE_PROP_BEEP2, 35)
                     floatingTexts.add(
                         FloatingTextEntity(
                             id = "ft_${System.nanoTime()}",
@@ -709,7 +707,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val updatedInv = insertSlotIntoList(s.inventory.toMutableList(), slot)
         if (updatedInv != null) {
             containerSlots[containerIdx] = null
-            playTone(ToneGenerator.TONE_PROP_BEEP, 25)
             _uiState.update {
                 it.copy(
                     inventory = updatedInv,
@@ -729,7 +726,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val updatedContainer = insertSlotIntoList(containerSlots, slot)
         if (updatedContainer != null) {
             invSlots[inventoryIdx] = null
-            playTone(ToneGenerator.TONE_PROP_BEEP, 25)
             _uiState.update {
                 it.copy(
                     inventory = invSlots,
@@ -753,7 +749,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 containerSlots[i] = null
             }
         }
-        playTone(ToneGenerator.TONE_PROP_ACK, 35)
         _uiState.update {
             it.copy(
                 inventory = invSlots,
@@ -779,7 +774,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        playTone(ToneGenerator.TONE_PROP_ACK, 35)
         _uiState.update {
             it.copy(
                 inventory = invSlots,
@@ -843,7 +837,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
             inv[slotIndex] = prevEquipped
             livePlayer = livePlayer.copy(equippedArmor = nextEq)
-            playTone(ToneGenerator.TONE_PROP_ACK, 35)
             state.copy(
                 inventory = inv,
                 player = livePlayer
@@ -872,7 +865,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 else -> eq
             }
             livePlayer = livePlayer.copy(equippedArmor = nextEq)
-            playTone(ToneGenerator.TONE_PROP_BEEP, 30)
             state.copy(
                 inventory = inv,
                 player = livePlayer
@@ -928,7 +920,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             modifierId = "standard"
         )
         val updated = insertSlotIntoList(inv, craftedSlot) ?: inv
-        playTone(ToneGenerator.TONE_PROP_ACK, 45)
         val itemDef = GameRegistry.ITEM_REGISTRY[recipe.resultItemId]
         showBanner("Crafted ${itemDef?.name ?: recipe.resultItemId}", "+${recipe.resultCount} added to inventory", 0xFF166534)
         _uiState.update { it.copy(inventory = updated) }
@@ -954,7 +945,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val nextModId = candidates[Random.nextInt(candidates.size)]
         val nextMod = GameRegistry.MODIFIER_PREFIXES[nextModId]!!
         inv[slotIndex] = slot.copy(modifierId = nextModId)
-        playTone(ToneGenerator.TONE_PROP_ACK, 55)
         val itemDef = GameRegistry.ITEM_REGISTRY[slot.itemId]
         showBanner(
             title = "Reforged: ${nextMod.name} ${itemDef?.name ?: ""}",
@@ -1008,8 +998,12 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         var player = livePlayer
         val prevHp = player.hp
 
-        // 1. Advance in-game day/night cycle
+        // 1. Advance in-game day/night cycle + daily 6:00 AM berry regrowth check
+        val prevWorldTime = liveWorldTime
         liveWorldTime = (liveWorldTime + dtMs * 0.0000032f) % 1.0f
+        if (prevWorldTime < 0.25f && liveWorldTime >= 0.25f) {
+            WorldParityEngine.respawnGrasslandsBerryBushes(w)
+        }
         val sunBrightness = WorldEngine.computeSunBrightness(liveWorldTime)
 
         // 2. Section 5.2: Player Movement, Buoyancy, Jump & Automatic 4-Sub-Pixel Ground Step-Up
@@ -1112,7 +1106,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             onGround = onGround,
             isCrouching = isCrouching,
             swingProgress = nextSwingProgress,
-            invulnerableMs = nextInvuln,
+            invulnerableTimer = nextInvuln,
             hitAnimTimerMs = nextHitAnim
         )
 
@@ -1126,10 +1120,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 hp = nextHp,
                 vx = kbDir * 3.1f,
                 vy = -2.5f,
-                invulnerableMs = 600L, // 36 frames @ 60 FPS
+                invulnerableTimer = 600L, // 36 frames @ 60 FPS
                 hitAnimTimerMs = 420L
             )
-            playTone(ToneGenerator.TONE_CDMA_PIP, 45)
             floatingTexts.add(
                 FloatingTextEntity(
                     id = "cact_${System.nanoTime()}",
@@ -1141,7 +1134,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        // 3. Execute active attack / excavation / building / bucket / consumable action
+        // 3. Execute active attack / excavation / whole-block / soft-terrain swap / building / bucket / consumable action
         val activeSlot = s.inventory.getOrNull(s.selectedHotbarIdx)
         val activeItem = activeSlot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
         val swingStats = WorldEngine.resolveActiveSwingStats(activeSlot, player, s.activeWeather)
@@ -1157,12 +1150,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 swingProgress = 1.0f
             )
 
-            val shouldUseNonCombatOrBuild = activeItem != null && !swingStats.isWeaponOrTool
+            val shouldUseNonCombatOrBuild = activeItem != null &&
+                !swingStats.isWeaponOrTool &&
+                !s.forceStrikeWithNonTool
 
             if (shouldUseNonCombatOrBuild && activeSlot != null) {
-                player = handleNonToolAction(player, activeSlot, activeItem, attackTargetWorldX, attackTargetWorldY)
-            } else if (activeItem != null && swingStats.isWeaponOrTool) {
-                playTone(ToneGenerator.TONE_PROP_BEEP, 20)
+                player = handleNonToolAction(player, activeSlot, activeItem, attackTargetWorldX, attackTargetWorldY, swingStats, nowMs)
+            } else {
                 val arcHalfRad = (swingStats.arcDegrees * 0.5f) * (PI.toFloat() / 180f)
                 val playerStandingY = player.y + player.height - 0.5f
                 swingTraces.add(
@@ -1176,11 +1170,38 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                         accentColorHex = swingStats.accentColorHex
                     )
                 )
-                if (activeItem.category == ItemCategory.SWORD) {
-                    // Swords deal danger exclusively to enemies
-                    applySwingToEnemies(pCenterX, pCenterY, attackAimAngle, arcHalfRad, swingStats)
+
+                // Always strike enemies in the arc (swords, axes, pickaxes, shovels, bare-hand strike)
+                applySwingToEnemies(pCenterX, pCenterY, attackAimAngle, arcHalfRad, swingStats)
+
+                // Whole-block damage for player-placed blocks, stations & multi-tile furniture
+                val prefTx = floor(attackTargetWorldX / TILE_SIZE).toInt().coerceIn(1, w.width - 2)
+                val prefTy = floor(attackTargetWorldY / TILE_SIZE).toInt().coerceIn(1, w.height - 2)
+                val wholeHit = if (activeItem?.category != ItemCategory.SWORD) {
+                    WorldParityEngine.applyWholeBlockSwingHit(
+                        world = w,
+                        damageMap = wholeBlockDamageMap,
+                        softTerrainSwapMode = false,
+                        pivotX = pCenterX,
+                        pivotY = pCenterY,
+                        aimAngleRad = attackAimAngle,
+                        preferredTx = prefTx,
+                        preferredTy = prefTy,
+                        swingStats = swingStats,
+                        activeItem = activeItem,
+                        activeWeather = s.activeWeather,
+                        unlockedWorldTier = s.unlockedWorldTier,
+                        outParticles = combatParticles,
+                        nowMs = nowMs
+                    )
+                } else null
+
+                if (wholeHit != null && wholeHit.hit) {
+                    if (wholeHit.broken) {
+                        handleBrokenWholeBlock(w, wholeHit)
+                    }
                 } else {
-                    // Pickaxes (above standing level), Shovels (under standing level), Axes (trees/bushes/cacti)
+                    // Per-pixel carving on natural terrain, trees, bushes, cacti (including Sword foliage slicing)
                     WorldEngine.applySwingArcPerPixelDestruction(
                         world = w,
                         centerX = pCenterX,
@@ -1191,7 +1212,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                         activeItem = activeItem,
                         activeWeather = s.activeWeather,
                         outDrops = droppedPixels,
-                        outFallingTrees = fallingTrees
+                        outFallingTrees = fallingTrees,
+                        unlockedWorldTier = s.unlockedWorldTier
                     )
                 }
             }
@@ -1211,7 +1233,19 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             simAccumulator32Ms %= 32L
             fluidTickCounter++
             WorldEngine.stepFluidSimulation(w, pTx, pTy, fluidTickCounter, s.activeWeather, fallingTrees, droppedPixels)
+            WorldParityEngine.computePlayerSandHeadGuard(w, player)
             WorldEngine.stepSandPhysics(w, pTx, pTy, fallingTrees, droppedPixels)
+            player = WorldParityEngine.liftPlayerOutOfSettlingSand(w, player)
+            if (fluidTickCounter % 4 == 0) {
+                WorldParityEngine.evaluateSandShiftFloraSupport(
+                    world = w,
+                    minTx = pTx - 18,
+                    maxTx = pTx + 18,
+                    minTy = pTy - 14,
+                    maxTy = pTy + 14,
+                    outDrops = droppedPixels
+                )
+            }
             stepSkyBorneMonsoonRain(w, pTx, pTy, s.activeWeather)
         }
 
@@ -1229,18 +1263,28 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             WorldEngine.stepGrassSpreadTick(w, pTx, pTy)
         }
 
-        // Section 5.5: Shelter Haze Exposure Interpolation
+        // Section 5.5: Shelter-Aware Weather Haze Exposure Interpolation
         val overworldBiomeAtPlayer = WorldEngine.getBiomeAtTile(pTx, pTy, w.width, w.height, w.desertOnWest)
-        val isUnderRoof = hasSolidRoofAbove(w, pTx, pTy)
-        val isOutsideWall = w.walls[pTy * w.width + pTx] == WallId.NONE.id
-        val isAboveSurface = pTy <= w.surfaceHeights[pTx] + 1
+        val isSheltered = WeatherAmbientEngine.isPositionSheltered(w, pTx, pTy)
+        val isAboveSurface = pTy <= w.surfaceHeights[pTx] + 2
         val targetHaze = if (s.activeWeather != WeatherId.CLEAR &&
             isAboveSurface &&
             overworldBiomeAtPlayer in weatherDef.allowedBiomes &&
-            !isUnderRoof &&
-            isOutsideWall
+            !isSheltered
         ) 1.0f else 0.0f
         hazeExposure += (targetHaze - hazeExposure) * min(1f, dtMs * 0.0045f)
+
+        // 4b. Step Ambient Wildlife (13 biome/time species, max 20 critters)
+        AmbientWildlifeEngine.update(
+            world = w,
+            cameraCenterX = pCenterX,
+            cameraCenterY = pCenterY,
+            viewWorldW = liveViewportWorldW,
+            viewWorldH = liveViewportWorldH,
+            sunBrightness = sunBrightness,
+            isPaused = false,
+            dtMs = dtMs.toFloat()
+        )
 
         // 5. Step Dropped Material Pixel Entities (3x3 world px with magnet pickup)
         val dropIter = droppedPixels.iterator()
@@ -1251,7 +1295,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             val dist = hypot(dx, dy)
             if (dist < 14f) {
                 addItemToInventory(d.pixelItemId, d.pixelCount)
-                playTone(ToneGenerator.TONE_PROP_BEEP2, 15)
                 dropIter.remove()
                 continue
             }
@@ -1280,7 +1323,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         // 6. Section 7: Step 13-Archetype Multi-Phase Enemy Spawning & Locomotion State Machines
         player = stepEnemiesTick(w, player, dtMs, dtFactor, sunBrightness)
 
-        // 7. Step Combat Particles, Swing Traces & Floating Text
+        // 7. Step Combat Particles, Swing Traces, Whole-Block Decay & Floating Text
         val partIter = combatParticles.iterator()
         while (partIter.hasNext()) {
             val pt = partIter.next()
@@ -1306,6 +1349,15 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
         // 8. Dynamic Sub-Pixel Volumetric Lighting & Exploration (runs immediately on any 2x2 sub-pixel removal!)
         hudSyncCounter++
+        if (hudSyncCounter % 30 == 0 && wholeBlockDamageMap.isNotEmpty()) {
+            val dmgIter = wholeBlockDamageMap.entries.iterator()
+            while (dmgIter.hasNext()) {
+                val entry = dmgIter.next()
+                if (nowMs - entry.value.lastHitTimeMs > 6500L) {
+                    dmgIter.remove()
+                }
+            }
+        }
         if (w.subPixelLightingDirty || pTx != lastLitPlayerTx || pTy != lastLitPlayerTy || hudSyncCounter % 8 == 0) {
             lastLitPlayerTx = pTx
             lastLitPlayerTy = pTy
@@ -1337,19 +1389,91 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (overworldBiomeAtPlayer != s.currentBiome ||
                 player.hp != s.player.hp ||
+                isSheltered != s.isPlayerSheltered ||
                 stations != s.nearbyStations ||
-                clearBanner
+                clearBanner ||
+                hudSyncCounter % 36 == 0
             ) {
                 _uiState.update {
                     it.copy(
                         player = player,
                         worldTime = liveWorldTime,
                         currentBiome = overworldBiomeAtPlayer,
+                        isPlayerSheltered = isSheltered,
                         nearbyStations = stations,
                         bannerAlert = if (clearBanner) null else it.bannerAlert
                     )
                 }
             }
+        }
+    }
+
+    private fun handleBrokenWholeBlock(world: WorldBuffers, hit: WorldParityEngine.WholeBlockHitResult) {
+        val origin = WorldParityEngine.resolvePropOriginTile(world, hit.tx, hit.ty)
+        val species = origin.species
+        val blockId = origin.blockId
+
+        // If breaking a container, spill any stored items as pickups/inventory before clearing
+        if (blockId == BlockId.CHEST || blockId == BlockId.CRATE || blockId == BlockId.BARREL) {
+            val key = "${origin.originTx},${origin.originTy}"
+            val stored = _uiState.value.containerStorage[key]
+            if (stored != null) {
+                for (slot in stored) {
+                    if (slot != null && slot.count > 0) {
+                        addItemToInventory(slot.itemId, slot.count)
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        containerStorage = it.containerStorage - key,
+                        activeContainerKey = if (it.activeContainerKey == key) null else it.activeContainerKey
+                    )
+                }
+            }
+        }
+
+        WorldParityEngine.clearMultiTileFurniture(world, origin, wholeBlockDamageMap)
+        WorldEngine.updateDynamicRoomsAround(world, origin.originTx, origin.originTy)
+
+        val dropX = (origin.originTx + origin.width * 0.5f) * TILE_SIZE
+        val dropY = (origin.originTy - origin.height * 0.5f + 0.5f) * TILE_SIZE
+        val furnItemId = FurnitureRegistry.getFurnitureDropItemId(blockId, species)
+        if (furnItemId != null) {
+            val itemDef = GameRegistry.ITEM_REGISTRY[furnItemId]
+            droppedPixels.add(
+                DroppedPixelEntity(
+                    id = "wb_${System.nanoTime()}",
+                    pixelItemId = furnItemId,
+                    pixelCount = 1,
+                    x = dropX,
+                    y = dropY,
+                    vx = (Random.nextFloat() - 0.5f) * 1.8f,
+                    vy = -2.2f,
+                    colorHex = itemDef?.iconColorHex ?: 0xFFB66F36,
+                    accentColorHex = itemDef?.iconAccentHex ?: 0xFFE6AE68
+                )
+            )
+        } else {
+            val blockMeta = GameRegistry.BLOCK_REGISTRY[blockId]
+            val dropItemId = if (blockId == BlockId.WOOD_PLANK || blockId == BlockId.WOOD) {
+                FurnitureRegistry.getWoodPixelItemIdForSpecies(species)
+            } else {
+                blockMeta?.dropPixelItemId ?: "dirt_pixels"
+            }
+            val dropCount = if (blockId == BlockId.TORCH) 1 else PIXELS_PER_FULL_BLOCK
+            droppedPixels.add(
+                DroppedPixelEntity(
+                    id = "wb_${System.nanoTime()}",
+                    pixelItemId = dropItemId,
+                    pixelCount = dropCount,
+                    x = dropX,
+                    y = dropY,
+                    vx = (Random.nextFloat() - 0.5f) * 1.8f,
+                    vy = -2.0f,
+                    colorHex = blockMeta?.primaryColorHex ?: 0xFF94A3B8,
+                    accentColorHex = blockMeta?.accentColorHex ?: 0xFFCBD5E1
+                )
+            )
         }
     }
 
@@ -1431,7 +1555,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         slot: InventorySlot,
         item: ItemDefinition,
         targetWorldX: Float,
-        targetWorldY: Float
+        targetWorldY: Float,
+        swingStats: ResolvedSwingStats,
+        nowMs: Long
     ): PlayerState {
         val s = _uiState.value
         val w = worldBuffers
@@ -1445,7 +1571,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 val inv = s.inventory.toMutableList()
                 val rem = slot.count - 1
                 inv[s.selectedHotbarIdx] = if (rem > 0) slot.copy(count = rem) else null
-                playTone(ToneGenerator.TONE_PROP_ACK, 40)
                 floatingTexts.add(
                     FloatingTextEntity(
                         id = "heal_${System.nanoTime()}",
@@ -1465,10 +1590,10 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val tx = floor(targetWorldX / TILE_SIZE).toInt().coerceIn(1, w.width - 2)
-        val ty = floor(targetWorldY / TILE_SIZE).toInt().coerceIn(1, w.height - 3)
+        val ty = floor(targetWorldY / TILE_SIZE).toInt().coerceIn(1, w.height - 2)
         val tileCenterX = (tx + 0.5f) * TILE_SIZE
         val tileCenterY = (ty + 0.5f) * TILE_SIZE
-        if (hypot(tileCenterX - pCenterX, tileCenterY - pCenterY) > item.reachTiles * TILE_SIZE + 14f) return player
+        if (hypot(tileCenterX - pCenterX, tileCenterY - pCenterY) > item.reachTiles * TILE_SIZE + 16f) return player
 
         val idx = ty * w.width + tx
 
@@ -1479,7 +1604,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             val rowOffset = idx * PIXELS_PER_BLOCK_SIDE + localPy
             val alreadyCarved = (w.pixelRows[rowOffset] and (1 shl localPx)) != 0
             if (WorldEngine.sculptSubPixelWithChisel(w, tx, ty, localPx, localPy, carve = !alreadyCarved, outFallingTrees = fallingTrees)) {
-                playTone(ToneGenerator.TONE_PROP_BEEP, 15)
                 _uiState.update { it.copy(worldRevision = it.worldRevision + 1) }
             }
             return player
@@ -1494,7 +1618,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     activeBobber = null
                 } else if (bobber.timerMs >= 260L) {
                     activeBobber = null
-                    playTone(ToneGenerator.TONE_PROP_BEEP, 20)
                 }
                 return player
             }
@@ -1523,41 +1646,39 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     waitUntilBiteMs = Random.nextLong(1700L, 3100L),
                     biteWindowMs = 950L
                 )
-                playTone(ToneGenerator.TONE_PROP_BEEP2, 30)
             }
             return player
         }
 
-        // 4. Bucket scoop / pour fluid
+        // 4. Bucket: full web 3x3 scoop + top-up + 5-tile spread pour + metal hazard gate
         if (item.utilityKind == UtilityToolKind.BUCKET && item.bucketConfig != null) {
-            val payload = slot.fluidPayload ?: FluidContainerPayload()
-            val inv = s.inventory.toMutableList()
-            if (payload.amountPixels <= 0 || payload.fluidType == FluidType.NONE) {
-                val tileVol = w.fluids[idx]
-                val tileType = FluidType.fromInt(w.fluidTypes[idx])
-                if (tileVol > 0.1f && tileType in item.bucketConfig.allowedFluids) {
-                    val scoopedPixels = (tileVol * 64f).roundToInt().coerceIn(8, 64)
-                    w.setTileFluidVolume(idx, FluidType.NONE, 0f)
-                    inv[s.selectedHotbarIdx] = slot.copy(
-                        fluidPayload = FluidContainerPayload(tileType, scoopedPixels)
-                    )
-                    playTone(ToneGenerator.TONE_PROP_BEEP2, 35)
+            val res = WorldParityEngine.executeBucketWorldAction(w, tx, ty, slot, item)
+            when (res.status) {
+                BucketActionStatus.SCOOPED, BucketActionStatus.POURED -> {
+                    val inv = s.inventory.toMutableList()
+                    inv[s.selectedHotbarIdx] = slot.copy(fluidPayload = res.nextPayload)
+                    spawnCombatParticles(tileCenterX, tileCenterY, 5, res.fluidType.surfaceColorHex)
                     _uiState.update { it.copy(inventory = inv) }
                 }
-            } else {
-                if (!WorldEngine.isTileSolidForCollision(w, tx, ty)) {
-                    w.addFluidSubPixels(idx, payload.fluidType, payload.amountPixels)
-                    inv[s.selectedHotbarIdx] = slot.copy(
-                        fluidPayload = FluidContainerPayload(FluidType.NONE, 0)
+                BucketActionStatus.BLOCKED -> {
+                    val msg = res.message ?: "Needs Metal Bucket!"
+                    floatingTexts.add(
+                        FloatingTextEntity(
+                            id = "bkt_${System.nanoTime()}",
+                            x = tileCenterX,
+                            y = tileCenterY - 10f,
+                            text = msg,
+                            colorHex = 0xFFFB923C
+                        )
                     )
-                    playTone(ToneGenerator.TONE_PROP_ACK, 35)
-                    _uiState.update { it.copy(inventory = inv) }
+                    showBanner("Hazard Fluid Blocked", msg, 0xFFEA580C)
                 }
+                BucketActionStatus.NOOP -> {}
             }
             return player
         }
 
-        // 3. Place Background Wall
+        // 5. Place Background Wall
         val placesWall = item.placesWallId
         if (placesWall != null) {
             if (w.walls[idx] != placesWall.id && slot.count >= item.pixelsPerPlacement) {
@@ -1566,34 +1687,116 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 val inv = s.inventory.toMutableList()
                 val left = slot.count - item.pixelsPerPlacement
                 inv[s.selectedHotbarIdx] = if (left > 0) slot.copy(count = left) else null
-                playTone(ToneGenerator.TONE_PROP_BEEP, 25)
                 _uiState.update { it.copy(inventory = inv) }
             }
             return player
         }
 
-        // 4. Plant Tree Seed (places BlockId.TREE_SAPLING which matures via Section 3.5 or grows if watered)
+        // 6. Plant Tree Seed (places BlockId.TREE_SAPLING which matures via Section 3.5 or grows if watered)
         if (item.category == ItemCategory.TREE_SEED) {
             val belowBlock = BlockId.fromInt(w.blocks[(ty + 1) * w.width + tx])
             if (w.blocks[idx] == BlockId.AIR.id && (belowBlock == BlockId.GRASS || belowBlock == BlockId.DIRT || belowBlock == BlockId.SNOW)) {
                 w.blocks[idx] = BlockId.TREE_SAPLING.id
-                w.floraMeta[idx] = item.woodSpecies and 0x03
+                w.floraMeta[idx] = (item.woodSpecies ?: 0) and 0x03
                 w.markChunkDirtyAtTile(tx, ty)
                 val inv = s.inventory.toMutableList()
                 val left = slot.count - 1
                 inv[s.selectedHotbarIdx] = if (left > 0) slot.copy(count = left) else null
-                playTone(ToneGenerator.TONE_PROP_ACK, 40)
                 _uiState.update { it.copy(inventory = inv) }
             }
             return player
         }
 
-        // 5. Place Solid Block, Station, or Furniture Prop (triggers Section 4 Dynamic Room Wall Check!)
+        // 7. Soft-Terrain Swap OR Place Solid Block / Multi-Tile Station / Furniture Prop
         val placesBlock = item.placesBlockId ?: return player
         val cost = item.pixelsPerPlacement.coerceAtLeast(1)
-        if (slot.count < cost || w.blocks[idx] != BlockId.AIR.id) return player
+        if (slot.count < cost) return player
 
+        val existingBlock = BlockId.fromInt(w.blocks[idx])
+        val (fw, fh) = FurnitureRegistry.getFurnitureFootprint(placesBlock)
+
+        // Soft-terrain swap: when holding a 1x1 block resource and aiming at soft natural terrain
+        if (fw == 1 && fh == 1 && existingBlock != BlockId.AIR && WorldParityEngine.isHeldResourceItem(item) &&
+            WorldParityEngine.isSoftSwappableTerrainBlock(existingBlock) &&
+            (w.floraMeta[idx] and WorldEngine.PLAYER_PLACED_BIT) == 0
+        ) {
+            val swapHit = WorldParityEngine.applyWholeBlockSwingHit(
+                world = w,
+                damageMap = wholeBlockDamageMap,
+                softTerrainSwapMode = true,
+                pivotX = pCenterX,
+                pivotY = pCenterY,
+                aimAngleRad = attackAimAngle,
+                preferredTx = tx,
+                preferredTy = ty,
+                swingStats = swingStats,
+                activeItem = item,
+                activeWeather = s.activeWeather,
+                unlockedWorldTier = s.unlockedWorldTier,
+                outParticles = combatParticles,
+                nowMs = nowMs
+            )
+            if (swapHit != null && swapHit.broken) {
+                val oldMeta = GameRegistry.BLOCK_REGISTRY[existingBlock]
+                val dropItemId = oldMeta?.dropPixelItemId ?: "dirt_pixels"
+                val dropCount = swapHit.remainingIntactPixels.coerceAtLeast(1)
+                droppedPixels.add(
+                    DroppedPixelEntity(
+                        id = "swap_${System.nanoTime()}",
+                        pixelItemId = dropItemId,
+                        pixelCount = dropCount,
+                        x = tileCenterX,
+                        y = tileCenterY,
+                        vx = (Random.nextFloat() - 0.5f) * 1.6f,
+                        vy = -1.8f,
+                        colorHex = oldMeta?.primaryColorHex ?: 0xFF8C5A3C,
+                        accentColorHex = oldMeta?.accentColorHex ?: 0xFFB07A55
+                    )
+                )
+                wholeBlockDamageMap.remove(idx)
+                WorldParityEngine.evictOverlaySandFromTile(w, idx)
+                w.blocks[idx] = placesBlock.id
+                w.destroyedPixelCounts[idx] = 0
+                WorldEngine.resetTilePixels(w, idx)
+                w.floraMeta[idx] = ((item.woodSpecies ?: 0) and 0x03) or WorldEngine.PLAYER_PLACED_BIT
+                w.markChunkDirtyAtTile(tx, ty)
+                WorldEngine.updateDynamicRoomsAround(w, tx, ty)
+
+                val inv = s.inventory.toMutableList()
+                val left = slot.count - cost
+                inv[s.selectedHotbarIdx] = if (left > 0) slot.copy(count = left) else null
+                _uiState.update { it.copy(inventory = inv) }
+            }
+            return player
+        }
+
+        // Standard placement into AIR (supports multi-tile 2x2 / 3x2 / 1x3 / 2x3 furniture & stations)
         val meta = GameRegistry.BLOCK_REGISTRY[placesBlock] ?: return player
+        if (fw > 1 || fh > 1) {
+            if (!WorldParityEngine.canPlaceMultiTileFurniture(w, tx, ty, placesBlock)) return player
+            if (meta.solid) {
+                val propLeft = tx * TILE_SIZE.toFloat()
+                val propRight = (tx + fw) * TILE_SIZE.toFloat()
+                val propTop = (ty - fh + 1) * TILE_SIZE.toFloat()
+                val propBottom = (ty + 1) * TILE_SIZE.toFloat()
+                val overlapsPlayer = player.x + player.width > propLeft &&
+                    player.x < propRight &&
+                    player.y + player.height > propTop &&
+                    player.y < propBottom
+                if (overlapsPlayer) return player
+            }
+            WorldParityEngine.stampMultiTileFurniture(w, tx, ty, placesBlock, (item.woodSpecies ?: 0) and 0x03)
+            if (meta.solid || placesBlock == BlockId.DOOR) {
+                WorldEngine.updateDynamicRoomsAround(w, tx, ty)
+            }
+            val inv = s.inventory.toMutableList()
+            val left = slot.count - cost
+            inv[s.selectedHotbarIdx] = if (left > 0) slot.copy(count = left) else null
+            _uiState.update { it.copy(inventory = inv) }
+            return player
+        }
+
+        if (w.blocks[idx] != BlockId.AIR.id) return player
         if (meta.solid) {
             val tileLeft = tx * TILE_SIZE.toFloat()
             val tileRight = (tx + 1) * TILE_SIZE.toFloat()
@@ -1606,10 +1809,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             if (overlapsPlayer) return player
         }
 
+        WorldParityEngine.evictOverlaySandFromTile(w, idx)
         w.blocks[idx] = placesBlock.id
         w.destroyedPixelCounts[idx] = 0
         WorldEngine.resetTilePixels(w, idx)
-        w.floraMeta[idx] = (item.woodSpecies and 0x03) or WorldEngine.PLAYER_PLACED_BIT
+        w.floraMeta[idx] = ((item.woodSpecies ?: 0) and 0x03) or WorldEngine.PLAYER_PLACED_BIT
         w.markChunkDirtyAtTile(tx, ty)
 
         if (meta.solid && ty + 1 < w.height) {
@@ -1627,7 +1831,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val inv = s.inventory.toMutableList()
         val left = slot.count - cost
         inv[s.selectedHotbarIdx] = if (left > 0) slot.copy(count = left) else null
-        playTone(ToneGenerator.TONE_PROP_BEEP, 25)
         _uiState.update { it.copy(inventory = inv) }
         return player
     }
@@ -1674,14 +1877,12 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 if (bobber.timerMs >= bobber.waitUntilBiteMs) {
                     bobber.phase = FishingBobberPhase.BITE
                     bobber.timerMs = 0L
-                    playTone(ToneGenerator.TONE_PROP_ACK, 45)
                     spawnCombatParticles(bobber.x, bobber.y, 6, 0xFF38BDF8)
                 }
             }
             FishingBobberPhase.BITE -> {
                 bobber.y = bobber.targetWaterY + 3.5f + sin(bobber.timerMs * 0.03f) * 1.2f
                 if (bobber.timerMs >= bobber.biteWindowMs) {
-                    // Auto-reel or reset after bite window
                     if (attackActive) {
                         reelInFishingCatch(bobber, world)
                         activeBobber = null
@@ -1714,7 +1915,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
         addItemToInventory(caughtId, caughtCount)
         val itemDef = GameRegistry.ITEM_REGISTRY[caughtId]
-        playTone(ToneGenerator.TONE_PROP_ACK, 55)
         spawnCombatParticles(bobber.x, bobber.y, 8, colorHex)
         floatingTexts.add(
             FloatingTextEntity(
@@ -1861,7 +2061,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     val py = tree.pivotWorldY + localY * cosA
                     spawnCombatParticles(px, py, 4, if (sample <= 2) woodColor else leafColor)
                 }
-                playTone(ToneGenerator.TONE_PROP_ACK, 40)
                 iter.remove()
             }
         }
@@ -1906,11 +2105,22 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val pCenterY = curPlayer.y + curPlayer.height * 0.5f
         val isDaytime = sunBrightness >= 0.42f
 
-        // Section 7.1: Spawn Attempt every 12,000 ms (MAX_ACTIVE_ENEMIES = 5)
+        // Section 7.1: Spawn Attempt every 12,000 ms (MAX_ACTIVE_ENEMIES = 5) using parity viewport & safe-zone spawner
         enemySpawnTimerMs += dtMs
-        if (enemySpawnTimerMs >= 12_000L && enemies.size < 5) {
+        if (enemySpawnTimerMs >= WorldParityEngine.ENEMY_SPAWN_INTERVAL_MS && enemies.size < WorldParityEngine.MAX_ACTIVE_ENEMIES) {
             enemySpawnTimerMs = 0L
-            trySpawnOffscreenBibleEnemy(world, curPlayer, isDaytime)
+            val camLeftX = (pCenterX - liveViewportWorldW * 0.5f).coerceIn(0f, (world.width * TILE_SIZE - liveViewportWorldW).coerceAtLeast(0f))
+            val camTopY = (pCenterY - liveViewportWorldH * 0.5f).coerceIn(0f, (world.height * TILE_SIZE - liveViewportWorldH).coerceAtLeast(0f))
+            WorldParityEngine.trySpawnEnemyParity(
+                world = world,
+                enemies = enemies,
+                player = curPlayer,
+                cameraX = camLeftX,
+                cameraY = camTopY,
+                viewWorldW = liveViewportWorldW,
+                viewWorldH = liveViewportWorldH,
+                sunBrightness = sunBrightness
+            )
         }
 
         val iter = enemies.iterator()
@@ -1995,7 +2205,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     val defense = WorldEngine.getPlayerGearStats(curPlayer).totalDefense
                     val netDmg = max(2, e.contactDamage - floor(defense * 0.45f).toInt())
                     val nextHp = curPlayer.hp - netDmg
-                    playTone(ToneGenerator.TONE_CDMA_PIP, 50)
                     floatingTexts.add(
                         FloatingTextEntity(
                             id = "phit_${System.nanoTime()}",
@@ -2014,7 +2223,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                             vx = 0f,
                             vy = 0f,
                             hp = curPlayer.maxHp,
-                            invulnerableMs = 1400L,
+                            invulnerableTimer = 1400L,
                             hitAnimTimerMs = 720L
                         )
                     } else {
@@ -2022,7 +2231,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                             hp = nextHp,
                             vx = kbDir * 3.4f,
                             vy = -2.8f,
-                            invulnerableMs = 700L,
+                            invulnerableTimer = 700L,
                             hitAnimTimerMs = 420L
                         )
                     }
@@ -2469,12 +2678,12 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             if (safeZoneOrBlocked) return@repeat
 
             val spawnBiome = WorldEngine.getBiomeAtTile(sTx, sTy, world.width, world.height, world.desertOnWest)
-            val eligible = GameRegistry.ENEMY_ARCHETYPES.filter { def ->
+            val eligible = GameRegistry.ENEMY_ARCHETYPES.values.filter { def ->
                 spawnBiome in def.biomes &&
                     (!def.diurnalOnly || isDaytime) &&
                     (!def.nocturnalOnly || !isDaytime)
             }
-            val chosen = eligible.randomOrNull() ?: GameRegistry.ENEMY_ARCHETYPES.first()
+            val chosen = eligible.randomOrNull() ?: GameRegistry.ENEMY_ARCHETYPES.values.first()
 
             enemies.add(
                 EnemyEntity(
@@ -2544,13 +2753,5 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         return false
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        try {
-            toneGen?.release()
-        } catch (_: Exception) {
-        }
     }
 }

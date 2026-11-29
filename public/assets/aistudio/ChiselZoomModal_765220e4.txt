@@ -1,0 +1,582 @@
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  ChevronDown,
+  Crosshair,
+  Hammer,
+  Pause,
+  RotateCcw,
+} from 'lucide-react';
+import { BlockId, PIXELS_PER_BLOCK_SIDE, WallId } from '../types/game';
+import { isFurnitureBlockId } from '../constants/furnitureRegistry';
+import { BLOCK_REGISTRY, WALL_COLORS } from '../constants/registry';
+import {
+  drawBlockTileFromSpriteAtlas,
+  getTileAtlasManager,
+} from '../engine/tileAtlas';
+import {
+  drawAutoPlatformSupportBeamIfNeeded,
+  drawCraftedPlayerBlockTile,
+  drawFurnitureOrPlatformTile,
+  isTilePlayerPlaced,
+} from '../engine/furnitureAtlas';
+import { TILE_SIZE, WorldBuffers } from '../engine/worldGen';
+
+export interface ChiselZoomModalProps {
+  isChiselEquipped: boolean;
+  isOpen: boolean;
+  onToggleOpen: () => void;
+  focusTx: number;
+  focusTy: number;
+  playerCenterTx: number;
+  playerCenterTy: number;
+  maxOffsetTiles: number;
+  world: WorldBuffers | null;
+  revision: number;
+  onMoveFocus: (dTx: number, dTy: number) => void;
+  onCenterFocus: () => void;
+  onSculptSubPixel: (
+    tx: number,
+    ty: number,
+    px: number,
+    py: number,
+    mode: 'carve' | 'restore'
+  ) => void;
+}
+
+const ZOOM_CANVAS_SIZE = 256; // 2x2 tiles = 16x16 sub-pixels -> 16 screen pixels per sub-pixel
+const SUB_PIXELS_TOTAL_SIDE = PIXELS_PER_BLOCK_SIDE * 2; // 16 sub-pixels across 2 tiles
+const SCREEN_PX_PER_SUBPIXEL = ZOOM_CANVAS_SIZE / SUB_PIXELS_TOTAL_SIDE; // 16px
+
+export const ChiselZoomModal: React.FC<ChiselZoomModalProps> = ({
+  isChiselEquipped,
+  isOpen,
+  onToggleOpen,
+  focusTx,
+  focusTy,
+  playerCenterTx,
+  playerCenterTy,
+  maxOffsetTiles,
+  world,
+  revision,
+  onMoveFocus,
+  onCenterFocus,
+  onSculptSubPixel,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const isPointerDownRef = useRef(false);
+  const lastSculptKeyRef = useRef<string | null>(null);
+  const [sculptMode, setSculptMode] = useState<'carve' | 'restore'>('carve');
+  const [hoverSubPx, setHoverSubPx] = useState<{ gx: number; gy: number } | null>(null);
+
+  const offsetDx = focusTx - playerCenterTx;
+  const offsetDy = focusTy - playerCenterTy;
+  const canMoveLeft = offsetDx > -maxOffsetTiles;
+  const canMoveRight = offsetDx < maxOffsetTiles - 1;
+  const canMoveUp = offsetDy > -maxOffsetTiles;
+  const canMoveDown = offsetDy < maxOffsetTiles - 1;
+
+  // Render the magnified 2x2 tile view whenever world state, focus coordinates, or hover changes
+  useEffect(() => {
+    if (!isOpen || !world) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    if (!offscreenRef.current) {
+      const off = document.createElement('canvas');
+      off.width = TILE_SIZE * 2;
+      off.height = TILE_SIZE * 2;
+      offscreenRef.current = off;
+    }
+    const offCanvas = offscreenRef.current;
+    const offCtx = offCanvas.getContext('2d');
+    if (!offCtx) return;
+
+    offCtx.clearRect(0, 0, TILE_SIZE * 2, TILE_SIZE * 2);
+    const atlas = getTileAtlasManager();
+    const subPixelWorldPx = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+
+    for (let dy = 0; dy < 2; dy++) {
+      for (let dx = 0; dx < 2; dx++) {
+        const tx = focusTx + dx;
+        const ty = focusTy + dy;
+        const localWx = dx * TILE_SIZE;
+        const localWy = dy * TILE_SIZE;
+
+        if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) {
+          offCtx.fillStyle = '#090D16';
+          offCtx.fillRect(localWx, localWy, TILE_SIZE, TILE_SIZE);
+          continue;
+        }
+
+        const idx = ty * world.width + tx;
+        const blockId = world.blocks[idx] as BlockId;
+        const wallId = world.walls[idx] as WallId;
+        const destroyedCount = world.destroyedPixelCounts[idx];
+
+        // Sky / subterranean backdrop
+        offCtx.fillStyle = '#0F172A';
+        offCtx.fillRect(localWx, localWy, TILE_SIZE, TILE_SIZE);
+
+        // Background wall if visible
+        if (wallId !== WallId.NONE) {
+          const wCol = WALL_COLORS[wallId];
+          if (wCol) {
+            offCtx.fillStyle = wCol.color;
+            offCtx.fillRect(localWx, localWy, TILE_SIZE, TILE_SIZE);
+            offCtx.fillStyle = wCol.border;
+            offCtx.fillRect(localWx, localWy, TILE_SIZE, 1);
+            offCtx.fillRect(localWx, localWy, 1, TILE_SIZE);
+          }
+        }
+
+        if (blockId === BlockId.AIR) {
+          drawAutoPlatformSupportBeamIfNeeded(offCtx, world, tx, ty, localWx, localWy);
+          continue;
+        }
+
+        const bMeta = BLOCK_REGISTRY[blockId];
+        if (!bMeta) continue;
+
+        if (blockId === BlockId.BEDROCK) {
+          offCtx.fillStyle = '#000000';
+          offCtx.fillRect(localWx, localWy, TILE_SIZE, TILE_SIZE);
+          continue;
+        }
+
+        if (isFurnitureBlockId(blockId)) {
+          drawFurnitureOrPlatformTile(
+            offCtx,
+            world,
+            tx,
+            ty,
+            localWx,
+            localWy,
+            blockId,
+            destroyedCount,
+            idx
+          );
+        } else if (blockId === BlockId.TORCH) {
+          offCtx.fillStyle = '#92400E';
+          offCtx.fillRect(localWx + 6, localWy + 7, 3, 8);
+          offCtx.fillStyle = '#F59E0B';
+          offCtx.fillRect(localWx + 5, localWy + 3, 5, 5);
+          offCtx.fillStyle = '#FEF08A';
+          offCtx.fillRect(localWx + 6, localWy + 4, 3, 3);
+        } else {
+          const tileMeta = world.floraMeta ? world.floraMeta[idx] : 0;
+          const useCraftedBlockStyle =
+            blockId !== BlockId.SAND &&
+            blockId !== BlockId.CACTUS &&
+            blockId !== BlockId.LEAVES &&
+            (isTilePlayerPlaced(tileMeta) ||
+              blockId === BlockId.WOOD_PLANK ||
+              blockId === BlockId.STONE_BRICK ||
+              blockId === BlockId.GLASS);
+
+          const drawnByAtlas = useCraftedBlockStyle
+            ? drawCraftedPlayerBlockTile(
+                offCtx,
+                world,
+                tx,
+                ty,
+                localWx,
+                localWy,
+                blockId,
+                destroyedCount,
+                idx
+              )
+            : drawBlockTileFromSpriteAtlas(
+                offCtx,
+                atlas,
+                world,
+                tx,
+                ty,
+                localWx,
+                localWy,
+                blockId,
+                destroyedCount,
+                idx
+              );
+
+          if (!drawnByAtlas) {
+            const pRowBase = idx * PIXELS_PER_BLOCK_SIDE;
+            for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+              const rowBits = world.pixelRows[pRowBase + py];
+              for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+                if ((rowBits & (1 << px)) === 0) {
+                  offCtx.fillStyle = bMeta.primaryColor;
+                  offCtx.fillRect(
+                    localWx + px * subPixelWorldPx,
+                    localWy + py * subPixelWorldPx,
+                    subPixelWorldPx,
+                    subPixelWorldPx
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        // Loose sand overlay grains if present
+        if (
+          blockId !== BlockId.SAND &&
+          world.sandOverlayCounts &&
+          world.sandOverlayCounts[idx] > 0 &&
+          world.sandOverlayRows
+        ) {
+          const pRowBase = idx * PIXELS_PER_BLOCK_SIDE;
+          const sandMeta = BLOCK_REGISTRY[BlockId.SAND];
+          for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+            const sRow = world.sandOverlayRows[pRowBase + py];
+            if (sRow === 0) continue;
+            for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+              if ((sRow & (1 << px)) !== 0) {
+                offCtx.fillStyle =
+                  ((px + py) & 1) === 0 ? sandMeta.primaryColor : sandMeta.secondaryColor;
+                offCtx.fillRect(
+                  localWx + px * subPixelWorldPx,
+                  localWy + py * subPixelWorldPx,
+                  subPixelWorldPx,
+                  subPixelWorldPx
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Blit 32x32 offscreen canvas onto 256x256 magnified view
+    ctx.clearRect(0, 0, ZOOM_CANVAS_SIZE, ZOOM_CANVAS_SIZE);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(
+      offCanvas,
+      0,
+      0,
+      TILE_SIZE * 2,
+      TILE_SIZE * 2,
+      0,
+      0,
+      ZOOM_CANVAS_SIZE,
+      ZOOM_CANVAS_SIZE
+    );
+
+    // Draw carved sub-pixel blueprint indicator dots so players can see sculpted vs intact sub-pixels clearly
+    for (let dy = 0; dy < 2; dy++) {
+      for (let dx = 0; dx < 2; dx++) {
+        const tx = focusTx + dx;
+        const ty = focusTy + dy;
+        if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) continue;
+        const idx = ty * world.width + tx;
+        const blockId = world.blocks[idx] as BlockId;
+        if (
+          blockId === BlockId.AIR ||
+          blockId === BlockId.BEDROCK ||
+          blockId === BlockId.TORCH ||
+          blockId === BlockId.BERRY_BUSH ||
+          isFurnitureBlockId(blockId)
+        ) {
+          continue;
+        }
+        const pRowBase = idx * PIXELS_PER_BLOCK_SIDE;
+        for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+          const rowBits = world.pixelRows[pRowBase + py];
+          if (rowBits === 0) continue;
+          for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+            if ((rowBits & (1 << px)) !== 0) {
+              const gx = dx * PIXELS_PER_BLOCK_SIDE + px;
+              const gy = dy * PIXELS_PER_BLOCK_SIDE + py;
+              const sx = gx * SCREEN_PX_PER_SUBPIXEL;
+              const sy = gy * SCREEN_PX_PER_SUBPIXEL;
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
+              ctx.fillRect(sx + 1, sy + 1, SCREEN_PX_PER_SUBPIXEL - 2, SCREEN_PX_PER_SUBPIXEL - 2);
+              ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
+              ctx.fillRect(sx + 7, sy + 7, 2, 2);
+            }
+          }
+        }
+      }
+    }
+
+    // Draw 16x16 sub-pixel grid lines
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < SUB_PIXELS_TOTAL_SIDE; i++) {
+      if (i === PIXELS_PER_BLOCK_SIDE) continue;
+      const pos = i * SCREEN_PX_PER_SUBPIXEL + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(pos, 0);
+      ctx.lineTo(pos, ZOOM_CANVAS_SIZE);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(0, pos);
+      ctx.lineTo(ZOOM_CANVAS_SIZE, pos);
+      ctx.stroke();
+    }
+
+    // Draw bold 2x2 tile boundary crosshair at the center (128px)
+    const mid = PIXELS_PER_BLOCK_SIDE * SCREEN_PX_PER_SUBPIXEL + 0.5;
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(mid, 0);
+    ctx.lineTo(mid, ZOOM_CANVAS_SIZE);
+    ctx.moveTo(0, mid);
+    ctx.lineTo(ZOOM_CANVAS_SIZE, mid);
+    ctx.stroke();
+
+    // Draw hovered sub-pixel highlight box
+    if (hoverSubPx) {
+      const sx = hoverSubPx.gx * SCREEN_PX_PER_SUBPIXEL;
+      const sy = hoverSubPx.gy * SCREEN_PX_PER_SUBPIXEL;
+      ctx.strokeStyle = sculptMode === 'carve' ? '#FBBF24' : '#34D399';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(sx + 1, sy + 1, SCREEN_PX_PER_SUBPIXEL - 2, SCREEN_PX_PER_SUBPIXEL - 2);
+      ctx.fillStyle =
+        sculptMode === 'carve' ? 'rgba(251, 191, 36, 0.22)' : 'rgba(52, 211, 153, 0.22)';
+      ctx.fillRect(sx + 1, sy + 1, SCREEN_PX_PER_SUBPIXEL - 2, SCREEN_PX_PER_SUBPIXEL - 2);
+    }
+  }, [isOpen, world, focusTx, focusTy, revision, hoverSubPx, sculptMode]);
+
+  const applyPointerAtEvent = useCallback(
+    (clientX: number, clientY: number, isClickStart: boolean) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const relX = ((clientX - rect.left) / rect.width) * ZOOM_CANVAS_SIZE;
+      const relY = ((clientY - rect.top) / rect.height) * ZOOM_CANVAS_SIZE;
+      const gx = Math.floor(relX / SCREEN_PX_PER_SUBPIXEL);
+      const gy = Math.floor(relY / SCREEN_PX_PER_SUBPIXEL);
+
+      if (gx < 0 || gx >= SUB_PIXELS_TOTAL_SIDE || gy < 0 || gy >= SUB_PIXELS_TOTAL_SIDE) {
+        setHoverSubPx(null);
+        return;
+      }
+
+      setHoverSubPx({ gx, gy });
+
+      if (!isPointerDownRef.current && !isClickStart) return;
+
+      const tileDx = Math.floor(gx / PIXELS_PER_BLOCK_SIDE);
+      const tileDy = Math.floor(gy / PIXELS_PER_BLOCK_SIDE);
+      const subPx = gx % PIXELS_PER_BLOCK_SIDE;
+      const subPy = gy % PIXELS_PER_BLOCK_SIDE;
+      const targetTx = focusTx + tileDx;
+      const targetTy = focusTy + tileDy;
+
+      const key = `${targetTx},${targetTy}:${subPx},${subPy}:${sculptMode}`;
+      if (!isClickStart && lastSculptKeyRef.current === key) return;
+      lastSculptKeyRef.current = key;
+
+      onSculptSubPixel(targetTx, targetTy, subPx, subPy, sculptMode);
+    },
+    [focusTx, focusTy, onSculptSubPixel, sculptMode]
+  );
+
+  if (!isChiselEquipped) {
+    return null;
+  }
+
+  return (
+    <>
+      {/* Right-Edge Screen Button to Open or Hide the 2x2 Chisel Zoom View */}
+      <button
+        type="button"
+        onClick={onToggleOpen}
+        aria-label={isOpen ? 'Hide Chisel Zoom View' : 'Open Chisel 2x2 Zoom View'}
+        style={{
+          transform: 'translateY(-50%) scale(var(--ui-scale, 1))',
+          transformOrigin: 'center right',
+        }}
+        className={`fixed right-2.5 top-1/2 z-50 flex flex-col items-center gap-1.5 px-3 py-3.5 rounded-xl border-2 shadow-2xl transition-all select-none cursor-pointer ${
+          isOpen
+            ? 'bg-amber-500/95 border-amber-200 text-slate-950 shadow-amber-500/30'
+            : 'bg-slate-900/90 hover:bg-slate-800/95 border-amber-400/70 text-amber-200 shadow-black/60'
+        }`}
+      >
+        <Hammer className="w-5 h-5" />
+        <span className="text-[10px] font-black uppercase tracking-wider leading-tight text-center">
+          {isOpen ? 'Hide\nZoom' : 'Chisel\n2×2'}
+        </span>
+      </button>
+
+      {/* Centered Pop-Out Window Showing 2x2 Tiles in Magnified Perspective */}
+      {isOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/60 backdrop-blur-[2px] pointer-events-none">
+          <div
+            style={{
+              transform: 'scale(var(--ui-scale, 1))',
+              transformOrigin: 'center center',
+            }}
+            className="pointer-events-auto flex flex-col items-center bg-slate-900/95 border-2 border-amber-400/80 rounded-2xl shadow-2xl p-4 text-slate-100 max-w-[92vw]"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {/* Header Bar with Paused Badge & Carve/Restore Toggle */}
+            <div className="w-full flex items-center justify-between gap-3 pb-3 mb-3 border-b border-slate-700/80">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-300">
+                  <Hammer className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs font-black uppercase tracking-wider text-amber-200">
+                      Chisel 2×2 Precision View
+                    </h3>
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-[9px] font-bold uppercase tracking-wider text-sky-200">
+                      <Pause className="w-2.5 h-2.5" /> World Paused
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-slate-400">
+                    Sculpts blocks visually &amp; traversably only (no item drops)
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSculptMode('carve')}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-colors cursor-pointer ${
+                    sculptMode === 'carve'
+                      ? 'bg-amber-500 text-slate-950 border-amber-300'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  Carve
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSculptMode('restore')}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-colors cursor-pointer ${
+                    sculptMode === 'restore'
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                  title="Restore previously chiseled sub-pixels in a damaged block"
+                >
+                  <RotateCcw className="w-3 h-3 inline mr-1" />
+                  Restore
+                </button>
+              </div>
+            </div>
+
+            {/* Main Body: Left Edge Arrows + 2x2 Zoomed Canvas + Right Edge Arrows */}
+            <div className="flex items-center gap-3">
+              {/* Left Edge Navigation Arrows */}
+              <div className="flex flex-col items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!canMoveUp}
+                  onClick={() => onMoveFocus(0, -1)}
+                  title="Pan 2×2 View Up"
+                  className="w-11 h-12 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none border border-slate-600 flex flex-col items-center justify-center text-amber-200 shadow cursor-pointer"
+                >
+                  <ChevronUp className="w-5 h-5" />
+                  <span className="text-[8px] font-bold uppercase tracking-wider">Up</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canMoveLeft}
+                  onClick={() => onMoveFocus(-1, 0)}
+                  title="Pan 2×2 View Left"
+                  className="w-11 h-16 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none border border-slate-600 flex flex-col items-center justify-center text-amber-200 shadow cursor-pointer"
+                >
+                  <ChevronLeft className="w-6 h-6" />
+                  <span className="text-[8px] font-bold uppercase tracking-wider">Left</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onCenterFocus}
+                  title="Center on Player"
+                  className="w-11 h-10 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 flex items-center justify-center text-slate-300 hover:text-amber-200 cursor-pointer"
+                >
+                  <Crosshair className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Magnified 2x2 Tile Interactive Canvas */}
+              <div className="relative rounded-xl overflow-hidden border-2 border-amber-400/70 shadow-inner bg-slate-950">
+                <canvas
+                  ref={canvasRef}
+                  width={ZOOM_CANVAS_SIZE}
+                  height={ZOOM_CANVAS_SIZE}
+                  className="w-[240px] h-[240px] sm:w-[256px] sm:h-[256px] touch-none cursor-crosshair block"
+                  onPointerDown={(e) => {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    isPointerDownRef.current = true;
+                    lastSculptKeyRef.current = null;
+                    applyPointerAtEvent(e.clientX, e.clientY, true);
+                  }}
+                  onPointerMove={(e) => {
+                    applyPointerAtEvent(e.clientX, e.clientY, false);
+                  }}
+                  onPointerUp={(e) => {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    isPointerDownRef.current = false;
+                    lastSculptKeyRef.current = null;
+                  }}
+                  onPointerCancel={() => {
+                    isPointerDownRef.current = false;
+                    lastSculptKeyRef.current = null;
+                  }}
+                  onPointerLeave={() => {
+                    setHoverSubPx(null);
+                  }}
+                />
+              </div>
+
+              {/* Right Edge Navigation Arrows */}
+              <div className="flex flex-col items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!canMoveRight}
+                  onClick={() => onMoveFocus(1, 0)}
+                  title="Pan 2×2 View Right"
+                  className="w-11 h-16 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none border border-slate-600 flex flex-col items-center justify-center text-amber-200 shadow cursor-pointer"
+                >
+                  <ChevronRight className="w-6 h-6" />
+                  <span className="text-[8px] font-bold uppercase tracking-wider">Right</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canMoveDown}
+                  onClick={() => onMoveFocus(0, 1)}
+                  title="Pan 2×2 View Down"
+                  className="w-11 h-12 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none border border-slate-600 flex flex-col items-center justify-center text-amber-200 shadow cursor-pointer"
+                >
+                  <ChevronDown className="w-5 h-5" />
+                  <span className="text-[8px] font-bold uppercase tracking-wider">Down</span>
+                </button>
+                <div className="w-11 h-10 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col items-center justify-center text-[9px] font-mono text-slate-400">
+                  <span>
+                    {offsetDx >= 0 ? `+${offsetDx}` : offsetDx},
+                    {offsetDy >= 0 ? `+${offsetDy}` : offsetDy}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Footer Info */}
+            <div className="w-full flex items-center justify-between pt-2.5 mt-3 border-t border-slate-800 text-[10px] text-slate-400">
+              <span>
+                Tiles ({focusTx}..{focusTx + 1}, {focusTy}..{focusTy + 1})
+              </span>
+              <span>Click or drag sub-pixels • Press right-edge button to resume</span>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};

@@ -1,0 +1,872 @@
+import {
+  ARCHETYPE_JOINTS,
+  CHAR_CELL_H,
+  CHAR_CELL_W,
+  CHAR_FOOT_BASELINE_Y,
+  CHAR_SHEET_COLS,
+  CHAR_SHEET_H,
+  CHAR_SHEET_ROWS,
+  CHAR_SHEET_W,
+  CHARACTER_ANIMATIONS,
+  CHARACTER_PART_SLOTS,
+  MASTER_SPRITE_URLS,
+  PartAnchorGroup,
+  deriveArmorMaterialRamp,
+  hexToRgbTuple,
+  resolveCharacterPalettes,
+} from '../constants/characterCatalog';
+import { ITEM_REGISTRY } from '../constants/registry';
+import {
+  CharacterAnimationState,
+  CharacterCustomization,
+  CharacterPartSlotId,
+  CharacterSpriteArchetype,
+  PaletteRamp4,
+  PlayerState,
+} from '../types/game';
+
+/**
+ * Exact 18 canonical RGB keys shared by heroic_master, slender_master, and chibi_master
+ * mapped directly to their matching indexed LUT grayscale slot (step-12: 12..228).
+ */
+const CANONICAL_HEX_TO_LUT_INDEX: Record<number, number> = {
+  // Fur / Skin / Scale ramp (slots 1..4)
+  0x241708: 12,
+  0x854d0e: 24,
+  0xca8a04: 36,
+  0xfacc15: 48,
+  // Cloth / Cloak / Kilt / Boot trim ramp (slots 5..8)
+  0x210b0e: 60,
+  0x571b23: 72,
+  0x822733: 84,
+  0xad3b49: 96,
+  // Armor metal / Greaves / Pauldron ramp (slots 9..12)
+  0x18181b: 108,
+  0x52525b: 120,
+  0x8e8e99: 132,
+  0xd4d4d8: 144,
+  // Detail / Trim / Eye / FX slots
+  0xfef3c7: 168, // Claw / horn / fang cream highlight
+  0xf59e0b: 180, // Belt clasp / collar gold accent
+  0xfffbeb: 192, // FX core glow
+  0xfde68a: 204, // FX mid glow
+  0xffffff: 216, // Eye sclera / bright specular
+  0xfbbf24: 228, // FX outer spark / slash trail
+};
+
+type RgbTriplet = [number, number, number];
+
+interface ResolvedLutTable {
+  byIndex: Map<number, RgbTriplet>;
+}
+
+function isFurLut(lut: number): boolean {
+  return lut === 12 || lut === 24 || lut === 36 || lut === 48;
+}
+
+function isClothLut(lut: number): boolean {
+  return lut === 60 || lut === 72 || lut === 84 || lut === 96;
+}
+
+function isArmorLut(lut: number): boolean {
+  return lut === 108 || lut === 120 || lut === 132 || lut === 144;
+}
+
+function isFxLut(lut: number): boolean {
+  return lut === 192 || lut === 204 || lut === 228;
+}
+
+/** Converts an armor/cloth shading stop to the matching fur stop for solid body underlays */
+function remapShadeToFurLut(lut: number): number {
+  if (lut === 12 || lut === 60 || lut === 108) return 12;
+  if (lut === 24 || lut === 72 || lut === 120) return 24;
+  if (lut === 36 || lut === 84 || lut === 132 || lut === 180) return 36;
+  return 48;
+}
+
+function buildLutTable(
+  fur: PaletteRamp4,
+  cloth: PaletteRamp4,
+  armor: PaletteRamp4,
+  fx: PaletteRamp4,
+  trimOverrideHex?: string
+): ResolvedLutTable {
+  const byIndex = new Map<number, RgbTriplet>();
+
+  byIndex.set(12, hexToRgbTuple(fur.outline));
+  byIndex.set(24, hexToRgbTuple(fur.dark));
+  byIndex.set(36, hexToRgbTuple(fur.mid));
+  byIndex.set(48, hexToRgbTuple(fur.light));
+
+  byIndex.set(60, hexToRgbTuple(cloth.outline));
+  byIndex.set(72, hexToRgbTuple(cloth.dark));
+  byIndex.set(84, hexToRgbTuple(cloth.mid));
+  byIndex.set(96, hexToRgbTuple(cloth.light));
+
+  byIndex.set(108, hexToRgbTuple(armor.outline));
+  byIndex.set(120, hexToRgbTuple(armor.dark));
+  byIndex.set(132, hexToRgbTuple(armor.mid));
+  byIndex.set(144, hexToRgbTuple(armor.light));
+
+  // Cream muzzle/horn/claw accent gently harmonized with fur highlight
+  const furL = hexToRgbTuple(fur.light);
+  byIndex.set(168, [
+    Math.min(255, Math.round(furL[0] * 0.35 + 254 * 0.65)),
+    Math.min(255, Math.round(furL[1] * 0.35 + 243 * 0.65)),
+    Math.min(255, Math.round(furL[2] * 0.35 + 199 * 0.65)),
+  ]);
+
+  // Belt buckle / trim gold accent (can shift when armor is equipped)
+  byIndex.set(180, hexToRgbTuple(trimOverrideHex || '#F59E0B'));
+
+  // FX / aura / slash sparks
+  byIndex.set(192, hexToRgbTuple(fx.light));
+  byIndex.set(204, hexToRgbTuple(fx.mid));
+  byIndex.set(216, [255, 255, 255]); // Crisp eye white
+  byIndex.set(228, hexToRgbTuple(fx.dark));
+
+  return { byIndex };
+}
+
+/**
+ * Converts a dedicated indexed grayscale LUT PNG (`ImageData`) into a compact
+ * 1-byte-per-pixel LUT index buffer (`0` = transparent, `12..228` = LUT slot).
+ */
+function imageDataToLutBuffer(imgData: ImageData): Uint8Array {
+  const total = CHAR_SHEET_W * CHAR_SHEET_H;
+  const buf = new Uint8Array(total);
+  const src = imgData.data;
+  for (let p = 0; p < total; p++) {
+    const i = p * 4;
+    if (src[i + 3] >= 128) {
+      buf[p] = src[i];
+    }
+  }
+  return buf;
+}
+
+/**
+ * Decomposes a unified 60-frame master sheet (`heroic_master` or `slender_master`) once on load
+ * into clean per-slot indexed-LUT buffers (`Uint8Array`) so every piece can be mixed freely
+ * with Chibi's 10 native LUT layers and tinted uniformly.
+ */
+function decomposeMasterSheetToPartBuffers(
+  masterData: ImageData,
+  archetype: CharacterSpriteArchetype
+): Record<CharacterPartSlotId, Uint8Array> {
+  const total = CHAR_SHEET_W * CHAR_SHEET_H;
+  const parts: Record<CharacterPartSlotId, Uint8Array> = {
+    cloak_back: new Uint8Array(total),
+    tail: new Uint8Array(total),
+    body_limbs: new Uint8Array(total),
+    head_snout_eye: new Uint8Array(total),
+    horns_crest: new Uint8Array(total),
+    markings_scars: new Uint8Array(total),
+    greaves_boots: new Uint8Array(total),
+    torso_kilt_collar: new Uint8Array(total),
+    pauldron_bracers: new Uint8Array(total),
+    weapons_offhand_fx: new Uint8Array(total),
+  };
+
+  const src = masterData.data;
+  const W = masterData.width;
+
+  // Per-cell buffer of canonical LUT indices for fast two-pass landmark + extraction
+  const cellLut = new Uint8Array(CHAR_CELL_W * CHAR_CELL_H);
+
+  for (let row = 0; row < CHAR_SHEET_ROWS; row++) {
+    const cellY0 = row * CHAR_CELL_H;
+    for (let col = 0; col < CHAR_SHEET_COLS; col++) {
+      const cellX0 = col * CHAR_CELL_W;
+      cellLut.fill(0);
+
+      let hasPixels = false;
+      let eyeY = -1;
+      let eyeX = -1;
+      let topNonFxY = 999;
+      let feetY = -1;
+      let beltY = -1;
+
+      // Pass 1: Decode canonical LUT values & measure per-frame anatomical landmarks
+      for (let ly = 0; ly < CHAR_CELL_H; ly++) {
+        const sy = cellY0 + ly;
+        for (let lx = 0; lx < CHAR_CELL_W; lx++) {
+          const sx = cellX0 + lx;
+          const si = (sy * W + sx) * 4;
+          if (src[si + 3] < 128) continue;
+
+          const hexKey = (src[si] << 16) | (src[si + 1] << 8) | src[si + 2];
+          const lut = CANONICAL_HEX_TO_LUT_INDEX[hexKey];
+          if (lut === undefined) continue;
+
+          cellLut[ly * CHAR_CELL_W + lx] = lut;
+          hasPixels = true;
+
+          if (!isFxLut(lut)) {
+            if (ly < topNonFxY) topNonFxY = ly;
+            if (ly > feetY) feetY = ly;
+          }
+          if (lut === 216 && eyeY === -1) {
+            eyeY = ly;
+            eyeX = lx;
+          }
+          if (lut === 180 && ly > beltY) {
+            beltY = ly;
+          }
+        }
+      }
+
+      if (!hasPixels) continue;
+
+      // Fallback landmarks for extreme frames (e.g., collapse/defeat frames where eyes tuck)
+      if (eyeY === -1) {
+        eyeY = Math.min(CHAR_CELL_H - 36, topNonFxY + 12);
+        eyeX = 32;
+      }
+      if (feetY === -1) feetY = 123;
+      if (beltY === -1) beltY = Math.max(eyeY + 24, feetY - 52);
+
+      // Compute exact joint split rows for this animation frame
+      const neckOffset = archetype === 'slender' ? 8 : 12;
+      const neckY = Math.min(beltY - 4, eyeY + neckOffset);
+
+      // Detect greaves top (contiguous leg armor zone near feet)
+      let kneeY = Math.max(beltY + 12, feetY - 36);
+      // Scan upward from just above the boots for armor metal block forming the greaves
+      let detectedArmorTop = -1;
+      for (let ly = Math.min(CHAR_CELL_H - 1, feetY - 8); ly >= beltY + 6; ly--) {
+        let armorCount = 0;
+        for (let lx = 16; lx < 54; lx++) {
+          if (isArmorLut(cellLut[ly * CHAR_CELL_W + lx])) armorCount++;
+        }
+        if (armorCount >= 8) {
+          detectedArmorTop = ly;
+        } else if (detectedArmorTop !== -1) {
+          break;
+        }
+      }
+      if (detectedArmorTop !== -1) {
+        kneeY = detectedArmorTop;
+      }
+
+      // Detect torso left boundary around waist/chest so trailing cloak & tail split cleanly
+      let torsoLeftX = 20;
+      let minTorsoCol = 999;
+      for (let ly = Math.max(neckY + 4, beltY - 12); ly <= Math.min(kneeY - 2, beltY + 8); ly++) {
+        for (let lx = 16; lx < 48; lx++) {
+          const l = cellLut[ly * CHAR_CELL_W + lx];
+          if (l === 180 || isArmorLut(l) || isFurLut(l)) {
+            if (lx < minTorsoCol) minTorsoCol = lx;
+          }
+        }
+      }
+      if (minTorsoCol < 40) {
+        torsoLeftX = Math.max(16, Math.min(22, minTorsoCol));
+      }
+
+      // Pass 2: Assign every pixel into its clean modular part layer(s)
+      for (let ly = 0; ly < CHAR_CELL_H; ly++) {
+        const sy = cellY0 + ly;
+        const rowOff = sy * CHAR_SHEET_W;
+        for (let lx = 0; lx < CHAR_CELL_W; lx++) {
+          const lut = cellLut[ly * CHAR_CELL_W + lx];
+          if (lut === 0) continue;
+
+          const sx = cellX0 + lx;
+          const dst = rowOff + sx;
+
+          // 10. Aura & Weapon FX
+          if (isFxLut(lut)) {
+            parts.weapons_offhand_fx[dst] = lut;
+            continue;
+          }
+
+          // 05. Horns & Crest (upper crown spikes/horns above eye line)
+          if (ly <= eyeY - 3 && lx <= eyeX + 4 && (lut === 168 || isFurLut(lut))) {
+            parts.horns_crest[dst] = lut;
+            continue;
+          }
+
+          // 04. Head & Snout
+          if (ly < neckY) {
+            // Keep shoulder pauldron top pixels out of head layer
+            if (isArmorLut(lut) || isClothLut(lut)) {
+              if (lx < torsoLeftX) {
+                parts.cloak_back[dst] = lut;
+              } else if (isArmorLut(lut)) {
+                parts.pauldron_bracers[dst] = lut;
+              } else {
+                parts.torso_kilt_collar[dst] = lut;
+              }
+              continue;
+            }
+            parts.head_snout_eye[dst] = lut;
+            continue;
+          }
+
+          // 07. Greaves & Boots (lower legs & boots from knee down to feet)
+          if (ly >= kneeY) {
+            if (isArmorLut(lut) || isClothLut(lut)) {
+              parts.greaves_boots[dst] = lut;
+              // Solid fur underlay so equipping 'Barefoot' reveals unbroken legs underneath
+              parts.body_limbs[dst] = remapShadeToFurLut(lut);
+            } else if (isFurLut(lut) || lut === 168) {
+              // Lower tail tip sticking behind legs vs actual leg fur
+              if (lx < torsoLeftX - 2 && ly < kneeY + 8) {
+                parts.tail[dst] = lut;
+              } else {
+                parts.body_limbs[dst] = lut;
+              }
+            }
+            continue;
+          }
+
+          // Mid-body zone: neckY <= ly < kneeY
+          // 01. Cloak Back (trailing cloth behind back)
+          if (isClothLut(lut) && lx < torsoLeftX) {
+            parts.cloak_back[dst] = lut;
+            continue;
+          }
+
+          // 02. Tail (trailing fur behind waist/hip)
+          if (isFurLut(lut) && lx < torsoLeftX && ly >= beltY - 12) {
+            parts.tail[dst] = lut;
+            continue;
+          }
+
+          // 09. Pauldron & Bracers (upper-body metal armor)
+          if (isArmorLut(lut)) {
+            parts.pauldron_bracers[dst] = lut;
+            if (lx >= torsoLeftX) {
+              parts.body_limbs[dst] = remapShadeToFurLut(lut);
+            }
+            continue;
+          }
+
+          // 08. Torso & Kilt (body cloth & belt buckle)
+          if (isClothLut(lut) || lut === 180) {
+            parts.torso_kilt_collar[dst] = lut;
+            parts.body_limbs[dst] = remapShadeToFurLut(lut);
+            continue;
+          }
+
+          // 03. Core Body & Limbs (fur torso, arms, hands, claws)
+          parts.body_limbs[dst] = lut;
+        }
+      }
+    }
+  }
+
+  return parts;
+}
+
+/**
+ * Computes the vertical alignment offset (in 4x sheet pixels, quantized to 4px grid)
+ * so a piece from `srcArchetype` snaps cleanly onto the active Body & Head skeleton.
+ */
+function computeJointOffsetY(
+  anchorGroup: PartAnchorGroup,
+  srcArchetype: CharacterSpriteArchetype | undefined,
+  bodyArchetype: CharacterSpriteArchetype,
+  headArchetype: CharacterSpriteArchetype
+): number {
+  if (!srcArchetype) return 0;
+  const bodyJ = ARCHETYPE_JOINTS[bodyArchetype];
+  const headJ = ARCHETYPE_JOINTS[headArchetype];
+  const srcJ = ARCHETYPE_JOINTS[srcArchetype];
+
+  let rawDy = 0;
+  switch (anchorGroup) {
+    case 'ground':
+      rawDy = 0;
+      break;
+    case 'hip':
+      rawDy = bodyJ.hipY - srcJ.hipY;
+      break;
+    case 'waist':
+      rawDy = bodyJ.waistY - srcJ.waistY;
+      break;
+    case 'shoulder':
+    case 'fx':
+      rawDy = bodyJ.shoulderY - srcJ.shoulderY;
+      break;
+    case 'neck':
+      rawDy = bodyJ.neckY - srcJ.neckY;
+      break;
+    case 'crown':
+      rawDy = (bodyJ.neckY - headJ.neckY) + (headJ.crownY - srcJ.crownY);
+      break;
+  }
+
+  // Keep pixel alignment locked cleanly to the 4x sprite pixel grid
+  return Math.round(rawDy / 4) * 4;
+}
+
+class CharacterSpriteCompositor {
+  private lutBufferCache = new Map<string, Uint8Array>();
+  private decomposedMasterCache = new Map<
+    CharacterSpriteArchetype,
+    Record<CharacterPartSlotId, Uint8Array>
+  >();
+  private loadingUrls = new Set<string>();
+  private failedUrls = new Set<string>();
+  private pendingUrlPromises = new Map<string, Promise<void>>();
+  private bakedCache = new Map<string, HTMLCanvasElement>();
+  private listeners = new Set<() => void>();
+  private assetVersion = 0;
+
+  public subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  public getAssetVersion(): number {
+    return this.assetVersion;
+  }
+
+  private notifyListeners() {
+    this.assetVersion++;
+    this.bakedCache.clear();
+    for (const cb of this.listeners) {
+      cb();
+    }
+  }
+
+  private loadLutSheetBufferAsync(url: string): Promise<void> {
+    if (this.lutBufferCache.has(url) || this.failedUrls.has(url)) {
+      return Promise.resolve();
+    }
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
+      return Promise.resolve();
+    }
+    const existing = this.pendingUrlPromises.get(url);
+    if (existing) return existing;
+
+    this.loadingUrls.add(url);
+    const p = new Promise<void>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        const off = document.createElement('canvas');
+        off.width = img.naturalWidth || CHAR_SHEET_W;
+        off.height = img.naturalHeight || CHAR_SHEET_H;
+        const ctx = off.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(img, 0, 0);
+          const data = ctx.getImageData(0, 0, off.width, off.height);
+          this.lutBufferCache.set(url, imageDataToLutBuffer(data));
+        }
+        this.notifyListeners();
+        resolve();
+      };
+      img.onerror = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        this.failedUrls.add(url);
+        resolve();
+      };
+      img.src = url;
+    });
+    this.pendingUrlPromises.set(url, p);
+    return p;
+  }
+
+  private requestLutSheetBuffer(url: string): Uint8Array | null {
+    const existing = this.lutBufferCache.get(url);
+    if (existing) return existing;
+    void this.loadLutSheetBufferAsync(url);
+    return null;
+  }
+
+  private loadDecomposedMasterPartsAsync(
+    archetype: CharacterSpriteArchetype
+  ): Promise<void> {
+    if (this.decomposedMasterCache.has(archetype)) {
+      return Promise.resolve();
+    }
+    const url = MASTER_SPRITE_URLS[archetype];
+    if (
+      this.failedUrls.has(url) ||
+      typeof Image === 'undefined' ||
+      typeof document === 'undefined'
+    ) {
+      return Promise.resolve();
+    }
+    const existing = this.pendingUrlPromises.get(url);
+    if (existing) return existing;
+
+    this.loadingUrls.add(url);
+    const p = new Promise<void>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        const off = document.createElement('canvas');
+        off.width = img.naturalWidth || CHAR_SHEET_W;
+        off.height = img.naturalHeight || CHAR_SHEET_H;
+        const ctx = off.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(img, 0, 0);
+          const data = ctx.getImageData(0, 0, off.width, off.height);
+          this.decomposedMasterCache.set(
+            archetype,
+            decomposeMasterSheetToPartBuffers(data, archetype)
+          );
+        }
+        this.notifyListeners();
+        resolve();
+      };
+      img.onerror = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        this.failedUrls.add(url);
+        resolve();
+      };
+      img.src = url;
+    });
+    this.pendingUrlPromises.set(url, p);
+    return p;
+  }
+
+  private requestDecomposedMasterParts(
+    archetype: CharacterSpriteArchetype
+  ): Record<CharacterPartSlotId, Uint8Array> | null {
+    const cached = this.decomposedMasterCache.get(archetype);
+    if (cached) return cached;
+    void this.loadDecomposedMasterPartsAsync(archetype);
+    return null;
+  }
+
+  /** Preloads Heroic, Slender, and all 10 Chibi indexed-LUT sheets in the background */
+  public preloadCoreSheets() {
+    void this.loadDecomposedMasterPartsAsync('heroic');
+    void this.loadDecomposedMasterPartsAsync('slender');
+    for (const slot of CHARACTER_PART_SLOTS) {
+      for (const variant of slot.variants) {
+        if (variant.lutUrl) {
+          void this.loadLutSheetBufferAsync(variant.lutUrl);
+        }
+      }
+    }
+  }
+
+  /**
+   * Awaits all required sprite sheets for the active hero customization (plus core sheets)
+   * and pre-bakes the player's 60-frame offscreen canvas before gameplay starts.
+   */
+  public async ensureReadyForCharacter(
+    custom: CharacterCustomization,
+    equippedArmor?: PlayerState['equippedArmor']
+  ): Promise<void> {
+    const tasks: Promise<void>[] = [
+      this.loadDecomposedMasterPartsAsync('heroic'),
+      this.loadDecomposedMasterPartsAsync('slender'),
+    ];
+    for (const slot of CHARACTER_PART_SLOTS) {
+      for (const variant of slot.variants) {
+        if (variant.lutUrl) {
+          tasks.push(this.loadLutSheetBufferAsync(variant.lutUrl));
+        }
+      }
+    }
+    await Promise.all(tasks);
+    this.getBakedSpriteSheet(custom, equippedArmor);
+  }
+
+  /**
+   * Resolves equipped armor pieces (head / chest / legs) into optional per-slot palette ramps.
+   */
+  private resolveEquipmentRamps(
+    equippedArmor?: PlayerState['equippedArmor']
+  ): {
+    headRamp?: PaletteRamp4;
+    chestRamp?: PaletteRamp4;
+    legsRamp?: PaletteRamp4;
+    trimHex?: string;
+    equipKey: string;
+  } {
+    if (!equippedArmor) {
+      return { equipKey: 'none' };
+    }
+    const headDef = equippedArmor.head
+      ? ITEM_REGISTRY[equippedArmor.head.itemId]
+      : undefined;
+    const chestDef = equippedArmor.chest
+      ? ITEM_REGISTRY[equippedArmor.chest.itemId]
+      : undefined;
+    const legsDef = equippedArmor.legs
+      ? ITEM_REGISTRY[equippedArmor.legs.itemId]
+      : undefined;
+
+    const headRamp = headDef
+      ? deriveArmorMaterialRamp(headDef.iconColor, headDef.iconAccent)
+      : undefined;
+    const chestRamp = chestDef
+      ? deriveArmorMaterialRamp(chestDef.iconColor, chestDef.iconAccent)
+      : undefined;
+    const legsRamp = legsDef
+      ? deriveArmorMaterialRamp(legsDef.iconColor, legsDef.iconAccent)
+      : undefined;
+
+    const trimHex =
+      chestDef?.iconAccent || headDef?.iconAccent || legsDef?.iconAccent;
+
+    const equipKey = `${headDef?.id || '-'}|${chestDef?.id || '-'}|${legsDef?.id || '-'}`;
+    return { headRamp, chestRamp, legsRamp, trimHex, equipKey };
+  }
+
+  /**
+   * Returns a cached 768x896 offscreen HTMLCanvasElement containing all 60 frames
+   * baked from the player's mixed per-slot pieces across Heroic, Slender, and Chibi,
+   * automatically joint-aligned and recolored with LUT palettes + equipped armor tints.
+   */
+  public getBakedSpriteSheet(
+    custom: CharacterCustomization,
+    equippedArmor?: PlayerState['equippedArmor']
+  ): HTMLCanvasElement | null {
+    if (typeof document === 'undefined') return null;
+
+    const eq = this.resolveEquipmentRamps(equippedArmor);
+    const partsKey = CHARACTER_PART_SLOTS.map(
+      (s) => `${s.id}:${custom.parts[s.id] || 'none'}`
+    ).join(',');
+
+    const cacheKey = [
+      this.assetVersion,
+      custom.furPaletteId,
+      custom.customFurHex || '',
+      custom.clothPaletteId,
+      custom.customClothHex || '',
+      custom.armorPaletteId,
+      custom.customArmorHex || '',
+      custom.fxPaletteId,
+      custom.customFxHex || '',
+      partsKey,
+      eq.equipKey,
+    ].join('|');
+
+    const cached = this.bakedCache.get(cacheKey);
+    if (cached) return cached;
+
+    // Determine active skeleton anchors from chosen Body & Head variants
+    const bodySlot = CHARACTER_PART_SLOTS.find((s) => s.id === 'body_limbs')!;
+    const headSlot = CHARACTER_PART_SLOTS.find((s) => s.id === 'head_snout_eye')!;
+    const bodyVariant =
+      bodySlot.variants.find((v) => v.id === custom.parts.body_limbs) ??
+      bodySlot.variants[0];
+    const headVariant =
+      headSlot.variants.find((v) => v.id === custom.parts.head_snout_eye) ??
+      headSlot.variants[0];
+
+    const bodyArchetype: CharacterSpriteArchetype = bodyVariant.archetype ?? 'heroic';
+    const headArchetype: CharacterSpriteArchetype = headVariant.archetype ?? bodyArchetype;
+
+    const layerEntries: {
+      slotBinding?: 'head' | 'chest' | 'legs';
+      dy: number;
+      buffer: Uint8Array;
+    }[] = [];
+
+    let allReady = true;
+    for (const slot of CHARACTER_PART_SLOTS) {
+      const chosenId = custom.parts[slot.id];
+      if (!chosenId || chosenId === 'none') continue;
+      const variant = slot.variants.find((v) => v.id === chosenId);
+      if (!variant) continue;
+
+      let buf: Uint8Array | null = null;
+      if (variant.lutUrl) {
+        buf = this.requestLutSheetBuffer(variant.lutUrl);
+      } else if (variant.extractFromMaster) {
+        const decomposed = this.requestDecomposedMasterParts(variant.extractFromMaster);
+        buf = decomposed ? decomposed[slot.id] : null;
+      }
+
+      if (!buf) {
+        allReady = false;
+      } else {
+        const dy = computeJointOffsetY(
+          slot.anchorGroup,
+          variant.archetype,
+          bodyArchetype,
+          headArchetype
+        );
+        layerEntries.push({
+          slotBinding: slot.armorSlotBinding,
+          dy,
+          buffer: buf,
+        });
+      }
+    }
+
+    if (!allReady || layerEntries.length === 0) {
+      return null;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = CHAR_SHEET_W;
+    canvas.height = CHAR_SHEET_H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const outImg = ctx.createImageData(CHAR_SHEET_W, CHAR_SHEET_H);
+    const out = outImg.data;
+    const basePalettes = resolveCharacterPalettes(custom);
+
+    const baseLut = buildLutTable(
+      basePalettes.fur,
+      basePalettes.cloth,
+      basePalettes.armor,
+      basePalettes.fx,
+      eq.trimHex
+    );
+
+    const headLut = eq.headRamp
+      ? buildLutTable(
+          eq.headRamp,
+          basePalettes.cloth,
+          eq.headRamp,
+          basePalettes.fx,
+          eq.trimHex
+        )
+      : baseLut;
+
+    const chestLut = eq.chestRamp
+      ? buildLutTable(
+          basePalettes.fur,
+          basePalettes.cloth,
+          eq.chestRamp,
+          basePalettes.fx,
+          eq.trimHex
+        )
+      : baseLut;
+
+    const legsLut = eq.legsRamp
+      ? buildLutTable(
+          basePalettes.fur,
+          basePalettes.cloth,
+          eq.legsRamp,
+          basePalettes.fx,
+          eq.trimHex
+        )
+      : baseLut;
+
+    // Composite all active Z-ordered layers cell-by-cell with exact joint vertical anchoring
+    for (const layer of layerEntries) {
+      const buf = layer.buffer;
+      const dy = layer.dy;
+      const activeLut =
+        layer.slotBinding === 'head'
+          ? headLut
+          : layer.slotBinding === 'chest'
+          ? chestLut
+          : layer.slotBinding === 'legs'
+          ? legsLut
+          : baseLut;
+
+      if (dy === 0) {
+        const total = CHAR_SHEET_W * CHAR_SHEET_H;
+        for (let p = 0; p < total; p++) {
+          const lutIdx = buf[p];
+          if (lutIdx === 0) continue;
+          const mapped = activeLut.byIndex.get(lutIdx);
+          if (!mapped) continue;
+          const i = p * 4;
+          out[i] = mapped[0];
+          out[i + 1] = mapped[1];
+          out[i + 2] = mapped[2];
+          out[i + 3] = 255;
+        }
+      } else {
+        for (let row = 0; row < CHAR_SHEET_ROWS; row++) {
+          const cellY0 = row * CHAR_CELL_H;
+          for (let ly = 0; ly < CHAR_CELL_H; ly++) {
+            const dstLy = ly + dy;
+            if (dstLy < 0 || dstLy >= CHAR_CELL_H) continue;
+            const srcRowOff = (cellY0 + ly) * CHAR_SHEET_W;
+            const dstRowOff = (cellY0 + dstLy) * CHAR_SHEET_W;
+
+            for (let sx = 0; sx < CHAR_SHEET_W; sx++) {
+              const lutIdx = buf[srcRowOff + sx];
+              if (lutIdx === 0) continue;
+              const mapped = activeLut.byIndex.get(lutIdx);
+              if (!mapped) continue;
+              const di = (dstRowOff + sx) * 4;
+              out[di] = mapped[0];
+              out[di + 1] = mapped[1];
+              out[di + 2] = mapped[2];
+              out[di + 3] = 255;
+            }
+          }
+        }
+      }
+    }
+
+    ctx.putImageData(outImg, 0, 0);
+    this.storeInBakedCache(cacheKey, canvas);
+    return canvas;
+  }
+
+  private storeInBakedCache(key: string, canvas: HTMLCanvasElement) {
+    if (this.bakedCache.size >= 16) {
+      const firstKey = this.bakedCache.keys().next().value;
+      if (firstKey !== undefined) {
+        this.bakedCache.delete(firstKey);
+      }
+    }
+    this.bakedCache.set(key, canvas);
+  }
+}
+
+export const characterSpriteCompositor = new CharacterSpriteCompositor();
+
+/**
+ * Draws a single animation frame from a baked 768x896 sprite sheet anchored to the character's
+ * bottom-center foot baseline `(footCenterX, footBottomY)`.
+ */
+export function drawCharacterSpriteFrame(
+  ctx: CanvasRenderingContext2D,
+  sheet: HTMLCanvasElement,
+  animState: CharacterAnimationState,
+  frameIndex: number,
+  footCenterX: number,
+  footBottomY: number,
+  scaleFromNative: number,
+  facing: 1 | -1
+) {
+  const spec = CHARACTER_ANIMATIONS[animState];
+  const clampedFrame =
+    ((Math.floor(frameIndex) % spec.frames) + spec.frames) % spec.frames;
+
+  const srcX = clampedFrame * CHAR_CELL_W;
+  const srcY = spec.row * CHAR_CELL_H;
+
+  // Sheet is 4x native (64x128 represents 16x32 native pixels)
+  const drawW = (CHAR_CELL_W / 4) * scaleFromNative;
+  const drawH = (CHAR_CELL_H / 4) * scaleFromNative;
+  const footOffsetY = (CHAR_FOOT_BASELINE_Y / CHAR_CELL_H) * drawH;
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+  ctx.translate(Math.round(footCenterX), Math.round(footBottomY));
+  if (facing === -1) {
+    ctx.scale(-1, 1);
+  }
+  ctx.drawImage(
+    sheet,
+    srcX,
+    srcY,
+    CHAR_CELL_W,
+    CHAR_CELL_H,
+    Math.round(-drawW * 0.5),
+    Math.round(-footOffsetY),
+    Math.round(drawW),
+    Math.round(drawH)
+  );
+  ctx.restore();
+}

@@ -1,0 +1,315 @@
+import React from 'react';
+import {
+  getFurnitureDropItemId,
+  getWoodDisplayName,
+} from '../constants/furnitureRegistry';
+import { ITEM_REGISTRY, MODIFIER_PREFIXES } from '../constants/registry';
+import { getFluidDisplayMeta } from '../constants/toolFramework';
+import {
+  BlockId,
+  FluidType,
+  InventorySlot,
+  PIXELS_PER_FULL_BLOCK,
+  WoodSpecies,
+} from '../types/game';
+import { ItemIcon } from './ItemIcon';
+import { ArrowDownToLine, ArrowUpFromLine, PackageOpen, X } from 'lucide-react';
+
+interface ContainerModalProps {
+  blockId: BlockId;
+  species: WoodSpecies;
+  containerSlots: (InventorySlot | null)[];
+  inventory: (InventorySlot | null)[];
+  onClose: () => void;
+  onMoveContainerToInventory: (containerIdx: number) => void;
+  onMoveInventoryToContainer: (inventoryIdx: number) => void;
+  onStoreMatching: () => void;
+  onTakeAll: () => void;
+}
+
+export const ContainerModal: React.FC<ContainerModalProps> = ({
+  blockId,
+  species,
+  containerSlots,
+  inventory,
+  onClose,
+  onMoveContainerToInventory,
+  onMoveInventoryToContainer,
+  onStoreMatching,
+  onTakeAll,
+}) => {
+  const woodLabel = getWoodDisplayName(species);
+  const kindLabel =
+    blockId === BlockId.BARREL
+      ? 'Barrel'
+      : blockId === BlockId.CRATE
+      ? 'Crate'
+      : 'Chest';
+  const containerItemId = getFurnitureDropItemId(blockId, species) || 'oak_chest';
+  const usedSlots = containerSlots.filter(Boolean).length;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[#24170F]/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-5xl max-h-[90vh] bg-[#E6D5B8] border-2 border-[#593B25] shadow-[inset_1.5px_1.5px_0_#F7EEDB,0_16px_40px_rgba(36,23,15,0.5)] rounded-2xl flex flex-col overflow-hidden text-[#24170F]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 px-4 py-3 border-b-2 border-[#593B25] bg-[#CBB490]/65">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#FFFFFF] flex items-center justify-center shrink-0">
+              <ItemIcon itemId={containerItemId} size={28} />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-base sm:text-lg font-bold text-[#24170F] truncate">
+                {woodLabel} {kindLabel}
+              </h2>
+              <p className="text-xs text-[#6E5641] font-mono tabular-nums">
+                {usedSlots} / {containerSlots.length} slots stored · Click any item to transfer
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onStoreMatching}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              title="Move matching items from your bag into this container"
+            >
+              <ArrowUpFromLine className="w-4 h-4" />
+              <span className="hidden sm:inline">Store Matching</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onTakeAll}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#B52B36] hover:bg-[#9E232D] border border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)] text-[#F7EEDB] text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              title="Move all stored items into your bag"
+            >
+              <ArrowDownToLine className="w-4 h-4" />
+              <span>Take All</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-w-[44px] min-h-[44px] rounded-xl bg-[#CBB490] hover:bg-[#B52B36] text-[#24170F] hover:text-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex items-center justify-center shrink-0 transition-colors"
+              title="Close Container (Esc / E)"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Container 12-Slot Vault */}
+          <div className="lg:col-span-5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-sm font-bold text-[#24170F] flex items-center gap-1.5">
+                <PackageOpen className="w-4 h-4 text-[#593B25]" />
+                <span>{woodLabel} {kindLabel} Contents</span>
+              </h3>
+              <span className="text-[11px] text-[#6E5641]">Click to take</span>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2 bg-[#CBB490]/55 border border-[#593B25] rounded-2xl p-2.5 shadow-[inset_1px_1px_0_#F7EEDB]">
+              {containerSlots.map((slot, idx) => {
+                const item = slot ? ITEM_REGISTRY[slot.itemId] : null;
+                const mod = slot?.modifierId ? MODIFIER_PREFIXES[slot.modifierId] : null;
+                const isPixelStack = item?.category === 'pixel_stack';
+                const fullBlocks =
+                  isPixelStack && slot
+                    ? Math.floor(slot.count / PIXELS_PER_FULL_BLOCK)
+                    : 0;
+
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    disabled={!slot}
+                    onClick={() => onMoveContainerToInventory(idx)}
+                    className={`min-h-[76px] p-1.5 rounded-xl flex flex-col items-center justify-between text-center transition-colors shadow-[inset_1px_1px_0_#F7EEDB] ${
+                      slot
+                        ? 'bg-[#E6D5B8] border-[1.5px] border-[#593B25] hover:border-[#B52B36] hover:bg-[#F7EEDB] cursor-pointer'
+                        : 'bg-[#CBB490]/55 border border-[#593B25]/45 cursor-default'
+                    }`}
+                  >
+                    <div className="w-full flex items-center justify-between text-[10px] font-mono tabular-nums text-[#6E5641]">
+                      <span>{idx + 1}</span>
+                      {slot && (
+                        <span className="text-[#24170F] font-bold">
+                          {isPixelStack
+                            ? `${slot.count}px`
+                            : slot.count > 1
+                            ? `×${slot.count}`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    {item ? (
+                      <>
+                        <ItemIcon
+                          itemId={item.id}
+                          modifierId={slot?.modifierId}
+                          fluidPayload={slot?.fluidPayload}
+                          size={26}
+                        />
+                        <div className="w-full">
+                          <div className="text-[10px] font-semibold text-[#24170F] truncate">
+                            {mod && mod.id !== 'standard' ? `${mod.name} ` : ''}
+                            {item.name}
+                          </div>
+                          {isPixelStack && (
+                            <div className="text-[9px] font-mono font-semibold text-[#166534]">
+                              ({fullBlocks} blk)
+                            </div>
+                          )}
+                          {item.utilityTool?.bucketConfig && (
+                            <div
+                              className="text-[9px] font-mono font-semibold truncate"
+                              style={{
+                                color:
+                                  slot?.fluidPayload &&
+                                  slot.fluidPayload.amountPixels > 0 &&
+                                  slot.fluidPayload.fluidType !== FluidType.NONE
+                                    ? getFluidDisplayMeta(slot.fluidPayload.fluidType).bodyColor
+                                    : '#6E5641',
+                              }}
+                            >
+                              {slot?.fluidPayload &&
+                              slot.fluidPayload.amountPixels > 0 &&
+                              slot.fluidPayload.fluidType !== FluidType.NONE
+                                ? `${getFluidDisplayMeta(slot.fluidPayload.fluidType).name} ${Math.min(
+                                    100,
+                                    Math.round(
+                                      (slot.fluidPayload.amountPixels /
+                                        item.utilityTool.bucketConfig.maxFluidPixels) *
+                                        100
+                                    )
+                                  )}%`
+                                : 'Empty'}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <span className="text-[10px] text-[#6E5641]/75 my-auto">Empty</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Player 24-Slot Inventory */}
+          <div className="lg:col-span-7 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-sm font-bold text-[#24170F]">
+                Your Bag &amp; Quickslots (1–8)
+              </h3>
+              <span className="text-[11px] text-[#6E5641]">Click to store</span>
+            </div>
+
+            <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+              {inventory.map((slot, idx) => {
+                const item = slot ? ITEM_REGISTRY[slot.itemId] : null;
+                const isHotbar = idx < 8;
+                const mod = slot?.modifierId ? MODIFIER_PREFIXES[slot.modifierId] : null;
+                const isPixelStack = item?.category === 'pixel_stack';
+                const fullBlocks =
+                  isPixelStack && slot
+                    ? Math.floor(slot.count / PIXELS_PER_FULL_BLOCK)
+                    : 0;
+
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    disabled={!slot}
+                    onClick={() => onMoveInventoryToContainer(idx)}
+                    className={`min-h-[72px] p-1.5 rounded-xl flex flex-col items-center justify-between text-center transition-colors shadow-[inset_1px_1px_0_#F7EEDB] ${
+                      slot
+                        ? isHotbar
+                          ? 'bg-[#CBB490] border-[1.5px] border-[#593B25] hover:border-[#B52B36] hover:bg-[#F7EEDB] cursor-pointer'
+                          : 'bg-[#CBB490]/85 border border-[#593B25]/85 hover:border-[#B52B36] hover:bg-[#F7EEDB] cursor-pointer'
+                        : 'bg-[#CBB490]/45 border border-[#593B25]/40 cursor-default'
+                    }`}
+                  >
+                    <div className="w-full flex items-center justify-between text-[10px] font-mono tabular-nums text-[#6E5641]">
+                      <span>{isHotbar ? `#${idx + 1}` : `${idx + 1}`}</span>
+                      {slot && (
+                        <span className="text-[#24170F] font-bold">
+                          {isPixelStack
+                            ? `${slot.count}px`
+                            : slot.count > 1
+                            ? `×${slot.count}`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    {item ? (
+                      <>
+                        <ItemIcon
+                          itemId={item.id}
+                          modifierId={slot?.modifierId}
+                          fluidPayload={slot?.fluidPayload}
+                          size={24}
+                        />
+                        <div className="w-full">
+                          <div className="text-[10px] font-semibold text-[#24170F] truncate">
+                            {mod && mod.id !== 'standard' ? `${mod.name} ` : ''}
+                            {item.name}
+                          </div>
+                          {isPixelStack && (
+                            <div className="text-[9px] font-mono font-semibold text-[#166534]">
+                              ({fullBlocks} blk)
+                            </div>
+                          )}
+                          {item.utilityTool?.bucketConfig && (
+                            <div
+                              className="text-[9px] font-mono font-semibold truncate"
+                              style={{
+                                color:
+                                  slot?.fluidPayload &&
+                                  slot.fluidPayload.amountPixels > 0 &&
+                                  slot.fluidPayload.fluidType !== FluidType.NONE
+                                    ? getFluidDisplayMeta(slot.fluidPayload.fluidType).bodyColor
+                                    : '#6E5641',
+                              }}
+                            >
+                              {slot?.fluidPayload &&
+                              slot.fluidPayload.amountPixels > 0 &&
+                              slot.fluidPayload.fluidType !== FluidType.NONE
+                                ? `${getFluidDisplayMeta(slot.fluidPayload.fluidType).name} ${Math.min(
+                                    100,
+                                    Math.round(
+                                      (slot.fluidPayload.amountPixels /
+                                        item.utilityTool.bucketConfig.maxFluidPixels) *
+                                        100
+                                    )
+                                  )}%`
+                                : 'Empty'}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <span className="text-[10px] text-[#6E5641]/75 my-auto">Empty</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

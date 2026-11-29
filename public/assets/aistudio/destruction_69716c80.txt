@@ -1,0 +1,2238 @@
+import {
+  getFurnitureDropItemId,
+  getTreeSeedItemIdForSpecies,
+  getWoodDropColors,
+  getWoodPixelItemIdForSpecies,
+  isFurnitureBlockId,
+} from '../constants/furnitureRegistry';
+import {
+  BLOCK_REGISTRY,
+  ITEM_REGISTRY,
+  MODIFIER_PREFIXES,
+  WEATHER_REGISTRY,
+} from '../constants/registry';
+import {
+  BlockId,
+  CollapsingTreeEntity,
+  CollapsingTreeTile,
+  DroppedPixelEntity,
+  ElementType,
+  InventorySlot,
+  ItemDefinition,
+  MINIMUM_PIXEL_CARVE_BUDGET,
+  MINIMUM_SWING_ARC_DEGREES,
+  MINIMUM_SWING_DAMAGE,
+  MINIMUM_SWING_REACH_TILES,
+  MINIMUM_TOOL_POWER,
+  ParticleEntity,
+  PIXELS_PER_BLOCK_SIDE,
+  PIXELS_PER_FULL_BLOCK,
+  PlayerState,
+  SwingArcTrace,
+  WeatherId,
+} from '../types/game';
+import {
+  getTileWoodSpecies,
+  isTilePlayerPlaced,
+  resolvePropOriginTile,
+} from './furnitureAtlas';
+import {
+  BUSH_RIPE_BIT,
+  CACTUS_FRUITING_BIT,
+  evictOverlaySandFromTile,
+  plantTreeSaplingInWorld,
+  promoteOrClearBrokenTileWithSandOverlay,
+  resetBlockPixelsIntact,
+  resolveConnectedBushTiles,
+  setBlockPixelDestroyed,
+  TILE_SIZE,
+  WorldBuffers,
+} from './worldGen';
+
+export interface CarvedTileRecord {
+  tx: number;
+  ty: number;
+  blockId: BlockId;
+}
+
+export interface BrokenTileRecord {
+  tx: number;
+  ty: number;
+  blockId: BlockId;
+  meta: number;
+}
+
+export interface SwingArcExcavationResult {
+  totalPixelsCarved: number;
+  blocksCompletelyCleared: number;
+  blockedReason?: string;
+  weatherBoostApplied: boolean;
+  elementBoostApplied: boolean;
+  arcTrace: SwingArcTrace;
+  carvedTiles: CarvedTileRecord[];
+  brokenTiles: BrokenTileRecord[];
+}
+
+export function isToolOrWeaponItem(itemDef: ItemDefinition | null | undefined): boolean {
+  if (!itemDef) return false;
+  if (itemDef.category === 'utility_tool') {
+    return itemDef.utilityTool?.kind === 'shovel';
+  }
+  return (
+    itemDef.category === 'sword' ||
+    itemDef.category === 'axe' ||
+    itemDef.category === 'pickaxe' ||
+    itemDef.category === 'ranged' ||
+    itemDef.category === 'explosive'
+  );
+}
+
+/** True for any weapon, mining/felling tool, or utility tool (shovel, chisel, bucket, rod) rendered in-hand */
+export function isHeldSpriteToolOrWeapon(itemDef: ItemDefinition | null | undefined): boolean {
+  if (!itemDef) return false;
+  return (
+    itemDef.category === 'sword' ||
+    itemDef.category === 'axe' ||
+    itemDef.category === 'pickaxe' ||
+    itemDef.category === 'ranged' ||
+    itemDef.category === 'explosive' ||
+    itemDef.category === 'utility_tool'
+  );
+}
+
+export function isGranularDigBlock(blockId: BlockId): boolean {
+  return (
+    blockId === BlockId.SAND ||
+    blockId === BlockId.DIRT ||
+    blockId === BlockId.GRASS ||
+    blockId === BlockId.SNOW ||
+    blockId === BlockId.FUNGAL_SOIL
+  );
+}
+
+/**
+ * Natural soft terrain eligible for multi-swing block-swapping when holding a placeable resource.
+ * Excludes stone, sandstone, ores, tree trunks, bedrock, and player-placed builds.
+ */
+export function isSoftSwappableTerrainBlock(blockId: BlockId): boolean {
+  return (
+    blockId === BlockId.GRASS ||
+    blockId === BlockId.DIRT ||
+    blockId === BlockId.SAND ||
+    blockId === BlockId.SNOW ||
+    blockId === BlockId.PERMAFROST ||
+    blockId === BlockId.FUNGAL_SOIL ||
+    blockId === BlockId.LEAVES
+  );
+}
+
+/**
+ * True when the held item is a placeable resource stack, block, wall, or prop.
+ * Held resources never carve individual pixels out of terrain.
+ */
+export function isHeldResourceItem(itemDef: ItemDefinition | null | undefined): boolean {
+  if (!itemDef) return false;
+  return (
+    itemDef.category === 'pixel_stack' ||
+    itemDef.placesBlockId !== undefined ||
+    itemDef.placesWallId !== undefined
+  );
+}
+
+export interface WholeBlockDamageRecord {
+  damage: number;
+  maxHp: number;
+  lastHitAtMs: number;
+  shakeUntilMs: number;
+  blockId: BlockId;
+}
+
+/**
+ * Scales whole-block durability by material hardness, pixel HP, resistance, and world tier
+ * so higher-tier materials require noticeably more hits than lower-tier materials.
+ */
+export function computeWholeBlockMaxHp(blockId: BlockId): number {
+  const bMeta = BLOCK_REGISTRY[blockId];
+  if (!bMeta) return 40;
+  return Math.max(
+    18,
+    Math.round(
+      bMeta.hardness * 2.6 +
+        bMeta.pixelHp * 22 +
+        bMeta.materialResistance * 24 +
+        bMeta.requiredWorldTier * 60
+    )
+  );
+}
+
+export interface WholeBlockHitResult {
+  hit: boolean;
+  broken: boolean;
+  blockedReason?: string;
+  tx: number;
+  ty: number;
+  tileIdx: number;
+  blockId: BlockId;
+  tileMeta: number;
+  damageRatio: number;
+  remainingIntactPixels: number;
+  remainingOverlaySandPixels: number;
+  dirtyMinTx: number;
+  dirtyMaxTx: number;
+  dirtyMinTy: number;
+  dirtyMaxTy: number;
+}
+
+/**
+ * Applies whole-block swing damage to either:
+ * - `'player_placed'` blocks hit by a tool/weapon/bare-hand swing, OR
+ * - `'soft_terrain_swap'` natural soft tiles hit by a held resource stack.
+ */
+export function applyWholeBlockSwingHit(
+  world: WorldBuffers,
+  damageMap: Map<number, WholeBlockDamageRecord>,
+  mode: 'player_placed' | 'soft_terrain_swap',
+  pivotX: number,
+  pivotY: number,
+  aimAngle: number,
+  preferredTx: number,
+  preferredTy: number,
+  toolSlot: InventorySlot | null,
+  player: PlayerState,
+  activeWeather: WeatherId,
+  unlockedWorldTier: number,
+  particles: ParticleEntity[],
+  nowMs: number
+): WholeBlockHitResult | null {
+  const resolved = resolveActiveSwingStats(
+    toolSlot,
+    player,
+    activeWeather,
+    unlockedWorldTier
+  );
+  const { isWeaponOrTool, itemDef, modifier, effectiveArcDegrees, effectiveReachTiles, effectiveToolPower, effectiveDamage } =
+    resolved;
+
+  const arcHalfRadians = ((effectiveArcDegrees * Math.PI) / 180) * 0.5;
+  const reachTiles =
+    mode === 'soft_terrain_swap'
+      ? Math.max(effectiveReachTiles, (itemDef?.reachTiles ?? 5.5) + 0.5)
+      : effectiveReachTiles;
+  const outerRadiusPx = reachTiles * TILE_SIZE;
+
+  const isEligibleTile = (tx: number, ty: number): boolean => {
+    if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 1) return false;
+    const tileIdx = ty * world.width + tx;
+    const blockId = world.blocks[tileIdx] as BlockId;
+    if (blockId === BlockId.AIR || blockId === BlockId.BEDROCK) return false;
+    const tileMeta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+    const playerPlaced = isTilePlayerPlaced(tileMeta);
+    if (mode === 'player_placed') {
+      return playerPlaced;
+    }
+    return !playerPlaced && isSoftSwappableTerrainBlock(blockId);
+  };
+
+  let chosenTx = -1;
+  let chosenTy = -1;
+
+  // For soft-terrain swap or cursor-targeted hits, check the exact aimed tile first
+  if (isEligibleTile(preferredTx, preferredTy)) {
+    const cx = preferredTx * TILE_SIZE + TILE_SIZE * 0.5;
+    const cy = preferredTy * TILE_SIZE + TILE_SIZE * 0.5;
+    const dist = Math.hypot(cx - pivotX, cy - pivotY);
+    if (dist <= outerRadiusPx + TILE_SIZE * 0.6) {
+      chosenTx = preferredTx;
+      chosenTy = preferredTy;
+    }
+  }
+
+  // Otherwise (e.g. thumbstick aiming), pick the closest eligible tile inside the swing arc
+  if (chosenTx === -1 && mode === 'player_placed') {
+    const minTx = Math.max(1, Math.floor((pivotX - outerRadiusPx) / TILE_SIZE));
+    const maxTx = Math.min(world.width - 2, Math.floor((pivotX + outerRadiusPx) / TILE_SIZE));
+    const minTy = Math.max(1, Math.floor((pivotY - outerRadiusPx) / TILE_SIZE));
+    const maxTy = Math.min(world.height - 2, Math.floor((pivotY + outerRadiusPx) / TILE_SIZE));
+
+    let bestScore = Infinity;
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        if (!isEligibleTile(tx, ty)) continue;
+        const cx = tx * TILE_SIZE + TILE_SIZE * 0.5;
+        const cy = ty * TILE_SIZE + TILE_SIZE * 0.5;
+        const dx = cx - pivotX;
+        const dy = cy - pivotY;
+        const dist = Math.hypot(dx, dy);
+        if (dist > outerRadiusPx + TILE_SIZE * 0.45) continue;
+        const angleDiff = Math.abs(normalizeAngleDiff(Math.atan2(dy, dx), aimAngle));
+        if (angleDiff > arcHalfRadians + 0.22) continue;
+        const score = dist + angleDiff * 48;
+        if (score < bestScore) {
+          bestScore = score;
+          chosenTx = tx;
+          chosenTy = ty;
+        }
+      }
+    }
+  }
+
+  if (chosenTx === -1) return null;
+
+  const propOrigin =
+    mode === 'player_placed'
+      ? resolvePropOriginTile(world, chosenTx, chosenTy)
+      : {
+          originTx: chosenTx,
+          originTy: chosenTy,
+          width: 1,
+          height: 1,
+          blockId: world.blocks[chosenTy * world.width + chosenTx] as BlockId,
+          species: 0 as const,
+          meta: world.floraMeta ? world.floraMeta[chosenTy * world.width + chosenTx] : 0,
+        };
+
+  const tileIdx = propOrigin.originTy * world.width + propOrigin.originTx;
+  const blockId = world.blocks[tileIdx] as BlockId;
+  const tileMeta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+  const blockMeta = BLOCK_REGISTRY[blockId];
+  if (!blockMeta) return null;
+
+  if (blockMeta.requiredWorldTier > unlockedWorldTier && mode !== 'player_placed') {
+    return {
+      hit: false,
+      broken: false,
+      blockedReason: `Requires Tier ${blockMeta.requiredWorldTier} Unlock`,
+      tx: propOrigin.originTx,
+      ty: propOrigin.originTy,
+      tileIdx,
+      blockId,
+      tileMeta,
+      damageRatio: 0,
+      remainingIntactPixels: 0,
+      remainingOverlaySandPixels: 0,
+      dirtyMinTx: propOrigin.originTx,
+      dirtyMaxTx: propOrigin.originTx + propOrigin.width - 1,
+      dirtyMinTy: propOrigin.originTy - propOrigin.height + 1,
+      dirtyMaxTy: propOrigin.originTy,
+    };
+  }
+
+  let checkedPower = effectiveToolPower;
+  let synergyMult = 1.0;
+
+  if (mode === 'soft_terrain_swap') {
+    // Soft-terrain swap uses calibrated swap strength so Snow/Dirt/Sand swap in 2 hits and Ice/Fungal in 4-5 hits
+    checkedPower = Math.max(effectiveToolPower, 22);
+    synergyMult = 1.15;
+  } else {
+    // Any tool or axe can remodel player-placed furniture and building blocks regardless of material tier
+    checkedPower = Math.max(effectiveToolPower, blockMeta.hardness);
+    const isShovel = isWeaponOrTool && itemDef?.utilityTool?.kind === 'shovel';
+    const isGranularTarget = isGranularDigBlock(blockId);
+    if (
+      isWeaponOrTool &&
+      ((blockMeta.preferredTool === 'axe' && itemDef?.category === 'axe') ||
+        (blockMeta.preferredTool === 'sword' && itemDef?.category === 'sword') ||
+        (blockMeta.preferredTool === 'pickaxe' && itemDef?.category === 'pickaxe'))
+    ) {
+      synergyMult *= 1.55;
+    } else if (isShovel && isGranularTarget) {
+      synergyMult *= itemDef?.utilityTool?.granularBonusMult ?? 2.25;
+    } else if (isWeaponOrTool) {
+      synergyMult *= 1.2;
+    }
+
+    const weatherDef = WEATHER_REGISTRY[activeWeather];
+    const activeElement: ElementType =
+      modifier.elementBonus || (isWeaponOrTool ? itemDef?.element : undefined) || 'physical';
+
+    if (
+      blockMeta.weatherVulnerability &&
+      blockMeta.weatherVulnerability.weather === activeWeather
+    ) {
+      synergyMult *= blockMeta.weatherVulnerability.multiplier;
+    }
+    if (modifier.weatherSynergy && modifier.weatherSynergy.weather === activeWeather) {
+      synergyMult *= modifier.weatherSynergy.bonusMult;
+    }
+    if (weatherDef.elementBoost === activeElement && activeWeather !== 'clear') {
+      synergyMult *= weatherDef.elementBoostMultiplier;
+    }
+    if (blockMeta.preferredElement && blockMeta.preferredElement === activeElement) {
+      synergyMult *= 1.4;
+    }
+  }
+
+  if (checkedPower < blockMeta.hardness) {
+    return {
+      hit: false,
+      broken: false,
+      blockedReason: `Material Strength ${blockMeta.hardness} (Power ${checkedPower})`,
+      tx: propOrigin.originTx,
+      ty: propOrigin.originTy,
+      tileIdx,
+      blockId,
+      tileMeta,
+      damageRatio: 0,
+      remainingIntactPixels: 0,
+      remainingOverlaySandPixels: 0,
+      dirtyMinTx: propOrigin.originTx,
+      dirtyMaxTx: propOrigin.originTx + propOrigin.width - 1,
+      dirtyMinTy: propOrigin.originTy - propOrigin.height + 1,
+      dirtyMaxTy: propOrigin.originTy,
+    };
+  }
+
+  const maxHp = computeWholeBlockMaxHp(blockId);
+  let rec = damageMap.get(tileIdx);
+  if (!rec || rec.blockId !== blockId || nowMs - rec.lastHitAtMs > 6500) {
+    rec = {
+      damage: 0,
+      maxHp,
+      lastHitAtMs: nowMs,
+      shakeUntilMs: 0,
+      blockId,
+    };
+  }
+
+  const swingDamage =
+    mode === 'soft_terrain_swap'
+      ? 18 * synergyMult
+      : Math.max(
+          8,
+          (effectiveToolPower * 0.5 + effectiveDamage * 0.7) *
+            synergyMult *
+            modifier.miningSpeedMult
+        );
+
+  rec.damage += swingDamage;
+  rec.maxHp = maxHp;
+  rec.lastHitAtMs = nowMs;
+  rec.shakeUntilMs = nowMs + 145;
+
+  // Sync damage state across all sub-tiles of a multi-tile prop so crack fissures render uniformly
+  for (let py = 0; py < propOrigin.height; py++) {
+    const segY = propOrigin.originTy - py;
+    if (segY < 0 || segY >= world.height) continue;
+    for (let px = 0; px < propOrigin.width; px++) {
+      const segX = propOrigin.originTx + px;
+      if (segX < 0 || segX >= world.width) continue;
+      const segIdx = segY * world.width + segX;
+      if ((world.blocks[segIdx] as BlockId) === blockId) {
+        damageMap.set(segIdx, rec);
+      }
+    }
+  }
+
+  const damageRatio = Math.min(1, rec.damage / maxHp);
+
+  // Spawn crisp chip particles matching wood species or block palette
+  const isWoodMat =
+    blockId === BlockId.WOOD || blockId === BlockId.WOOD_PLANK || isFurnitureBlockId(blockId);
+  const woodCols = isWoodMat ? getWoodDropColors(tileMeta) : null;
+  const pCol = woodCols ? woodCols.primary : blockMeta.primaryColor;
+  const aCol = woodCols ? woodCols.accent : blockMeta.accentColor;
+
+  const tileCenterX = chosenTx * TILE_SIZE + TILE_SIZE * 0.5;
+  const tileCenterY = chosenTy * TILE_SIZE + TILE_SIZE * 0.5;
+  const broken = rec.damage >= maxHp;
+  const sparkCount = broken ? 7 : 3;
+
+  for (let i = 0; i < sparkCount; i++) {
+    particles.push({
+      x: tileCenterX + (Math.random() - 0.5) * 10,
+      y: tileCenterY + (Math.random() - 0.5) * 10,
+      vx: (Math.random() - 0.5) * (broken ? 3.8 : 2.4),
+      vy: -Math.random() * (broken ? 2.8 : 1.8) - 0.4,
+      size: broken ? 2.6 : 2.1,
+      color: i % 2 === 0 ? pCol : aCol,
+      alpha: 1,
+      ttl: broken ? 20 : 14,
+      maxTtl: broken ? 20 : 14,
+      gravity: 0.16,
+    });
+  }
+
+  const remainingIntactPixels = Math.max(
+    0,
+    PIXELS_PER_FULL_BLOCK - world.destroyedPixelCounts[tileIdx]
+  );
+  const remainingOverlaySandPixels =
+    blockId !== BlockId.SAND && world.sandOverlayCounts
+      ? world.sandOverlayCounts[tileIdx]
+      : 0;
+
+  return {
+    hit: true,
+    broken,
+    tx: propOrigin.originTx,
+    ty: propOrigin.originTy,
+    tileIdx,
+    blockId,
+    tileMeta,
+    damageRatio,
+    remainingIntactPixels,
+    remainingOverlaySandPixels,
+    dirtyMinTx: propOrigin.originTx,
+    dirtyMaxTx: propOrigin.originTx + propOrigin.width - 1,
+    dirtyMinTy: propOrigin.originTy - propOrigin.height + 1,
+    dirtyMaxTy: propOrigin.originTy,
+  };
+}
+
+/**
+ * Clears a broken whole tile cleanly from world buffers and emits any sand overlay cleanup bounds.
+ */
+export function clearBrokenWholeTileBuffers(
+  world: WorldBuffers,
+  damageMap: Map<number, WholeBlockDamageRecord>,
+  tileIdx: number
+): { minDirtyTx: number; maxDirtyTx: number; minDirtyTy: number; maxDirtyTy: number } {
+  damageMap.delete(tileIdx);
+  const evicted = evictOverlaySandFromTile(world, tileIdx);
+  world.blocks[tileIdx] = BlockId.AIR;
+  if (world.floraMeta) world.floraMeta[tileIdx] = 0;
+  resetBlockPixelsIntact(world, tileIdx);
+  return evicted;
+}
+
+/**
+ * Computes player armor & external source bonuses/multipliers:
+ * (Defense, Pixel-Carving Mult, Swing Damage Mult, Move Speed Mult, Swing Arc Mult, Reach Mult)
+ */
+export function getPlayerGearStats(player: PlayerState) {
+  let defense = 0;
+  let miningMult = 1.0;
+  let damageMult = 1.0;
+  let speedMult = 1.0;
+  let arcMult = 1.0;
+  let reachMult = 1.0;
+
+  const slots = [
+    player.equippedArmor.head,
+    player.equippedArmor.chest,
+    player.equippedArmor.legs,
+  ];
+
+  for (const slot of slots) {
+    if (!slot) continue;
+    const item = ITEM_REGISTRY[slot.itemId];
+    if (!item) continue;
+    const mod = slot.modifierId ? MODIFIER_PREFIXES[slot.modifierId] : MODIFIER_PREFIXES.standard;
+    const modBonus = mod ? (mod.damageMult - 1) * 0.5 : 0;
+    const modArcBonus = mod ? (mod.arcWidthMult - 1) * 0.35 : 0;
+
+    defense += Math.round((item.defenseBonus || 0) * (1 + modBonus));
+    miningMult += (item.miningBonus || 0) + (mod ? (mod.miningSpeedMult - 1) * 0.35 : 0);
+    damageMult += (item.damageBonus || 0) + modBonus;
+    speedMult += item.speedBonus || 0;
+    arcMult += (item.arcBonus || 0) + modArcBonus;
+    reachMult += (item.reachBonus || 0) + modArcBonus * 0.5;
+  }
+
+  return { defense, miningMult, damageMult, speedMult, arcMult, reachMult };
+}
+
+/**
+ * Resolves effective swing arc, reach, damage, tool power, and pixel-carving budget.
+ * When the player has an empty slot or holds a non-tool/non-weapon item, the arc, damage,
+ * and reach drop to the absolute minimum baseline (plus any bonuses or multipliers from other sources).
+ */
+export function resolveActiveSwingStats(
+  activeSlot: InventorySlot | null,
+  player: PlayerState,
+  activeWeather: WeatherId = 'clear',
+  unlockedWorldTier: number = 0
+) {
+  const itemDef = activeSlot ? ITEM_REGISTRY[activeSlot.itemId] : null;
+  const isWeaponOrTool = isToolOrWeaponItem(itemDef);
+  const modifier =
+    isWeaponOrTool && activeSlot?.modifierId && MODIFIER_PREFIXES[activeSlot.modifierId]
+      ? MODIFIER_PREFIXES[activeSlot.modifierId]
+      : MODIFIER_PREFIXES.standard;
+
+  const gearStats = getPlayerGearStats(player);
+  const weatherDef = WEATHER_REGISTRY[activeWeather];
+  const tierMult = 1 + unlockedWorldTier * 0.08;
+
+  const baseArcDeg = isWeaponOrTool
+    ? itemDef?.swingArcDegrees ?? MINIMUM_SWING_ARC_DEGREES
+    : MINIMUM_SWING_ARC_DEGREES;
+  const baseReachTiles = isWeaponOrTool
+    ? itemDef?.reachTiles ?? MINIMUM_SWING_REACH_TILES
+    : MINIMUM_SWING_REACH_TILES;
+  const baseDamage = isWeaponOrTool
+    ? itemDef?.weaponDamage ?? MINIMUM_SWING_DAMAGE
+    : MINIMUM_SWING_DAMAGE;
+  const baseToolPower = isWeaponOrTool
+    ? itemDef?.toolPower ?? MINIMUM_TOOL_POWER
+    : MINIMUM_TOOL_POWER;
+  const baseBudget = isWeaponOrTool
+    ? itemDef?.pixelCarveBudget ?? MINIMUM_PIXEL_CARVE_BUDGET
+    : MINIMUM_PIXEL_CARVE_BUDGET;
+
+  // Compensate arc, reach, and budget for the 1x3-tile (14x44px) player hitbox so horizontal
+  // swings comfortably clear a full 3-tile-tall corridor from head to feet.
+  const effectiveArcDegrees = Math.min(
+    168,
+    baseArcDeg * 1.35 * modifier.arcWidthMult * gearStats.arcMult
+  );
+  const effectiveReachTiles =
+    (baseReachTiles + 0.45) * gearStats.reachMult;
+  const effectiveDamage =
+    baseDamage * modifier.damageMult * gearStats.damageMult * tierMult;
+  const effectiveToolPower = Math.round(
+    baseToolPower * gearStats.miningMult * tierMult
+  );
+  const effectiveCarveBudget =
+    baseBudget *
+    1.2 *
+    (effectiveDamage / 15) *
+    modifier.miningSpeedMult *
+    gearStats.miningMult *
+    weatherDef.miningMultiplier;
+
+  return {
+    isWeaponOrTool,
+    itemDef,
+    modifier,
+    gearStats,
+    effectiveArcDegrees,
+    effectiveReachTiles,
+    effectiveDamage,
+    effectiveToolPower,
+    effectiveCarveBudget,
+  };
+}
+
+/** Normalizes angle difference into [-PI, PI] */
+function normalizeAngleDiff(a: number, b: number): number {
+  let diff = a - b;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return diff;
+}
+
+/**
+ * Core 8x8 Per-Pixel Swing-Arc Carving Engine:
+ * Calculates the player's attack swing arc in world coordinates and tests every individual
+ * pixel (out of the 8x8 = 64 pixels per block) inside the swing arc sector.
+ * Any pixel inside the arc that the tool's power and remaining carving budget can break
+ * is removed from the block and spawned as physical dropped material pixel entities!
+ */
+export function applySwingArcPerPixelDestruction(
+  world: WorldBuffers,
+  pivotX: number,
+  pivotY: number,
+  aimAngle: number,
+  toolSlot: InventorySlot | null,
+  player: PlayerState,
+  activeWeather: WeatherId,
+  unlockedWorldTier: number,
+  droppedPixels: DroppedPixelEntity[],
+  particles: ParticleEntity[]
+): SwingArcExcavationResult {
+  const resolved = resolveActiveSwingStats(
+    toolSlot,
+    player,
+    activeWeather,
+    unlockedWorldTier
+  );
+  const {
+    isWeaponOrTool,
+    itemDef,
+    modifier,
+    effectiveArcDegrees,
+    effectiveReachTiles,
+    effectiveToolPower,
+    effectiveCarveBudget,
+  } = resolved;
+
+  const weatherDef = WEATHER_REGISTRY[activeWeather];
+  const activeElement: ElementType =
+    modifier.elementBonus || (isWeaponOrTool ? itemDef?.element : undefined) || 'physical';
+
+  // Compute geometric swing arc parameters
+  const arcHalfRadians = ((effectiveArcDegrees * Math.PI) / 180) * 0.5;
+  const outerRadiusPx = effectiveReachTiles * TILE_SIZE;
+  const innerRadiusPx = 3; // Start right from player's hand pivot
+
+  const arcTrace: SwingArcTrace = {
+    centerX: pivotX,
+    centerY: pivotY,
+    aimAngle,
+    arcHalfRadians,
+    innerRadiusPx,
+    outerRadiusPx,
+    color: isWeaponOrTool && itemDef ? itemDef.iconColor : '#94A3B8',
+    accentColor: isWeaponOrTool && itemDef ? itemDef.iconAccent : '#E2E8F0',
+    ttl: 12,
+    maxTtl: 12,
+  };
+
+  // Bounding tile box of the swing arc
+  const minTx = Math.max(1, Math.floor((pivotX - outerRadiusPx) / TILE_SIZE));
+  const maxTx = Math.min(world.width - 2, Math.floor((pivotX + outerRadiusPx) / TILE_SIZE));
+  const minTy = Math.max(1, Math.floor((pivotY - outerRadiusPx) / TILE_SIZE));
+  const maxTy = Math.min(world.height - 2, Math.floor((pivotY + outerRadiusPx) / TILE_SIZE));
+
+  const subPixelSize = TILE_SIZE / PIXELS_PER_BLOCK_SIDE; // 2.0 world pixels per 1x1 block pixel
+  const fullRowMask = (1 << PIXELS_PER_BLOCK_SIDE) - 1; // 0xff for 8x8 blocks
+
+  interface CandidateSubPixel {
+    tx: number;
+    ty: number;
+    tileIdx: number;
+    px: number;
+    py: number;
+    worldX: number;
+    worldY: number;
+    distSq: number;
+    isSandOverlay: boolean;
+  }
+
+  const candidates: CandidateSubPixel[] = [];
+  const outerRadSq = outerRadiusPx * outerRadiusPx;
+  const innerRadSq = innerRadiusPx * innerRadiusPx;
+
+  let highestBlockedReason: string | undefined;
+
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const tileIdx = ty * world.width + tx;
+      const blockId = world.blocks[tileIdx] as BlockId;
+      if (blockId === BlockId.AIR || blockId === BlockId.BEDROCK) continue;
+
+      const blockMeta = BLOCK_REGISTRY[blockId];
+      if (!blockMeta) continue;
+
+      const hasSandOverlay =
+        blockId !== BlockId.SAND &&
+        Boolean(world.sandOverlayCounts && world.sandOverlayCounts[tileIdx] > 0);
+      const tileWorldX = tx * TILE_SIZE;
+      const tileWorldY = ty * TILE_SIZE;
+
+      for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+        const rowOffset = tileIdx * PIXELS_PER_BLOCK_SIDE + py;
+        const rowMask = world.pixelRows[rowOffset];
+        const sandMask = hasSandOverlay ? world.sandOverlayRows[rowOffset] : 0;
+        if ((rowMask & fullRowMask) === fullRowMask && sandMask === 0) continue;
+
+        const pixelCenterY = tileWorldY + (py + 0.5) * subPixelSize;
+        const dy = pixelCenterY - pivotY;
+
+        for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+          const bit = 1 << px;
+          const isHostIntact = (rowMask & bit) === 0;
+          const isOverlayHere = hasSandOverlay && (sandMask & bit) !== 0;
+          if (!isHostIntact && !isOverlayHere) continue;
+
+          const pixelCenterX = tileWorldX + (px + 0.5) * subPixelSize;
+          const dx = pixelCenterX - pivotX;
+          const distSq = dx * dx + dy * dy;
+
+          if (distSq < innerRadSq || distSq > outerRadSq) continue;
+
+          const angleToPixel = Math.atan2(dy, dx);
+          const angleDiff = Math.abs(normalizeAngleDiff(angleToPixel, aimAngle));
+          if (angleDiff <= arcHalfRadians) {
+            candidates.push({
+              tx,
+              ty,
+              tileIdx,
+              px,
+              py,
+              worldX: pixelCenterX,
+              worldY: pixelCenterY,
+              distSq,
+              isSandOverlay: !isHostIntact && isOverlayHere,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      totalPixelsCarved: 0,
+      blocksCompletelyCleared: 0,
+      weatherBoostApplied: false,
+      elementBoostApplied: false,
+      arcTrace,
+      carvedTiles: [],
+      brokenTiles: [],
+    };
+  }
+
+  // Sort pixels from inner blade radius outward so cuts propagate from the player's swing arc
+  candidates.sort((a, b) => a.distSq - b.distSq);
+
+  let remainingEnergyBudget = Math.max(1.5, effectiveCarveBudget);
+
+  let totalPixelsCarved = 0;
+  let blocksCompletelyCleared = 0;
+  let weatherBoostApplied = false;
+  let elementBoostApplied = false;
+
+  const brokenTiles: BrokenTileRecord[] = [];
+  const carvedPerTile = new Map<
+    number,
+    {
+      tx: number;
+      ty: number;
+      blockId: BlockId;
+      tileMeta: number;
+      fullyCleared: boolean;
+      count: number;
+      sumX: number;
+      sumY: number;
+      sampleCoords: { x: number; y: number }[];
+    }
+  >();
+
+  const standingLevelY = player.y + player.height - 0.5;
+  const toolCategory = isWeaponOrTool ? itemDef?.category : undefined;
+  const isShovel = isWeaponOrTool && itemDef?.utilityTool?.kind === 'shovel';
+
+  for (const cand of candidates) {
+    if (remainingEnergyBudget <= 0) break;
+
+    const currentHostId = world.blocks[cand.tileIdx] as BlockId;
+    if (currentHostId === BlockId.AIR) continue;
+    const hostMeta = world.floraMeta ? world.floraMeta[cand.tileIdx] : 0;
+    if (!cand.isSandOverlay && isTilePlayerPlaced(hostMeta)) {
+      continue;
+    }
+    const blockId = cand.isSandOverlay ? BlockId.SAND : currentHostId;
+    const blockMeta = BLOCK_REGISTRY[blockId];
+    if (!blockMeta) continue;
+
+    // 0. Specialized Tool Material & Vertical Standing-Level Zone Rules (no floating text clutter)
+    const isTreeOrWoody =
+      !cand.isSandOverlay &&
+      (blockId === BlockId.WOOD ||
+        blockId === BlockId.CACTUS ||
+        blockId === BlockId.SPORE_CAP);
+    const isSoftBrush =
+      !cand.isSandOverlay &&
+      (blockId === BlockId.LEAVES ||
+        blockId === BlockId.BERRY_BUSH ||
+        blockId === BlockId.TREE_SAPLING);
+    const isTerrainOrStone =
+      cand.isSandOverlay || (!isTreeOrWoody && !isSoftBrush);
+
+    if (toolCategory === 'axe') {
+      // Axes strictly chop trees, giant cacti, mushroom stems, and foliage
+      if (!isTreeOrWoody && !isSoftBrush) {
+        continue;
+      }
+    } else if (toolCategory === 'sword') {
+      // Swords clear soft brush, leaves, cacti, and fungal caps during combat
+      if (!isSoftBrush && blockId !== BlockId.CACTUS && blockId !== BlockId.SPORE_CAP) {
+        continue;
+      }
+    } else if (toolCategory === 'pickaxe') {
+      // Pickaxes mine stone, ores, and dirt strictly ABOVE the level the player sprite is standing on
+      if (!isTerrainOrStone || cand.worldY >= standingLevelY) {
+        continue;
+      }
+    } else if (isShovel) {
+      // Shovels dig dirt and stone strictly FROM BELOW the player's standing level
+      if (!isTerrainOrStone || cand.worldY < standingLevelY) {
+        continue;
+      }
+    } else {
+      // Bare hands only rustle soft leaves and bushes
+      if (!isSoftBrush) {
+        continue;
+      }
+    }
+
+    // 1. Check Tier Gate
+    if (blockMeta.requiredWorldTier > unlockedWorldTier) {
+      highestBlockedReason = `Requires Tier ${blockMeta.requiredWorldTier} Unlock`;
+      continue;
+    }
+
+    // 2. Check Material Hardness vs Effective Tool Power
+    const isGranularTarget = cand.isSandOverlay || isGranularDigBlock(blockId);
+    let checkedToolPower = effectiveToolPower;
+    if (
+      isWeaponOrTool &&
+      ((blockMeta.preferredTool === 'axe' && itemDef?.category === 'axe') ||
+        (blockMeta.preferredTool === 'sword' && itemDef?.category === 'sword') ||
+        (blockMeta.preferredTool === 'pickaxe' && itemDef?.category === 'pickaxe'))
+    ) {
+      checkedToolPower = Math.round(effectiveToolPower * 1.35);
+    } else if (isShovel) {
+      checkedToolPower = Math.round(effectiveToolPower * 1.45);
+    }
+
+    if (checkedToolPower < blockMeta.hardness) {
+      highestBlockedReason = `Material Strength ${blockMeta.hardness} (Power ${checkedToolPower})`;
+      continue;
+    }
+
+    // 3. Calculate per-pixel carving cost based on Material Strength, Resistance, Tool Preference, Element & Weather
+    let synergyMult = 1.0;
+
+    if (
+      isWeaponOrTool &&
+      ((blockMeta.preferredTool === 'axe' && itemDef?.category === 'axe') ||
+        (blockMeta.preferredTool === 'sword' && itemDef?.category === 'sword') ||
+        (blockMeta.preferredTool === 'pickaxe' && itemDef?.category === 'pickaxe'))
+    ) {
+      synergyMult *= 1.55;
+    } else if (isShovel) {
+      synergyMult *= isGranularTarget
+        ? itemDef?.utilityTool?.granularBonusMult ?? 2.25
+        : 1.25;
+    }
+
+    if (
+      blockMeta.weatherVulnerability &&
+      blockMeta.weatherVulnerability.weather === activeWeather
+    ) {
+      synergyMult *= blockMeta.weatherVulnerability.multiplier;
+      weatherBoostApplied = true;
+    }
+    if (modifier.weatherSynergy && modifier.weatherSynergy.weather === activeWeather) {
+      synergyMult *= modifier.weatherSynergy.bonusMult;
+      weatherBoostApplied = true;
+    }
+    if (weatherDef.elementBoost === activeElement && activeWeather !== 'clear') {
+      synergyMult *= weatherDef.elementBoostMultiplier;
+      weatherBoostApplied = true;
+    }
+
+    if (blockMeta.preferredElement && blockMeta.preferredElement === activeElement) {
+      synergyMult *= 1.4;
+      elementBoostApplied = true;
+    }
+
+    const effectiveResistance =
+      activeElement === 'corrosive'
+        ? blockMeta.materialResistance * 0.45
+        : blockMeta.materialResistance;
+
+    const pixelEnergyCost = Math.max(
+      0.18,
+      (blockMeta.pixelHp + effectiveResistance) / synergyMult
+    );
+
+    if (remainingEnergyBudget < pixelEnergyCost && totalPixelsCarved > 0) {
+      break;
+    }
+
+    if (cand.isSandOverlay) {
+      const rowOffset = cand.tileIdx * PIXELS_PER_BLOCK_SIDE + cand.py;
+      const bit = 1 << cand.px;
+      if (world.sandOverlayRows && (world.sandOverlayRows[rowOffset] & bit) !== 0) {
+        world.sandOverlayRows[rowOffset] &= ~bit;
+        if (world.sandOverlayCounts && world.sandOverlayCounts[cand.tileIdx] > 0) {
+          world.sandOverlayCounts[cand.tileIdx]--;
+        }
+        remainingEnergyBudget -= pixelEnergyCost;
+        totalPixelsCarved++;
+
+        const groupKey = (cand.tileIdx << 1) | 1;
+        let group = carvedPerTile.get(groupKey);
+        if (!group) {
+          group = {
+            tx: cand.tx,
+            ty: cand.ty,
+            blockId: BlockId.SAND,
+            tileMeta: 0,
+            fullyCleared: false,
+            count: 0,
+            sumX: 0,
+            sumY: 0,
+            sampleCoords: [],
+          };
+          carvedPerTile.set(groupKey, group);
+        }
+        group.count++;
+        group.sumX += cand.worldX;
+        group.sumY += cand.worldY;
+        if (group.sampleCoords.length < 12) {
+          group.sampleCoords.push({ x: cand.worldX, y: cand.worldY });
+        }
+      }
+      continue;
+    }
+
+    // Destroy this exact 1x1 pixel in the 8x8 block bitmask!
+    if (setBlockPixelDestroyed(world, cand.tileIdx, cand.px, cand.py)) {
+      remainingEnergyBudget -= pixelEnergyCost;
+      totalPixelsCarved++;
+
+      const groupKey = cand.tileIdx << 1;
+      let group = carvedPerTile.get(groupKey);
+      if (!group) {
+        group = {
+          tx: cand.tx,
+          ty: cand.ty,
+          blockId,
+          tileMeta: world.floraMeta ? world.floraMeta[cand.tileIdx] : 0,
+          fullyCleared: false,
+          count: 0,
+          sumX: 0,
+          sumY: 0,
+          sampleCoords: [],
+        };
+        carvedPerTile.set(groupKey, group);
+      }
+      group.count++;
+      group.sumX += cand.worldX;
+      group.sumY += cand.worldY;
+      if (group.sampleCoords.length < 12) {
+        group.sampleCoords.push({ x: cand.worldX, y: cand.worldY });
+      }
+
+      // Check if all 64 pixels (8x8) of this host block have now been carved away!
+      // Note: Berry bushes are evaluated as a connected multi-tile shrub below at the 75% threshold
+      if (
+        blockId !== BlockId.BERRY_BUSH &&
+        world.destroyedPixelCounts[cand.tileIdx] >= PIXELS_PER_FULL_BLOCK
+      ) {
+        group.fullyCleared = true;
+        brokenTiles.push({
+          tx: cand.tx,
+          ty: cand.ty,
+          blockId,
+          meta: group.tileMeta,
+        });
+        promoteOrClearBrokenTileWithSandOverlay(world, cand.tileIdx);
+        blocksCompletelyCleared++;
+      }
+    }
+  }
+
+  // Evaluate connected multi-tile (2x2 / 3x2 / 1x1) Berry Bushes for the 75% pixel removal collapse threshold!
+  // When >= 75% of a berry bush's pixels have been removed, the rest of the bush's pixels collapse & drop for harvesting,
+  // and if the bush had ripe berries, those berries drop upon full destruction.
+  const evaluatedBushOrigins = new Set<string>();
+  const ripeBerriesToDrop: Array<{ x: number; y: number; count: number }> = [];
+
+  carvedPerTile.forEach((group) => {
+    if (group.blockId !== BlockId.BERRY_BUSH) return;
+    if ((world.blocks[group.ty * world.width + group.tx] as BlockId) !== BlockId.BERRY_BUSH) {
+      return;
+    }
+
+    const bushGroup = resolveConnectedBushTiles(world, group.tx, group.ty);
+    const originKey = `${bushGroup.originTx},${bushGroup.originTy}`;
+    if (evaluatedBushOrigins.has(originKey)) return;
+    evaluatedBushOrigins.add(originKey);
+
+    const totalBushPixels = bushGroup.tiles.length * PIXELS_PER_FULL_BLOCK;
+    let destroyedBushPixels = 0;
+    for (const t of bushGroup.tiles) {
+      destroyedBushPixels += world.destroyedPixelCounts[t.idx];
+    }
+
+    // 75% removal threshold across the connected bush
+    if (destroyedBushPixels >= Math.ceil(totalBushPixels * 0.75)) {
+      const wasRipe = bushGroup.isRipe;
+      for (const t of bushGroup.tiles) {
+        const remainingIntact = Math.max(
+          0,
+          PIXELS_PER_FULL_BLOCK - world.destroyedPixelCounts[t.idx]
+        );
+        const tileGroupKey = t.idx << 1;
+        let tGroup = carvedPerTile.get(tileGroupKey);
+        const tileCenterWx = t.tx * TILE_SIZE + TILE_SIZE * 0.5;
+        const tileCenterWy = t.ty * TILE_SIZE + TILE_SIZE * 0.5;
+        const tMeta = world.floraMeta ? world.floraMeta[t.idx] : 0;
+
+        if (!tGroup) {
+          tGroup = {
+            tx: t.tx,
+            ty: t.ty,
+            blockId: BlockId.BERRY_BUSH,
+            tileMeta: tMeta,
+            fullyCleared: true,
+            count: remainingIntact,
+            sumX: tileCenterWx * Math.max(1, remainingIntact),
+            sumY: tileCenterWy * Math.max(1, remainingIntact),
+            sampleCoords: [{ x: tileCenterWx, y: tileCenterWy }],
+          };
+          carvedPerTile.set(tileGroupKey, tGroup);
+        } else {
+          tGroup.count += remainingIntact;
+          tGroup.sumX += tileCenterWx * remainingIntact;
+          tGroup.sumY += tileCenterWy * remainingIntact;
+          tGroup.fullyCleared = true;
+        }
+
+        totalPixelsCarved += remainingIntact;
+        brokenTiles.push({
+          tx: t.tx,
+          ty: t.ty,
+          blockId: BlockId.BERRY_BUSH,
+          meta: tMeta,
+        });
+        promoteOrClearBrokenTileWithSandOverlay(world, t.idx);
+        blocksCompletelyCleared++;
+      }
+
+      if (wasRipe) {
+        const is3x2 = bushGroup.width >= 3;
+        const berryCount = is3x2
+          ? 3 + Math.floor(Math.random() * 4)
+          : bushGroup.width >= 2
+            ? 2 + Math.floor(Math.random() * 3)
+            : 1 + Math.floor(Math.random() * 3);
+        ripeBerriesToDrop.push({
+          x: (bushGroup.originTx + bushGroup.width * 0.5) * TILE_SIZE,
+          y: (bushGroup.originTy - bushGroup.height * 0.5 + 0.5) * TILE_SIZE,
+          count: berryCount,
+        });
+      }
+    }
+  });
+
+  // Spawn physical dropped material pixel entities (or intact furniture items) for carved tiles!
+  const now = performance.now();
+  carvedPerTile.forEach((group) => {
+    const meta = BLOCK_REGISTRY[group.blockId];
+    if (!meta || group.count <= 0) return;
+
+    // Crafted furniture, workbenches, doors, and platforms return their exact wood-variant item on break
+    if (isFurnitureBlockId(group.blockId)) {
+      const woodCols = getWoodDropColors(group.tileMeta);
+      const chipCount = Math.min(5, Math.max(1, Math.ceil(group.count / 6)));
+      for (let i = 0; i < chipCount; i++) {
+        const coord =
+          group.sampleCoords[i % group.sampleCoords.length] || {
+            x: group.sumX / group.count,
+            y: group.sumY / group.count,
+          };
+        particles.push({
+          x: coord.x,
+          y: coord.y,
+          vx: (Math.random() - 0.5) * 3.4,
+          vy: -Math.random() * 2.6 - 0.4,
+          size: 2.5,
+          color: i % 2 === 0 ? woodCols.primary : woodCols.accent,
+          alpha: 1,
+          ttl: 18,
+          maxTtl: 18,
+          gravity: 0.16,
+        });
+      }
+
+      if (group.fullyCleared) {
+        const dropId = getFurnitureDropItemId(group.blockId, group.tileMeta);
+        if (dropId) {
+          droppedPixels.push({
+            id: `prop_${now}_${Math.random()}`,
+            pixelItemId: dropId,
+            pixelCount: 1,
+            x: group.tx * TILE_SIZE + TILE_SIZE * 0.5,
+            y: group.ty * TILE_SIZE + TILE_SIZE * 0.5,
+            vx: (Math.random() - 0.5) * 1.8,
+            vy: -2.4,
+            color: woodCols.primary,
+            accentColor: woodCols.accent,
+            createdAt: now,
+          });
+        }
+      }
+      return;
+    }
+
+    // Planted tree saplings drop 1 species-matched tree seed when cleared
+    if (group.blockId === BlockId.TREE_SAPLING) {
+      const woodCols = getWoodDropColors(group.tileMeta);
+      if (group.fullyCleared) {
+        const seedItemId = getTreeSeedItemIdForSpecies(group.tileMeta);
+        const seedDef = ITEM_REGISTRY[seedItemId];
+        droppedPixels.push({
+          id: `sap_${now}_${Math.random()}`,
+          pixelItemId: seedItemId,
+          pixelCount: 1,
+          x: group.tx * TILE_SIZE + TILE_SIZE * 0.5,
+          y: group.ty * TILE_SIZE + TILE_SIZE * 0.5,
+          vx: (Math.random() - 0.5) * 1.8,
+          vy: -2.2,
+          color: seedDef?.iconColor || '#22C55E',
+          accentColor: seedDef?.iconAccent || woodCols.primary,
+          createdAt: now,
+        });
+      }
+      return;
+    }
+
+    if (!meta.dropPixelItemId) return;
+
+    const isWoodMaterial =
+      group.blockId === BlockId.WOOD || group.blockId === BlockId.WOOD_PLANK;
+    const resolvedPixelItemId = isWoodMaterial
+      ? getWoodPixelItemIdForSpecies(group.tileMeta)
+      : meta.dropPixelItemId;
+    const woodCols = isWoodMaterial ? getWoodDropColors(group.tileMeta) : null;
+    const primaryColor = woodCols ? woodCols.primary : meta.primaryColor;
+    const secondaryColor = woodCols ? woodCols.secondary : meta.secondaryColor;
+    const accentColor = woodCols ? woodCols.accent : meta.accentColor;
+
+    const numEntities = Math.min(group.count, Math.max(1, Math.min(8, Math.ceil(group.count / 3))));
+    const basePerEntity = Math.floor(group.count / numEntities);
+    let remainder = group.count % numEntities;
+
+    for (let i = 0; i < numEntities; i++) {
+      const bundleCount = basePerEntity + (remainder > 0 ? 1 : 0);
+      if (remainder > 0) remainder--;
+
+      const coord =
+        group.sampleCoords[i % group.sampleCoords.length] || {
+          x: group.sumX / group.count,
+          y: group.sumY / group.count,
+        };
+
+      droppedPixels.push({
+        id: `px_${now}_${Math.random()}`,
+        pixelItemId: resolvedPixelItemId,
+        pixelCount: bundleCount,
+        x: coord.x,
+        y: coord.y,
+        vx: (Math.random() - 0.5) * 2.8,
+        vy: -Math.random() * 2.4 - 0.6,
+        color: i % 2 === 0 ? primaryColor : secondaryColor,
+        accentColor,
+        createdAt: now,
+      });
+
+      particles.push({
+        x: coord.x,
+        y: coord.y,
+        vx: (Math.random() - 0.5) * 3.6,
+        vy: -Math.random() * 2.8 - 0.4,
+        size: 2.5,
+        color: i % 3 === 0 ? accentColor : secondaryColor,
+        alpha: 1,
+        ttl: 18,
+        maxTtl: 18,
+        gravity: 0.16,
+      });
+    }
+
+    // Fruiting desert cactus crowns drop a healing Prickly Pear Fruit when cleared
+    if (
+      group.blockId === BlockId.CACTUS &&
+      group.fullyCleared &&
+      (group.tileMeta & CACTUS_FRUITING_BIT) !== 0
+    ) {
+      droppedPixels.push({
+        id: `cfruit_${now}_${Math.random()}`,
+        pixelItemId: 'cactus_fruit',
+        pixelCount: 1,
+        x: group.tx * TILE_SIZE + TILE_SIZE * 0.5,
+        y: group.ty * TILE_SIZE + TILE_SIZE * 0.3,
+        vx: (Math.random() - 0.5) * 2.0,
+        vy: -2.6,
+        color: '#E11D48',
+        accentColor: '#FDA4AF',
+        createdAt: now,
+      });
+    }
+  });
+
+  // Spawn ripe Wild Berries for any berry bush that was fully destroyed while bearing berries
+  for (const bDrop of ripeBerriesToDrop) {
+    droppedPixels.push({
+      id: `wberry_${now}_${Math.random()}`,
+      pixelItemId: 'wild_berry',
+      pixelCount: bDrop.count,
+      x: bDrop.x,
+      y: bDrop.y,
+      vx: (Math.random() - 0.5) * 2.0,
+      vy: -2.4,
+      color: '#E11D48',
+      accentColor: '#FDA4AF',
+      createdAt: now,
+    });
+  }
+
+  const carvedTiles: CarvedTileRecord[] = [];
+  carvedPerTile.forEach((group) => {
+    carvedTiles.push({ tx: group.tx, ty: group.ty, blockId: group.blockId });
+  });
+
+  return {
+    totalPixelsCarved,
+    blocksCompletelyCleared,
+    blockedReason: totalPixelsCarved === 0 ? highestBlockedReason : undefined,
+    weatherBoostApplied,
+    elementBoostApplied,
+    arcTrace,
+    carvedTiles,
+    brokenTiles,
+  };
+}
+
+/**
+ * Direct Sub-Pixel Chisel Sculpting Helper for the 2x2 Chisel Zoom Modal:
+ * Alters a single sub-pixel (px, py) in tile (tx, ty) visually and traversably only
+ * (updating pixelRows, destroyedPixelCounts, or sandOverlayRows) without dropping resource items.
+ */
+export function sculptSubPixelWithChisel(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  px: number,
+  py: number,
+  mode: 'carve' | 'restore' = 'carve'
+): { changed: boolean; fullyCleared: boolean; blockId: BlockId } {
+  if (
+    tx < 1 ||
+    tx >= world.width - 1 ||
+    ty < 1 ||
+    ty >= world.height - 1 ||
+    px < 0 ||
+    px >= PIXELS_PER_BLOCK_SIDE ||
+    py < 0 ||
+    py >= PIXELS_PER_BLOCK_SIDE
+  ) {
+    return { changed: false, fullyCleared: false, blockId: BlockId.AIR };
+  }
+
+  const tileIdx = ty * world.width + tx;
+  const blockId = world.blocks[tileIdx] as BlockId;
+  if (
+    blockId === BlockId.AIR ||
+    blockId === BlockId.BEDROCK ||
+    blockId === BlockId.TORCH ||
+    blockId === BlockId.BERRY_BUSH ||
+    isFurnitureBlockId(blockId)
+  ) {
+    return { changed: false, fullyCleared: false, blockId };
+  }
+
+  const rowOffset = tileIdx * PIXELS_PER_BLOCK_SIDE + py;
+  const bit = 1 << px;
+
+  if (mode === 'carve') {
+    // Check loose sand overlay first if present
+    if (
+      blockId !== BlockId.SAND &&
+      world.sandOverlayCounts &&
+      world.sandOverlayCounts[tileIdx] > 0 &&
+      world.sandOverlayRows &&
+      (world.sandOverlayRows[rowOffset] & bit) !== 0
+    ) {
+      world.sandOverlayRows[rowOffset] &= ~bit;
+      world.sandOverlayCounts[tileIdx]--;
+      return { changed: true, fullyCleared: false, blockId: BlockId.SAND };
+    }
+
+    if (setBlockPixelDestroyed(world, tileIdx, px, py)) {
+      const fullyCleared = world.destroyedPixelCounts[tileIdx] >= PIXELS_PER_FULL_BLOCK;
+      if (fullyCleared) {
+        promoteOrClearBrokenTileWithSandOverlay(world, tileIdx);
+      }
+      return { changed: true, fullyCleared, blockId };
+    }
+    return { changed: false, fullyCleared: false, blockId };
+  } else {
+    // Restore carved sub-pixel back to intact visual/traversable state
+    if ((world.pixelRows[rowOffset] & bit) !== 0) {
+      world.pixelRows[rowOffset] &= ~bit;
+      if (world.destroyedPixelCounts[tileIdx] > 0) {
+        world.destroyedPixelCounts[tileIdx]--;
+      }
+      return { changed: true, fullyCleared: false, blockId };
+    }
+    return { changed: false, fullyCleared: false, blockId };
+  }
+}
+
+/**
+ * Precision Chisel Fine-Carving Engine:
+ * Sculpts 1-2 exact sub-pixels directly under the pointer visually and traversably only
+ * (no resource item drops), allowing detailed architectural shaping of terrain and blocks.
+ */
+export function applyChiselPrecisionCarving(
+  world: WorldBuffers,
+  pivotX: number,
+  pivotY: number,
+  targetWorldX: number,
+  targetWorldY: number,
+  toolSlot: InventorySlot | null,
+  player: PlayerState,
+  unlockedWorldTier: number,
+  _droppedPixels: DroppedPixelEntity[],
+  particles: ParticleEntity[]
+): SwingArcExcavationResult {
+  const itemDef = toolSlot ? ITEM_REGISTRY[toolSlot.itemId] : null;
+  const gearStats = getPlayerGearStats(player);
+  const reachTiles = ((itemDef?.reachTiles ?? 3.0) + 0.65) * gearStats.reachMult;
+  const aimAngle = Math.atan2(targetWorldY - pivotY, targetWorldX - pivotX);
+  const distTiles = Math.hypot(targetWorldX - pivotX, targetWorldY - pivotY) / TILE_SIZE;
+
+  const arcTrace: SwingArcTrace = {
+    centerX: targetWorldX,
+    centerY: targetWorldY,
+    aimAngle,
+    arcHalfRadians: Math.PI,
+    innerRadiusPx: 0,
+    outerRadiusPx: 3.5,
+    color: itemDef?.iconColor ?? '#B67D4E',
+    accentColor: itemDef?.iconAccent ?? '#DCA868',
+    ttl: 8,
+    maxTtl: 8,
+  };
+
+  if (distTiles > reachTiles) {
+    return {
+      totalPixelsCarved: 0,
+      blocksCompletelyCleared: 0,
+      weatherBoostApplied: false,
+      elementBoostApplied: false,
+      arcTrace,
+      carvedTiles: [],
+      brokenTiles: [],
+    };
+  }
+
+  const subPixelSize = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+  const searchRadiusPx = 2.6;
+  const minTx = Math.max(1, Math.floor((targetWorldX - searchRadiusPx) / TILE_SIZE));
+  const maxTx = Math.min(world.width - 2, Math.floor((targetWorldX + searchRadiusPx) / TILE_SIZE));
+  const minTy = Math.max(1, Math.floor((targetWorldY - searchRadiusPx) / TILE_SIZE));
+  const maxTy = Math.min(world.height - 2, Math.floor((targetWorldY + searchRadiusPx) / TILE_SIZE));
+
+  interface ChiselCandidate {
+    tx: number;
+    ty: number;
+    tileIdx: number;
+    px: number;
+    py: number;
+    worldX: number;
+    worldY: number;
+    distSq: number;
+    isSandOverlay: boolean;
+  }
+
+  const candidates: ChiselCandidate[] = [];
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const tileIdx = ty * world.width + tx;
+      const blockId = world.blocks[tileIdx] as BlockId;
+      if (
+        blockId === BlockId.AIR ||
+        blockId === BlockId.BEDROCK ||
+        blockId === BlockId.TORCH ||
+        blockId === BlockId.BERRY_BUSH ||
+        isFurnitureBlockId(blockId)
+      ) {
+        continue;
+      }
+      const hasSandOverlay =
+        blockId !== BlockId.SAND &&
+        Boolean(world.sandOverlayCounts && world.sandOverlayCounts[tileIdx] > 0);
+
+      for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+        const rowOffset = tileIdx * PIXELS_PER_BLOCK_SIDE + py;
+        const rowMask = world.pixelRows[rowOffset];
+        const sandMask = hasSandOverlay ? world.sandOverlayRows[rowOffset] : 0;
+        const worldY = ty * TILE_SIZE + (py + 0.5) * subPixelSize;
+        const dy = worldY - targetWorldY;
+        if (Math.abs(dy) > searchRadiusPx) continue;
+
+        for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+          const bit = 1 << px;
+          const isHostIntact = (rowMask & bit) === 0;
+          const isOverlayHere = hasSandOverlay && (sandMask & bit) !== 0;
+          if (!isHostIntact && !isOverlayHere) continue;
+
+          const worldX = tx * TILE_SIZE + (px + 0.5) * subPixelSize;
+          const dx = worldX - targetWorldX;
+          const distSq = dx * dx + dy * dy;
+          if (distSq <= searchRadiusPx * searchRadiusPx) {
+            candidates.push({
+              tx,
+              ty,
+              tileIdx,
+              px,
+              py,
+              worldX,
+              worldY,
+              distSq,
+              isSandOverlay: !isHostIntact && isOverlayHere,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      totalPixelsCarved: 0,
+      blocksCompletelyCleared: 0,
+      weatherBoostApplied: false,
+      elementBoostApplied: false,
+      arcTrace,
+      carvedTiles: [],
+      brokenTiles: [],
+    };
+  }
+
+  candidates.sort((a, b) => a.distSq - b.distSq);
+
+  const maxCarvePixels = 2;
+  let totalPixelsCarved = 0;
+  let blocksCompletelyCleared = 0;
+  const brokenTiles: BrokenTileRecord[] = [];
+  const carvedTilesMap = new Map<number, CarvedTileRecord>();
+
+  for (const cand of candidates) {
+    if (totalPixelsCarved >= maxCarvePixels) break;
+    const hostId = world.blocks[cand.tileIdx] as BlockId;
+    if (
+      hostId === BlockId.AIR ||
+      hostId === BlockId.BEDROCK ||
+      hostId === BlockId.TORCH ||
+      hostId === BlockId.BERRY_BUSH ||
+      isFurnitureBlockId(hostId)
+    ) {
+      continue;
+    }
+    const blockId = cand.isSandOverlay ? BlockId.SAND : hostId;
+    const meta = BLOCK_REGISTRY[blockId];
+    if (!meta) continue;
+
+    if (meta.requiredWorldTier > unlockedWorldTier) {
+      continue;
+    }
+
+    const tileMeta = world.floraMeta ? world.floraMeta[cand.tileIdx] : 0;
+
+    if (cand.isSandOverlay) {
+      const rowOffset = cand.tileIdx * PIXELS_PER_BLOCK_SIDE + cand.py;
+      const bit = 1 << cand.px;
+      if (world.sandOverlayRows && (world.sandOverlayRows[rowOffset] & bit) !== 0) {
+        world.sandOverlayRows[rowOffset] &= ~bit;
+        if (world.sandOverlayCounts && world.sandOverlayCounts[cand.tileIdx] > 0) {
+          world.sandOverlayCounts[cand.tileIdx]--;
+        }
+        totalPixelsCarved++;
+        carvedTilesMap.set(cand.tileIdx, { tx: cand.tx, ty: cand.ty, blockId: BlockId.SAND });
+        particles.push({
+          x: cand.worldX,
+          y: cand.worldY,
+          vx: (Math.random() - 0.5) * 1.8,
+          vy: -Math.random() * 1.6 - 0.2,
+          size: 2,
+          color: BLOCK_REGISTRY[BlockId.SAND].accentColor,
+          alpha: 1,
+          ttl: 12,
+          maxTtl: 12,
+          gravity: 0.14,
+        });
+      }
+      continue;
+    }
+
+    if (setBlockPixelDestroyed(world, cand.tileIdx, cand.px, cand.py)) {
+      totalPixelsCarved++;
+      carvedTilesMap.set(cand.tileIdx, { tx: cand.tx, ty: cand.ty, blockId });
+
+      const isWoodMat = blockId === BlockId.WOOD || blockId === BlockId.WOOD_PLANK;
+      const woodCols = isWoodMat ? getWoodDropColors(tileMeta) : null;
+      const aCol = woodCols ? woodCols.accent : meta.accentColor;
+
+      particles.push({
+        x: cand.worldX,
+        y: cand.worldY,
+        vx: (Math.random() - 0.5) * 1.8,
+        vy: -Math.random() * 1.6 - 0.2,
+        size: 2,
+        color: aCol,
+        alpha: 1,
+        ttl: 12,
+        maxTtl: 12,
+        gravity: 0.14,
+      });
+
+      const fullyCleared = world.destroyedPixelCounts[cand.tileIdx] >= PIXELS_PER_FULL_BLOCK;
+      if (fullyCleared) {
+        brokenTiles.push({ tx: cand.tx, ty: cand.ty, blockId, meta: tileMeta });
+        promoteOrClearBrokenTileWithSandOverlay(world, cand.tileIdx);
+        blocksCompletelyCleared++;
+      }
+    }
+  }
+
+  return {
+    totalPixelsCarved,
+    blocksCompletelyCleared,
+    weatherBoostApplied: false,
+    elementBoostApplied: false,
+    arcTrace,
+    carvedTiles: Array.from(carvedTilesMap.values()),
+    brokenTiles,
+  };
+}
+
+/**
+ * Counts how many intact supporting pixels exist in the top 2 rows (py = 0..1) of an 8x8 ground/support tile
+ */
+function countTopSupportPixels(world: WorldBuffers, tx: number, ty: number): number {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return 0;
+  const tileIdx = ty * world.width + tx;
+  const bId = world.blocks[tileIdx] as BlockId;
+  if (bId === BlockId.AIR) return 0;
+
+  let intact = 0;
+  const base = tileIdx * PIXELS_PER_BLOCK_SIDE;
+  for (let py = 0; py < 2; py++) {
+    const rowMask = world.pixelRows[base + py];
+    for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+      if ((rowMask & (1 << px)) === 0) intact++;
+    }
+  }
+  return intact;
+}
+
+function isSolidTreeGroundBlock(bId: BlockId): boolean {
+  return (
+    bId !== BlockId.AIR &&
+    bId !== BlockId.LEAVES &&
+    bId !== BlockId.WOOD &&
+    bId !== BlockId.CACTUS &&
+    bId !== BlockId.BERRY_BUSH
+  );
+}
+
+/**
+ * Evaluates structural stability of natural trees and desert cacti strictly impacted by `carvedTiles`.
+ * - Uses connected-component graph support so branching tree boughs and cactus arms remain stable until cut or undermined.
+ * - Triggers 'directional_tilt' when a trunk/stem tile is chopped through, collapsing unsupported upper segments.
+ * - Triggers 'downward' when the ground directly supporting a connected trunk/cactus loses top support pixels.
+ */
+export function evaluateTreeStructuralStability(
+  world: WorldBuffers,
+  carvedTiles: CarvedTileRecord[],
+  fallbackDirection: -1 | 1,
+  collapsingTrees: CollapsingTreeEntity[]
+): {
+  collapsedCount: number;
+  lastMode?: 'directional_tilt' | 'downward';
+  lastDir?: -1 | 1;
+  collapsedKind?: 'tree' | 'cactus';
+} {
+  if (!carvedTiles || carvedTiles.length === 0) {
+    return { collapsedCount: 0 };
+  }
+
+  const W = world.width;
+  const H = world.height;
+  const halfSide = PIXELS_PER_BLOCK_SIDE >> 1; // 4 for 8x8 blocks
+
+  const isInBounds = (tx: number, ty: number) => tx >= 1 && tx < W - 1 && ty >= 1 && ty < H - 1;
+
+  const hasDirectGroundSupport = (tx: number, ty: number): boolean => {
+    if (ty + 1 >= H) return true;
+    const belowId = world.blocks[(ty + 1) * W + tx] as BlockId;
+    if (!isSolidTreeGroundBlock(belowId)) return false;
+    return countTopSupportPixels(world, tx, ty + 1) > 0;
+  };
+
+  const inspectStemDegradation = (
+    idx: number,
+    minMissingPx: number,
+    maxWeakRowPx: number
+  ): { degraded: boolean; tiltDir: -1 | 1 } => {
+    const destroyedInTile = world.destroyedPixelCounts[idx];
+    if (destroyedInTile < 10) {
+      return { degraded: false, tiltDir: fallbackDirection };
+    }
+    const base = idx * PIXELS_PER_BLOCK_SIDE;
+    let missingLeft = 0;
+    let missingRight = 0;
+    let weakestRowIntact = PIXELS_PER_BLOCK_SIDE;
+
+    for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+      const rowMask = world.pixelRows[base + py];
+      let rowIntact = 0;
+      for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+        const isMissing = (rowMask & (1 << px)) !== 0;
+        if (isMissing) {
+          if (px < halfSide) missingLeft++;
+          else missingRight++;
+        } else {
+          rowIntact++;
+        }
+      }
+      if (rowIntact < weakestRowIntact) {
+        weakestRowIntact = rowIntact;
+      }
+    }
+
+    const degraded = destroyedInTile >= minMissingPx || weakestRowIntact <= maxWeakRowPx;
+    const tiltDir: -1 | 1 =
+      missingLeft > missingRight
+        ? -1
+        : missingRight > missingLeft
+        ? 1
+        : fallbackDirection;
+    return { degraded, tiltDir };
+  };
+
+  const isNaturalTreeWood = (idx: number): boolean =>
+    world.blocks[idx] === BlockId.WOOD &&
+    !isTilePlayerPlaced(world.floraMeta ? world.floraMeta[idx] : 0);
+
+  const isNaturalCactus = (idx: number): boolean =>
+    world.blocks[idx] === BlockId.CACTUS &&
+    !isTilePlayerPlaced(world.floraMeta ? world.floraMeta[idx] : 0);
+
+  // 1. Gather natural wood & cactus seeds directly touched by this swing or resting on carved ground
+  const choppedWoodSeeds: number[] = [];
+  const supportWoodSeeds = new Set<number>();
+  const choppedCactusSeeds: number[] = [];
+  const supportCactusSeeds = new Set<number>();
+
+  for (const carved of carvedTiles) {
+    const { tx, ty, blockId } = carved;
+    const idx = ty * W + tx;
+    if (blockId === BlockId.WOOD) {
+      if (isNaturalTreeWood(idx)) {
+        choppedWoodSeeds.push(idx);
+      } else if (world.blocks[idx] !== BlockId.WOOD) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = tx + dx;
+            const ny = ty + dy;
+            if (isInBounds(nx, ny) && isNaturalTreeWood(ny * W + nx)) {
+              supportWoodSeeds.add(ny * W + nx);
+            }
+          }
+        }
+      }
+    } else if (blockId === BlockId.CACTUS) {
+      if (isNaturalCactus(idx)) {
+        choppedCactusSeeds.push(idx);
+      } else if (world.blocks[idx] !== BlockId.CACTUS) {
+        for (const [dx, dy] of [
+          [0, -1],
+          [0, 1],
+          [-1, 0],
+          [1, 0],
+        ]) {
+          const nx = tx + dx;
+          const ny = ty + dy;
+          if (isInBounds(nx, ny) && isNaturalCactus(ny * W + nx)) {
+            supportCactusSeeds.add(ny * W + nx);
+          }
+        }
+      }
+    } else if (isSolidTreeGroundBlock(blockId)) {
+      const aboveY = ty - 1;
+      if (isInBounds(tx, aboveY)) {
+        const aboveIdx = aboveY * W + tx;
+        if (isNaturalTreeWood(aboveIdx)) {
+          supportWoodSeeds.add(aboveIdx);
+        } else if (isNaturalCactus(aboveIdx)) {
+          supportCactusSeeds.add(aboveIdx);
+        }
+      }
+    }
+  }
+
+  if (
+    choppedWoodSeeds.length === 0 &&
+    supportWoodSeeds.size === 0 &&
+    choppedCactusSeeds.length === 0 &&
+    supportCactusSeeds.size === 0
+  ) {
+    return { collapsedCount: 0 };
+  }
+
+  const woodDirs = [
+    [0, -1],
+    [0, 1],
+    [-1, 0],
+    [1, 0],
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+    [1, 1],
+  ];
+  const cactusDirs = [
+    [0, -1],
+    [0, 1],
+    [-1, 0],
+    [1, 0],
+  ];
+
+  const collectConnectedComponent = (
+    startIdx: number,
+    predicate: (idx: number) => boolean,
+    dirs: number[][],
+    blockedIdx: number = -1
+  ): { indices: number[]; supported: boolean } => {
+    const visited = new Set<number>();
+    const queue: number[] = [startIdx];
+    visited.add(startIdx);
+    const indices: number[] = [];
+    let supported = false;
+
+    let head = 0;
+    while (head < queue.length && indices.length < 220) {
+      const cur = queue[head++];
+      indices.push(cur);
+      const cx = cur % W;
+      const cy = Math.floor(cur / W);
+
+      if (hasDirectGroundSupport(cx, cy)) {
+        supported = true;
+      }
+
+      for (const [dx, dy] of dirs) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (!isInBounds(nx, ny)) continue;
+        const nIdx = ny * W + nx;
+        if (nIdx === blockedIdx || visited.has(nIdx)) continue;
+        if (predicate(nIdx)) {
+          visited.add(nIdx);
+          queue.push(nIdx);
+        }
+      }
+    }
+
+    return { indices, supported };
+  };
+
+  let collapsedCount = 0;
+  let lastMode: 'directional_tilt' | 'downward' | undefined;
+  let lastDir: -1 | 1 | undefined;
+  let collapsedKind: 'tree' | 'cactus' | undefined;
+
+  const collapseWoodCluster = (
+    woodSet: Set<number>,
+    pivotTx: number,
+    pivotTy: number,
+    mode: 'directional_tilt' | 'downward',
+    tiltDir: -1 | 1
+  ) => {
+    if (woodSet.size === 0) return;
+
+    let minWx = W;
+    let maxWx = 0;
+    let minWy = H;
+    let maxWy = 0;
+    const woodCoords: Array<{ tx: number; ty: number }> = [];
+    woodSet.forEach((wIdx) => {
+      const wx = wIdx % W;
+      const wy = Math.floor(wIdx / W);
+      woodCoords.push({ tx: wx, ty: wy });
+      if (wx < minWx) minWx = wx;
+      if (wx > maxWx) maxWx = wx;
+      if (wy < minWy) minWy = wy;
+      if (wy > maxWy) maxWy = wy;
+    });
+
+    const otherStandingTrunks: Array<{ tx: number; ty: number }> = [];
+    const scanMinX = Math.max(1, minWx - 8);
+    const scanMaxX = Math.min(W - 2, maxWx + 8);
+    const scanMinY = Math.max(1, minWy - 6);
+    const scanMaxY = Math.min(H - 2, maxWy + 4);
+    for (let sy = scanMinY; sy <= scanMaxY; sy++) {
+      for (let sx = scanMinX; sx <= scanMaxX; sx++) {
+        const sIdx = sy * W + sx;
+        if (world.blocks[sIdx] === BlockId.WOOD && !woodSet.has(sIdx)) {
+          otherStandingTrunks.push({ tx: sx, ty: sy });
+        }
+      }
+    }
+
+    const nearestSqDist = (
+      tx: number,
+      ty: number,
+      list: Array<{ tx: number; ty: number }>
+    ): number => {
+      let best = Infinity;
+      for (const p of list) {
+        const dx = tx - p.tx;
+        const dy = ty - p.ty;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < best) best = d2;
+      }
+      return best;
+    };
+
+    const leafVisited = new Set<number>();
+    const leafQueue: number[] = [];
+    const canopyMinX = Math.max(1, minWx - 5);
+    const canopyMaxX = Math.min(W - 2, maxWx + 5);
+    const canopyMinY = Math.max(1, minWy - 6);
+    const canopyMaxY = Math.min(H - 2, maxWy + 1);
+
+    for (const w of woodCoords) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = w.tx + dx;
+          const ny = w.ty + dy;
+          if (nx < canopyMinX || nx > canopyMaxX || ny < canopyMinY || ny > canopyMaxY) continue;
+          const nIdx = ny * W + nx;
+          if (!leafVisited.has(nIdx) && world.blocks[nIdx] === BlockId.LEAVES) {
+            leafVisited.add(nIdx);
+            leafQueue.push(nIdx);
+          }
+        }
+      }
+    }
+
+    const collapsingLeaves = new Set<number>();
+    const leafDirs = [
+      [0, -1],
+      [0, 1],
+      [-1, 0],
+      [1, 0],
+    ];
+    let qHead = 0;
+    while (qHead < leafQueue.length && collapsingLeaves.size < 220) {
+      const lIdx = leafQueue[qHead++];
+      const lx = lIdx % W;
+      const ly = Math.floor(lIdx / W);
+
+      const dCollapse = nearestSqDist(lx, ly, woodCoords);
+      if (dCollapse > 26) continue;
+      if (otherStandingTrunks.length > 0) {
+        const dOther = nearestSqDist(lx, ly, otherStandingTrunks);
+        if (dOther < dCollapse) continue;
+      }
+
+      collapsingLeaves.add(lIdx);
+      for (const [dx, dy] of leafDirs) {
+        const nx = lx + dx;
+        const ny = ly + dy;
+        if (nx < canopyMinX || nx > canopyMaxX || ny < canopyMinY || ny > canopyMaxY) continue;
+        const nIdx = ny * W + nx;
+        if (!leafVisited.has(nIdx) && world.blocks[nIdx] === BlockId.LEAVES) {
+          leafVisited.add(nIdx);
+          leafQueue.push(nIdx);
+        }
+      }
+    }
+
+    const tiles: CollapsingTreeTile[] = [];
+    const harvestTile = (sIdx: number) => {
+      const sb = world.blocks[sIdx] as BlockId;
+      if (sb !== BlockId.WOOD && sb !== BlockId.LEAVES) return;
+      const sx = sIdx % W;
+      const sy = Math.floor(sIdx / W);
+      const intactPixels = Math.max(
+        1,
+        PIXELS_PER_FULL_BLOCK - world.destroyedPixelCounts[sIdx]
+      );
+      const rowMasks: number[] = [];
+      const sBase = sIdx * PIXELS_PER_BLOCK_SIDE;
+      for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+        rowMasks.push(world.pixelRows[sBase + r]);
+      }
+      const tileSpecies = world.floraMeta ? world.floraMeta[sIdx] & 0x03 : 0;
+
+      tiles.push({
+        relTx: sx - pivotTx,
+        relTy: sy - pivotTy,
+        blockId: sb,
+        species: tileSpecies,
+        intactPixels,
+        rowMasks,
+      });
+
+      promoteOrClearBrokenTileWithSandOverlay(world, sIdx);
+    };
+
+    woodSet.forEach(harvestTile);
+    collapsingLeaves.forEach(harvestTile);
+
+    if (tiles.length > 0) {
+      collapsingTrees.push({
+        id: `tree_collapse_${Date.now()}_${pivotTx}_${pivotTy}_${collapsedCount}`,
+        pivotWorldX: pivotTx * TILE_SIZE + TILE_SIZE / 2,
+        pivotWorldY: (pivotTy + 1) * TILE_SIZE,
+        collapseMode: mode,
+        tiltDirection: tiltDir,
+        angleRad: 0,
+        angularVel: mode === 'directional_tilt' ? 0.012 : 0,
+        offsetY: 0,
+        vy: mode === 'downward' ? 1.2 : 0,
+        tiles,
+        elapsedMs: 0,
+      });
+      collapsedCount++;
+      lastMode = mode;
+      lastDir = tiltDir;
+      collapsedKind = 'tree';
+    }
+  };
+
+  const collapseCactusCluster = (
+    cactusSet: Set<number>,
+    pivotTx: number,
+    pivotTy: number,
+    mode: 'directional_tilt' | 'downward',
+    tiltDir: -1 | 1
+  ) => {
+    if (cactusSet.size === 0) return;
+
+    const isCactusAt = (tx: number, ty: number): boolean => {
+      if (tx < 0 || tx >= W || ty < 0 || ty >= H) return false;
+      const nIdx = ty * W + tx;
+      if ((world.blocks[nIdx] as BlockId) !== BlockId.CACTUS) return false;
+      return ((world.floraMeta?.[nIdx] ?? 0) & 0x03) === 0;
+    };
+
+    const tiles: CollapsingTreeTile[] = [];
+    // Snapshot autotile masks BEFORE clearing blocks so falling saguaro keeps rounded dome tips & elbows
+    cactusSet.forEach((cIdx) => {
+      if ((world.blocks[cIdx] as BlockId) !== BlockId.CACTUS) return;
+      const cx = cIdx % W;
+      const cy = Math.floor(cIdx / W);
+      const intactPixels = Math.max(
+        1,
+        PIXELS_PER_FULL_BLOCK - world.destroyedPixelCounts[cIdx]
+      );
+      const rowMasks: number[] = [];
+      const cBase = cIdx * PIXELS_PER_BLOCK_SIDE;
+      for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+        rowMasks.push(world.pixelRows[cBase + r]);
+      }
+      const fMeta = world.floraMeta ? world.floraMeta[cIdx] & 0x07 : 0;
+      const mask =
+        (isCactusAt(cx, cy - 1) ? 1 : 0) |
+        (isCactusAt(cx + 1, cy) ? 2 : 0) |
+        (isCactusAt(cx, cy + 1) ? 4 : 0) |
+        (isCactusAt(cx - 1, cy) ? 8 : 0);
+
+      tiles.push({
+        relTx: cx - pivotTx,
+        relTy: cy - pivotTy,
+        blockId: BlockId.CACTUS,
+        species: fMeta | (mask << 3),
+        intactPixels,
+        rowMasks,
+      });
+    });
+
+    cactusSet.forEach((cIdx) => {
+      if ((world.blocks[cIdx] as BlockId) !== BlockId.CACTUS) return;
+      promoteOrClearBrokenTileWithSandOverlay(world, cIdx);
+    });
+
+    if (tiles.length > 0) {
+      collapsingTrees.push({
+        id: `cactus_collapse_${Date.now()}_${pivotTx}_${pivotTy}_${collapsedCount}`,
+        pivotWorldX: pivotTx * TILE_SIZE + TILE_SIZE / 2,
+        pivotWorldY: (pivotTy + 1) * TILE_SIZE,
+        collapseMode: mode,
+        tiltDirection: tiltDir,
+        angleRad: 0,
+        angularVel: mode === 'directional_tilt' ? 0.014 : 0,
+        offsetY: 0,
+        vy: mode === 'downward' ? 1.3 : 0,
+        tiles,
+        elapsedMs: 0,
+      });
+      collapsedCount++;
+      lastMode = mode;
+      lastDir = tiltDir;
+      collapsedKind = 'cactus';
+    }
+  };
+
+  // 2a. Evaluate chopped/degraded wood blocks (directional felling)
+  for (const woodIdx of choppedWoodSeeds) {
+    if (!isNaturalTreeWood(woodIdx)) continue;
+    const { degraded, tiltDir } = inspectStemDegradation(woodIdx, 24, 3);
+    if (!degraded) {
+      supportWoodSeeds.add(woodIdx);
+      continue;
+    }
+
+    const wx = woodIdx % W;
+    const wy = Math.floor(woodIdx / W);
+    const collapseSet = new Set<number>([woodIdx]);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = wx + dx;
+        const ny = wy + dy;
+        if (!isInBounds(nx, ny)) continue;
+        const nIdx = ny * W + nx;
+        if (!isNaturalTreeWood(nIdx) || collapseSet.has(nIdx)) continue;
+        const sub = collectConnectedComponent(nIdx, isNaturalTreeWood, woodDirs, woodIdx);
+        if (!sub.supported) {
+          for (const id of sub.indices) collapseSet.add(id);
+        }
+      }
+    }
+
+    collapseWoodCluster(collapseSet, wx, wy, 'directional_tilt', tiltDir);
+  }
+
+  // 2b. Evaluate wood seeds whose supporting ground or lower trunk was carved away
+  const checkedWood = new Set<number>();
+  for (const seedIdx of supportWoodSeeds) {
+    if (checkedWood.has(seedIdx) || !isNaturalTreeWood(seedIdx)) continue;
+    const comp = collectConnectedComponent(seedIdx, isNaturalTreeWood, woodDirs);
+    for (const id of comp.indices) checkedWood.add(id);
+
+    if (!comp.supported) {
+      let pivotIdx = comp.indices[0];
+      let maxY = -1;
+      for (const id of comp.indices) {
+        const y = Math.floor(id / W);
+        if (y > maxY) {
+          maxY = y;
+          pivotIdx = id;
+        }
+      }
+      collapseWoodCluster(
+        new Set(comp.indices),
+        pivotIdx % W,
+        Math.floor(pivotIdx / W),
+        'downward',
+        fallbackDirection
+      );
+    }
+  }
+
+  // 3a. Evaluate chopped/degraded desert cactus tiles
+  for (const cactusIdx of choppedCactusSeeds) {
+    if (!isNaturalCactus(cactusIdx)) continue;
+    const { degraded, tiltDir } = inspectStemDegradation(cactusIdx, 20, 4);
+    if (!degraded) {
+      supportCactusSeeds.add(cactusIdx);
+      continue;
+    }
+
+    const cx = cactusIdx % W;
+    const cy = Math.floor(cactusIdx / W);
+    const collapseSet = new Set<number>([cactusIdx]);
+    for (const [dx, dy] of cactusDirs) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (!isInBounds(nx, ny)) continue;
+      const nIdx = ny * W + nx;
+      if (!isNaturalCactus(nIdx) || collapseSet.has(nIdx)) continue;
+      const sub = collectConnectedComponent(nIdx, isNaturalCactus, cactusDirs, cactusIdx);
+      if (!sub.supported) {
+        for (const id of sub.indices) collapseSet.add(id);
+      }
+    }
+
+    collapseCactusCluster(collapseSet, cx, cy, 'directional_tilt', tiltDir);
+  }
+
+  // 3b. Evaluate desert cacti whose sand support or lower stem was carved away
+  const checkedCactus = new Set<number>();
+  for (const seedIdx of supportCactusSeeds) {
+    if (checkedCactus.has(seedIdx) || !isNaturalCactus(seedIdx)) continue;
+    const comp = collectConnectedComponent(seedIdx, isNaturalCactus, cactusDirs);
+    for (const id of comp.indices) checkedCactus.add(id);
+
+    if (!comp.supported) {
+      let pivotIdx = comp.indices[0];
+      let maxY = -1;
+      for (const id of comp.indices) {
+        const y = Math.floor(id / W);
+        if (y > maxY) {
+          maxY = y;
+          pivotIdx = id;
+        }
+      }
+      collapseCactusCluster(
+        new Set(comp.indices),
+        pivotIdx % W,
+        Math.floor(pivotIdx / W),
+        'downward',
+        fallbackDirection
+      );
+    }
+  }
+
+  return { collapsedCount, lastMode, lastDir, collapsedKind };
+}
+
+/**
+ * Checks whether live granular sand flow inside [minTx..maxTx, minTy..maxTy] undermined
+ * any natural desert cactus or tree resting above it, triggering immediate collapse.
+ */
+export function evaluateSandShiftFloraSupport(
+  world: WorldBuffers,
+  minTx: number,
+  maxTx: number,
+  minTy: number,
+  maxTy: number,
+  collapsingTrees: CollapsingTreeEntity[]
+): ReturnType<typeof evaluateTreeStructuralStability> {
+  const startX = Math.max(1, minTx - 1);
+  const endX = Math.min(world.width - 2, maxTx + 1);
+  const startY = Math.max(1, minTy - 1);
+  const endY = Math.min(world.height - 2, maxTy + 1);
+
+  const syntheticCarved: CarvedTileRecord[] = [];
+  for (let ty = startY; ty <= endY; ty++) {
+    for (let tx = startX; tx <= endX; tx++) {
+      const aboveIdx = ty * world.width + tx;
+      const aboveId = world.blocks[aboveIdx] as BlockId;
+      if (aboveId !== BlockId.CACTUS && aboveId !== BlockId.WOOD) continue;
+      if (isTilePlayerPlaced(world.floraMeta ? world.floraMeta[aboveIdx] : 0)) continue;
+
+      const belowY = ty + 1;
+      if (belowY >= world.height - 1) continue;
+      const belowId = world.blocks[belowY * world.width + tx] as BlockId;
+      if (
+        belowId === BlockId.AIR ||
+        (belowId === BlockId.SAND && countTopSupportPixels(world, tx, belowY) === 0)
+      ) {
+        syntheticCarved.push({
+          tx,
+          ty: belowY,
+          blockId: BlockId.SAND,
+        });
+      }
+    }
+  }
+
+  if (syntheticCarved.length === 0) {
+    return { collapsedCount: 0 };
+  }
+
+  return evaluateTreeStructuralStability(world, syntheticCarved, 1, collapsingTrees);
+}
+
+/**
+ * Plants a species-specific Tree Seed (`oak_seed`, `birch_seed`, `ironwood_seed`)
+ * on Verdant Turf, Loam Soil, Fungal Soil, or Glacial Snow, placing a 1x1 Tree Sapling
+ * (`BlockId.TREE_SAPLING`) that has a 25% chance every 4 in-game hours to mature into
+ * a full-grown natural tree of its species.
+ */
+export function plantTreeSeedAtTile(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  species: number = 0
+): boolean {
+  if (tx < 6 || tx >= world.width - 6 || ty < 16 || ty >= world.height - 4) return false;
+
+  let groundY = ty;
+  const bAtTap = world.blocks[ty * world.width + tx] as BlockId;
+  if (bAtTap === BlockId.AIR) {
+    groundY = ty + 1;
+  }
+
+  return plantTreeSaplingInWorld(world, tx, groundY, species);
+}
+
+

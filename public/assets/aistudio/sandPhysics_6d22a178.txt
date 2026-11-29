@@ -1,0 +1,860 @@
+import {
+  BlockId,
+  FluidType,
+  PIXELS_PER_BLOCK_SIDE,
+  PIXELS_PER_FULL_BLOCK,
+} from '../types/game';
+import type { WorldBuffers } from './worldGen';
+import { isSubPixelBlockedBySolidBlock, TILE_SIZE } from './worldGen';
+import { BLOCK_REGISTRY } from '../constants/registry';
+
+/**
+ * 8×8 Per-Pixel Granular Flowing Sand Physics Engine
+ * --------------------------------------------------
+ * Operates natively on the world's shared `blocks` + `pixelRows` + `destroyedPixelCounts`
+ * buffers for `BlockId.SAND`:
+ * - Every sand grain moves at 8×8 sub-pixel precision (2×2 screen px per grain).
+ * - Strict Destroyed-Only Collection: transferring a grain updates bitmasks only and
+ *   NEVER spawns dropped items — undestroyed sand remains intact and continues flowing.
+ * - Rolling Dune Repose: combines downward gravity, alternating diagonal avalanche slides,
+ *   and gentle 2:1 crest roll-off for smooth ~27°–32° desert rolling dunes that settle cleanly.
+ * - Water/Fluid Density Sinking: sand sinks through cellular fluids and displaces fluid
+ *   sub-pixels upward, conserving total fluid volume.
+ * - Player-Safe Avalanche Lift & Ceiling Head-Clearance Guard: falling sand gently lifts
+ *   the player onto rising sand surfaces and avoids packing into the player's head space
+ *   when standing beneath a solid ceiling.
+ */
+
+const FULL_ROW_EMPTY_MASK = (1 << PIXELS_PER_BLOCK_SIDE) - 1; // 0xff
+const SUB_PIXEL_SIZE = TILE_SIZE / PIXELS_PER_BLOCK_SIDE; // 2px
+
+/** Fast flat lookup table for solid block checks in the 8×8 granular hot loop */
+const IS_SOLID_BLOCK = new Uint8Array(64);
+for (const key of Object.keys(BLOCK_REGISTRY)) {
+  const id = Number(key);
+  if (id >= 0 && id < IS_SOLID_BLOCK.length && BLOCK_REGISTRY[id as BlockId]?.solid) {
+    IS_SOLID_BLOCK[id] = 1;
+  }
+}
+
+function isTileFullySolid(world: WorldBuffers, tileIdx: number): boolean {
+  if (world.destroyedPixelCounts[tileIdx] !== 0) return false;
+  return IS_SOLID_BLOCK[world.blocks[tileIdx]] === 1;
+}
+
+function isDryEmptyForSettling(world: WorldBuffers, gx: number, gy: number): boolean {
+  const tx = gx >> 3;
+  const ty = gy >> 3;
+  if (tx <= 0 || tx >= world.width - 1 || ty <= 0 || ty >= world.height - 1) return false;
+  const tIdx = ty * world.width + tx;
+  const bId = world.blocks[tIdx] as BlockId;
+  const px = gx & 7;
+  const py = gy & 7;
+  const bit = 1 << px;
+  const rowIdx = (tIdx << 3) + py;
+
+  if (bId === BlockId.SAND) {
+    if ((world.pixelRows[rowIdx] & bit) === 0) return false;
+  } else if (bId !== BlockId.AIR) {
+    if (bId === BlockId.BEDROCK) return false;
+    // Only open if this specific sub-pixel of the host block is missing AND has no overlay sand
+    if ((world.pixelRows[rowIdx] & bit) === 0) return false;
+    if (world.sandOverlayRows && (world.sandOverlayRows[rowIdx] & bit) !== 0) return false;
+  }
+
+  if (
+    world.fluids[tIdx] > 0 &&
+    world.fluidPixels &&
+    world.fluidPixels[(tIdx << 6) | (py << 3) | px] !== FluidType.NONE
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface SandPlayerGuard {
+  /** Sub-pixel bounding box of player head/torso to protect when trapped under a solid ceiling */
+  minGx: number;
+  maxGx: number;
+  minGy: number;
+  maxGy: number;
+}
+
+export interface SandStepResult {
+  movedGrains: number;
+  fluidDisplaced: boolean;
+  minDirtyTx: number;
+  maxDirtyTx: number;
+  minDirtyTy: number;
+  maxDirtyTy: number;
+}
+
+let sandStepParity = 0;
+
+/**
+ * Returns true if global sub-pixel `(gx, gy)` is open for a sand grain to move into.
+ * Sand may enter `BlockId.AIR` tiles, empty sub-pixel slots inside `BlockId.SAND` tiles,
+ * OR empty missing/carved sub-pixel gaps (`pixelRows` bit = 1) inside any other non-bedrock block
+ * without merging into or altering that host block.
+ */
+function canSandEnterSubPixel(
+  world: WorldBuffers,
+  gx: number,
+  gy: number,
+  playerGuard: SandPlayerGuard | null
+): boolean {
+  const tx = gx >> 3;
+  const ty = gy >> 3;
+  if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 1) {
+    return false;
+  }
+
+  if (
+    playerGuard &&
+    gx >= playerGuard.minGx &&
+    gx <= playerGuard.maxGx &&
+    gy >= playerGuard.minGy &&
+    gy <= playerGuard.maxGy
+  ) {
+    return false;
+  }
+
+  const tileIdx = ty * world.width + tx;
+  const bId = world.blocks[tileIdx] as BlockId;
+  if (bId === BlockId.AIR) return true;
+  if (bId === BlockId.BEDROCK) return false;
+
+  const px = gx & 7;
+  const py = gy & 7;
+  const bit = 1 << px;
+  const rowIdx = (tileIdx << 3) + py;
+
+  if (bId === BlockId.SAND) {
+    return (world.pixelRows[rowIdx] & bit) !== 0;
+  }
+
+  // Non-sand host block: only enter missing/carved pixels that do not already hold overlay sand
+  if ((world.pixelRows[rowIdx] & bit) === 0) return false;
+  return !world.sandOverlayRows || (world.sandOverlayRows[rowIdx] & bit) === 0;
+}
+
+/**
+ * Returns true if global sub-pixel `(gx, gy)` currently contains an intact solid block pixel
+ * of any solid material (including native sand AND free-flowing overlay sand inside gaps).
+ */
+function isAnySolidGrainAt(world: WorldBuffers, gx: number, gy: number): boolean {
+  const tx = gx >> 3;
+  const ty = gy >> 3;
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return true;
+  const tileIdx = ty * world.width + tx;
+  const bId = world.blocks[tileIdx];
+  if (bId === BlockId.AIR) return false;
+
+  const px = gx & 7;
+  const py = gy & 7;
+  const bit = 1 << px;
+  const rowIdx = (tileIdx << 3) + py;
+
+  if (IS_SOLID_BLOCK[bId] === 1 && (world.pixelRows[rowIdx] & bit) === 0) {
+    return true;
+  }
+  if (
+    bId !== BlockId.SAND &&
+    world.sandOverlayCounts &&
+    world.sandOverlayCounts[tileIdx] > 0 &&
+    (world.sandOverlayRows[rowIdx] & bit) !== 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Recomputes a single tile's fluid volume/type from its 8x8 fluidPixels after displacement.
+ */
+function syncTileFluidSummary(world: WorldBuffers, tileIdx: number) {
+  const base = tileIdx << 6;
+  let count = 0;
+  let dominant: FluidType = FluidType.NONE;
+  for (let i = 0; i < PIXELS_PER_FULL_BLOCK; i++) {
+    const f = world.fluidPixels[base | i] as FluidType;
+    if (f !== FluidType.NONE) {
+      count++;
+      dominant = f;
+    }
+  }
+  if (count === 0) {
+    world.fluids[tileIdx] = 0;
+    world.fluidTypes[tileIdx] = FluidType.NONE;
+  } else {
+    world.fluids[tileIdx] = count / PIXELS_PER_FULL_BLOCK;
+    world.fluidTypes[tileIdx] = dominant;
+  }
+}
+
+/**
+ * Attempts to place a displaced fluid sub-pixel into the vacated sand grain cell
+ * or an immediately adjacent open upper cell so fluid rises naturally as sand sinks.
+ */
+function placeDisplacedFluidPixel(
+  world: WorldBuffers,
+  fType: FluidType,
+  srcGx: number,
+  srcGy: number,
+  dstGx: number,
+  dstGy: number
+) {
+  const candidates: ReadonlyArray<readonly [number, number]> = [
+    [srcGx, srcGy],
+    [dstGx, dstGy - 1],
+    [srcGx, srcGy - 1],
+    [srcGx - 1, srcGy],
+    [srcGx + 1, srcGy],
+    [dstGx, dstGy - 2],
+    [srcGx - 1, srcGy - 1],
+    [srcGx + 1, srcGy - 1],
+  ];
+
+  for (const [cx, cy] of candidates) {
+    const tx = cx >> 3;
+    const ty = cy >> 3;
+    if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 1) continue;
+    const px = cx & 7;
+    const py = cy & 7;
+    const tIdx = ty * world.width + tx;
+    if (isSubPixelBlockedBySolidBlock(world, tIdx, px, py)) continue;
+    const fpIdx = (tIdx << 6) | (py << 3) | px;
+    if (world.fluidPixels[fpIdx] === FluidType.NONE) {
+      world.fluidPixels[fpIdx] = fType;
+      world.fluids[tIdx] = Math.min(1, world.fluids[tIdx] + 1 / PIXELS_PER_FULL_BLOCK);
+      world.fluidTypes[tIdx] = fType;
+      return;
+    }
+  }
+}
+
+/**
+ * Transfers one intact granular sand sub-pixel from `(srcGx, srcGy)` to `(dstGx, dstGy)`.
+ * - Zero item drops: undestroyed sand remains intact as flowing terrain.
+ * - Handles `AIR ↔ SAND` tile promotion/cleanup as well as non-incorporated overlay sand
+ *   flowing naturally through missing pixel gaps of other blocks (`sandOverlayRows`).
+ * - Handles water/fluid density displacement when sand sinks into liquid.
+ */
+function moveSandGrain(
+  world: WorldBuffers,
+  srcTileIdx: number,
+  srcGx: number,
+  srcGy: number,
+  dstGx: number,
+  dstGy: number
+): boolean {
+  const {
+    width,
+    blocks,
+    pixelRows,
+    destroyedPixelCounts,
+    sandOverlayRows,
+    sandOverlayCounts,
+    floraMeta,
+    fluidPixels,
+  } = world;
+  const srcPx = srcGx & 7;
+  const srcPy = srcGy & 7;
+  const dstTx = dstGx >> 3;
+  const dstTy = dstGy >> 3;
+  const dstPx = dstGx & 7;
+  const dstPy = dstGy & 7;
+  const dstTileIdx = dstTy * width + dstTx;
+
+  // 1. Check if destination holds a fluid sub-pixel to displace upward
+  let displacedFluid: FluidType = FluidType.NONE;
+  if (fluidPixels) {
+    const dstFpIdx = (dstTileIdx << 6) | (dstPy << 3) | dstPx;
+    const existingFluid = fluidPixels[dstFpIdx] as FluidType;
+    if (existingFluid !== FluidType.NONE) {
+      displacedFluid = existingFluid;
+      fluidPixels[dstFpIdx] = FluidType.NONE;
+      syncTileFluidSummary(world, dstTileIdx);
+    }
+  }
+
+  // 2. Vacate source sub-pixel (native BlockId.SAND OR overlay sand inside another block's gap)
+  const srcRowBase = srcTileIdx << 3;
+  const srcBit = 1 << srcPx;
+  if ((blocks[srcTileIdx] as BlockId) === BlockId.SAND) {
+    pixelRows[srcRowBase + srcPy] |= srcBit;
+    const nextSrcDestroyed = destroyedPixelCounts[srcTileIdx] + 1;
+
+    if (nextSrcDestroyed >= PIXELS_PER_FULL_BLOCK) {
+      blocks[srcTileIdx] = BlockId.AIR;
+      destroyedPixelCounts[srcTileIdx] = 0;
+      for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+        pixelRows[srcRowBase + r] = 0;
+      }
+      if (floraMeta) floraMeta[srcTileIdx] = 0;
+    } else {
+      destroyedPixelCounts[srcTileIdx] = nextSrcDestroyed;
+    }
+  } else if (sandOverlayRows && sandOverlayCounts) {
+    sandOverlayRows[srcRowBase + srcPy] &= ~srcBit;
+    if (sandOverlayCounts[srcTileIdx] > 0) {
+      sandOverlayCounts[srcTileIdx]--;
+    }
+  }
+
+  // 3. Occupy destination sub-pixel cleanly without altering non-SAND host block identity/pixels
+  const dstRowBase = dstTileIdx << 3;
+  const dstBit = 1 << dstPx;
+  const dstBlock = blocks[dstTileIdx] as BlockId;
+  if (dstBlock === BlockId.AIR) {
+    blocks[dstTileIdx] = BlockId.SAND;
+    for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+      pixelRows[dstRowBase + r] = FULL_ROW_EMPTY_MASK;
+    }
+    pixelRows[dstRowBase + dstPy] &= ~dstBit;
+    destroyedPixelCounts[dstTileIdx] = PIXELS_PER_FULL_BLOCK - 1;
+    if (floraMeta) floraMeta[dstTileIdx] = 0;
+    if (sandOverlayCounts && sandOverlayCounts[dstTileIdx] > 0) {
+      sandOverlayCounts[dstTileIdx] = 0;
+      for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+        sandOverlayRows[dstRowBase + r] = 0;
+      }
+    }
+  } else if (dstBlock === BlockId.SAND) {
+    pixelRows[dstRowBase + dstPy] &= ~dstBit;
+    if (destroyedPixelCounts[dstTileIdx] > 0) {
+      destroyedPixelCounts[dstTileIdx]--;
+    }
+    // Merge into natural sand appearance (never keep player-crafted box border)
+    if (floraMeta && floraMeta[dstTileIdx] !== 0) {
+      floraMeta[dstTileIdx] = 0;
+    }
+  } else if (sandOverlayRows && sandOverlayCounts) {
+    if ((sandOverlayRows[dstRowBase + dstPy] & dstBit) === 0) {
+      sandOverlayRows[dstRowBase + dstPy] |= dstBit;
+      sandOverlayCounts[dstTileIdx]++;
+    }
+  }
+
+  // 4. Push displaced fluid upward into the newly opened source cell (or above)
+  if (displacedFluid !== FluidType.NONE && fluidPixels) {
+    placeDisplacedFluidPixel(world, displacedFluid, srcGx, srcGy, dstGx, dstGy);
+    return true;
+  }
+
+  return false;
+}
+
+/** Reusable scratch buffer holding active (non-dormant) sand column indices for the current tile row */
+let activeRowColsScratch = new Int16Array(512);
+
+/**
+ * Steps the 8×8 per-pixel granular sand simulation over tile bounds `[minTx..maxTx] × [minTy..maxTy]`.
+ * Returns exact dirty tile bounds so the caller only re-bakes chunks where sand actually moved.
+ */
+export function stepGranularSandSimulation(
+  world: WorldBuffers,
+  minTx: number,
+  maxTx: number,
+  minTy: number,
+  maxTy: number,
+  subSteps: number = 2,
+  playerGuard: SandPlayerGuard | null = null,
+  isSettlingPass: boolean = false
+): SandStepResult {
+  const {
+    width,
+    height,
+    blocks,
+    pixelRows,
+    destroyedPixelCounts,
+    sandOverlayRows,
+    sandOverlayCounts,
+    fluidPixels,
+  } = world;
+  const x0 = Math.max(1, minTx);
+  const x1 = Math.min(width - 2, maxTx);
+  const y0 = Math.max(1, minTy);
+  const y1 = Math.min(height - 2, maxTy);
+
+  if (activeRowColsScratch.length < width) {
+    activeRowColsScratch = new Int16Array(width);
+  }
+
+  let movedGrains = 0;
+  let fluidDisplaced = false;
+  let minDirtyTx = width;
+  let maxDirtyTx = -1;
+  let minDirtyTy = height;
+  let maxDirtyTy = -1;
+
+  const markDirty = (tx: number, ty: number) => {
+    if (tx < minDirtyTx) minDirtyTx = tx;
+    if (tx > maxDirtyTx) maxDirtyTx = tx;
+    if (ty < minDirtyTy) minDirtyTy = ty;
+    if (ty > maxDirtyTy) maxDirtyTy = ty;
+  };
+
+  for (let sub = 0; sub < subSteps; sub++) {
+    sandStepParity = (sandStepParity + 1) & 1;
+    const scanRight = sandStepParity === 0;
+
+    for (let ty = y1; ty >= y0; ty--) {
+      const rowBase = ty * width;
+
+      // Single pass per tile row: gather non-dormant SAND tiles AND non-SAND tiles carrying overlay sand
+      let activeCount = 0;
+      for (let tx = x0; tx <= x1; tx++) {
+        const idx = rowBase + tx;
+        const bId = blocks[idx] as BlockId;
+        const hasOverlay = sandOverlayCounts ? sandOverlayCounts[idx] > 0 : false;
+        if (bId !== BlockId.SAND && !hasOverlay) continue;
+        if (
+          bId === BlockId.SAND &&
+          destroyedPixelCounts[idx] === 0 &&
+          isTileFullySolid(world, idx + width) &&
+          isTileFullySolid(world, idx - 1) &&
+          isTileFullySolid(world, idx + 1) &&
+          isTileFullySolid(world, idx + width - 1) &&
+          isTileFullySolid(world, idx + width + 1) &&
+          isTileFullySolid(world, idx - width)
+        ) {
+          continue;
+        }
+        activeRowColsScratch[activeCount++] = tx;
+      }
+      if (activeCount === 0) continue;
+
+      for (let py = PIXELS_PER_BLOCK_SIDE - 1; py >= 0; py--) {
+        const gy = (ty << 3) | py;
+
+        for (
+          let ci = scanRight ? 0 : activeCount - 1;
+          scanRight ? ci < activeCount : ci >= 0;
+          ci += scanRight ? 1 : -1
+        ) {
+          const tx = activeRowColsScratch[ci];
+          const srcTileIdx = rowBase + tx;
+          const bId = blocks[srcTileIdx] as BlockId;
+          const isNativeSand = bId === BlockId.SAND;
+          if (!isNativeSand && (!sandOverlayCounts || sandOverlayCounts[srcTileIdx] === 0)) {
+            continue;
+          }
+
+          const srcRowOffset = (srcTileIdx << 3) + py;
+          if (isNativeSand) {
+            if ((pixelRows[srcRowOffset] & FULL_ROW_EMPTY_MASK) === FULL_ROW_EMPTY_MASK) continue;
+          } else {
+            if (!sandOverlayRows || (sandOverlayRows[srcRowOffset] & FULL_ROW_EMPTY_MASK) === 0) {
+              continue;
+            }
+          }
+
+          for (let i = 0; i < PIXELS_PER_BLOCK_SIDE; i++) {
+            if (isNativeSand) {
+              if ((blocks[srcTileIdx] as BlockId) !== BlockId.SAND) break;
+            } else {
+              if (!sandOverlayCounts || sandOverlayCounts[srcTileIdx] === 0) break;
+            }
+            const px = scanRight ? i : PIXELS_PER_BLOCK_SIDE - 1 - i;
+            const bitMask = 1 << px;
+            const hasSandGrain = isNativeSand
+              ? (pixelRows[srcRowOffset] & bitMask) === 0
+              : (sandOverlayRows[srcRowOffset] & bitMask) !== 0;
+            if (!hasSandGrain) continue;
+
+            const gx = (tx << 3) | px;
+            const downGy = gy + 1;
+
+            // Slight hydrodynamic drag when sinking through fluid during live gameplay
+            if (!isSettlingPass && sub === 1 && fluidPixels) {
+              const dTx = gx >> 3;
+              const dTy = downGy >> 3;
+              if (dTy < height - 1) {
+                const dIdx = dTy * width + dTx;
+                if (
+                  world.fluids[dIdx] > 0 &&
+                  fluidPixels[(dIdx << 6) | ((downGy & 7) << 3) | (gx & 7)] !== FluidType.NONE
+                ) {
+                  continue;
+                }
+              }
+            }
+
+            // Priority 1: Fall straight down (gx, gy + 1)
+            if (canSandEnterSubPixel(world, gx, downGy, playerGuard)) {
+              let targetGx = gx;
+              let targetGy = downGy;
+
+              // During pre-spawn world generation/loading settling, trace monotone dry-air
+              // vertical drop + diagonal avalanche slides so even deep breached caverns reach
+              // exact 0-motion equilibrium rapidly without affecting live gameplay sand feel.
+              if (isSettlingPass) {
+                const startDir = ((gx + gy + sandStepParity) & 1) === 0 ? 1 : -1;
+                if (isDryEmptyForSettling(world, targetGx, targetGy)) {
+                  for (let slide = 0; slide < 16; slide++) {
+                    let dropSteps = 0;
+                    while (dropSteps < 64 && isDryEmptyForSettling(world, targetGx, targetGy + 1)) {
+                      targetGy++;
+                      dropSteps++;
+                    }
+                    const d1 = slide === 0 ? startDir : startDir;
+                    if (
+                      isDryEmptyForSettling(world, targetGx + d1, targetGy) &&
+                      isDryEmptyForSettling(world, targetGx + d1, targetGy + 1)
+                    ) {
+                      targetGx += d1;
+                      targetGy++;
+                      continue;
+                    }
+                    const d2 = -d1;
+                    if (
+                      isDryEmptyForSettling(world, targetGx + d2, targetGy) &&
+                      isDryEmptyForSettling(world, targetGx + d2, targetGy + 1)
+                    ) {
+                      targetGx += d2;
+                      targetGy++;
+                      continue;
+                    }
+                    break;
+                  }
+                }
+              }
+
+              if (moveSandGrain(world, srcTileIdx, gx, gy, targetGx, targetGy)) {
+                fluidDisplaced = true;
+              }
+              movedGrains++;
+              markDirty(tx, ty);
+              markDirty(targetGx >> 3, targetGy >> 3);
+              continue;
+            }
+
+            // Priority 2: Diagonal avalanche slide (gx ± 1, gy + 1)
+            // Require side cell (gx ± 1, gy) to not be blocked by non-sand solid rock
+            const primaryDir = ((gx + gy + sandStepParity) & 1) === 0 ? 1 : -1;
+            let slid = false;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const dir = attempt === 0 ? primaryDir : -primaryDir;
+              const sideGx = gx + dir;
+              if (
+                canSandEnterSubPixel(world, sideGx, downGy, playerGuard) &&
+                canSandEnterSubPixel(world, sideGx, gy, playerGuard)
+              ) {
+                let targetGx = sideGx;
+                let targetGy = downGy;
+
+                if (isSettlingPass && isDryEmptyForSettling(world, targetGx, targetGy)) {
+                  for (let slide = 0; slide < 16; slide++) {
+                    let dropSteps = 0;
+                    while (dropSteps < 64 && isDryEmptyForSettling(world, targetGx, targetGy + 1)) {
+                      targetGy++;
+                      dropSteps++;
+                    }
+                    if (
+                      isDryEmptyForSettling(world, targetGx + dir, targetGy) &&
+                      isDryEmptyForSettling(world, targetGx + dir, targetGy + 1)
+                    ) {
+                      targetGx += dir;
+                      targetGy++;
+                      continue;
+                    }
+                    if (
+                      isDryEmptyForSettling(world, targetGx - dir, targetGy) &&
+                      isDryEmptyForSettling(world, targetGx - dir, targetGy + 1)
+                    ) {
+                      targetGx -= dir;
+                      targetGy++;
+                      continue;
+                    }
+                    break;
+                  }
+                }
+
+                if (moveSandGrain(world, srcTileIdx, gx, gy, targetGx, targetGy)) {
+                  fluidDisplaced = true;
+                }
+                movedGrains++;
+                markDirty(tx, ty);
+                markDirty(targetGx >> 3, targetGy >> 3);
+                slid = true;
+                break;
+              }
+            }
+            if (slid) continue;
+
+            // Priority 3: Gentle 2:1 Rolling Dune Crest Repose (~27°-32° smooth desert slopes)
+            // Only exposed crest grains (no solid grain directly above) roll 1 step off steep ledges
+            // when a clear 2-grain drop-off exists ahead — strictly monotonic & converges to 0 motion.
+            if (!isAnySolidGrainAt(world, gx, gy - 1)) {
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const dir = attempt === 0 ? primaryDir : -primaryDir;
+                const step1Gx = gx + dir;
+                const step2Gx = gx + dir * 2;
+                if (
+                  canSandEnterSubPixel(world, step1Gx, gy, playerGuard) &&
+                  canSandEnterSubPixel(world, step2Gx, gy, playerGuard) &&
+                  canSandEnterSubPixel(world, step2Gx, downGy, playerGuard)
+                ) {
+                  let targetGx = step1Gx;
+                  let targetGy = gy;
+
+                  if (isSettlingPass && isDryEmptyForSettling(world, step2Gx, downGy)) {
+                    targetGx = step2Gx;
+                    targetGy = downGy;
+                    for (let slide = 0; slide < 16; slide++) {
+                      let dropSteps = 0;
+                      while (dropSteps < 64 && isDryEmptyForSettling(world, targetGx, targetGy + 1)) {
+                        targetGy++;
+                        dropSteps++;
+                      }
+                      if (
+                        isDryEmptyForSettling(world, targetGx + dir, targetGy) &&
+                        isDryEmptyForSettling(world, targetGx + dir, targetGy + 1)
+                      ) {
+                        targetGx += dir;
+                        targetGy++;
+                        continue;
+                      }
+                      if (
+                        isDryEmptyForSettling(world, targetGx - dir, targetGy) &&
+                        isDryEmptyForSettling(world, targetGx - dir, targetGy + 1)
+                      ) {
+                        targetGx -= dir;
+                        targetGy++;
+                        continue;
+                      }
+                      break;
+                    }
+                  }
+
+                  if (moveSandGrain(world, srcTileIdx, gx, gy, targetGx, targetGy)) {
+                    fluidDisplaced = true;
+                  }
+                  movedGrains++;
+                  markDirty(tx, ty);
+                  markDirty(targetGx >> 3, targetGy >> 3);
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    movedGrains,
+    fluidDisplaced,
+    minDirtyTx,
+    maxDirtyTx,
+    minDirtyTy,
+    maxDirtyTy,
+  };
+}
+
+/**
+ * Runs pre-spawn granular sand settling across the desert & full map during world generation
+ * so rolling desert dunes arrive at natural static equilibrium before the player spawns.
+ * Narrows the active scan bounds after pass 0 to only tiles near moving sand for instant startup.
+ */
+export function settleWorldSandOnGeneration(
+  world: WorldBuffers,
+  maxPasses: number = 64
+): number {
+  let totalPasses = 0;
+  let staticStreak = 0;
+
+  let activeMinTx = 1;
+  let activeMaxTx = Math.min(world.width - 2, Math.ceil(world.width * 0.44));
+  let activeMinTy = 1;
+  let activeMaxTy = Math.min(world.height - 2, Math.ceil(world.height * 0.62));
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    totalPasses++;
+    const res = stepGranularSandSimulation(
+      world,
+      activeMinTx,
+      activeMaxTx,
+      activeMinTy,
+      activeMaxTy,
+      1,
+      null,
+      true
+    );
+    if (res.movedGrains === 0) {
+      staticStreak++;
+      if (staticStreak >= 2) break;
+    } else {
+      staticStreak = 0;
+      activeMinTx = Math.max(1, res.minDirtyTx - 2);
+      activeMaxTx = Math.min(world.width - 2, res.maxDirtyTx + 2);
+      activeMinTy = Math.max(1, res.minDirtyTy - 2);
+      activeMaxTy = Math.min(world.height - 2, res.maxDirtyTy + 2);
+    }
+  }
+
+  return totalPasses;
+}
+
+/**
+ * Checks whether the player is currently beneath a low non-sand solid ceiling (within 4px),
+ * returning a SandPlayerGuard box protecting the player's head/upper body from being packed in.
+ */
+export function computePlayerSandHeadGuard(
+  world: WorldBuffers,
+  playerX: number,
+  playerY: number,
+  playerWidth: number,
+  playerHeight: number
+): SandPlayerGuard | null {
+  const minGx = Math.floor((playerX + 0.5) / SUB_PIXEL_SIZE);
+  const maxGx = Math.floor((playerX + playerWidth - 0.5) / SUB_PIXEL_SIZE);
+  const headTopGy = Math.floor(playerY / SUB_PIXEL_SIZE);
+
+  // Check 2 sub-pixels (4px) directly above the player's head for non-sand solid ceiling
+  let hasSolidCeiling = false;
+  for (let checkGy = Math.max(0, headTopGy - 2); checkGy < headTopGy; checkGy++) {
+    const ty = checkGy >> 3;
+    const py = checkGy & 7;
+    for (let gx = minGx; gx <= maxGx; gx++) {
+      const tx = gx >> 3;
+      if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) {
+        hasSolidCeiling = true;
+        break;
+      }
+      const tIdx = ty * world.width + tx;
+      const bId = world.blocks[tIdx] as BlockId;
+      if (bId !== BlockId.AIR && bId !== BlockId.SAND && BLOCK_REGISTRY[bId]?.solid) {
+        if ((world.pixelRows[(tIdx << 3) + py] & (1 << (gx & 7))) === 0) {
+          hasSolidCeiling = true;
+          break;
+        }
+      }
+    }
+    if (hasSolidCeiling) break;
+  }
+
+  if (!hasSolidCeiling) return null;
+
+  return {
+    minGx: minGx - 1,
+    maxGx: maxGx + 1,
+    minGy: headTopGy,
+    maxGy: Math.floor((playerY + playerHeight * 0.72) / SUB_PIXEL_SIZE),
+  };
+}
+
+/**
+ * Player-Safe Avalanche Lift:
+ * If freshly fallen or flowing `BlockId.SAND` sub-pixels overlap the player's hitbox,
+ * gently pushes the player upward onto the rising sand surface so avalanches never bury
+ * or trap the player.
+ */
+export function liftPlayerOutOfSettlingSand(
+  world: WorldBuffers,
+  player: {
+    x: number;
+    y: number;
+    vy: number;
+    width: number;
+    height: number;
+    onGround: boolean;
+  }
+): boolean {
+  const minGx = Math.floor((player.x + 0.1) / SUB_PIXEL_SIZE);
+  const maxGx = Math.floor((player.x + player.width - 0.1) / SUB_PIXEL_SIZE);
+  const minGy = Math.floor((player.y + 0.1) / SUB_PIXEL_SIZE);
+  const maxGy = Math.floor((player.y + player.height - 0.1) / SUB_PIXEL_SIZE);
+
+  // Quick check: does the player overlap ANY intact SAND sub-pixel (native or overlay)?
+  let overlapsSand = false;
+  for (let gy = minGy; gy <= maxGy && !overlapsSand; gy++) {
+    const ty = gy >> 3;
+    if (ty < 0 || ty >= world.height) continue;
+    const py = gy & 7;
+    for (let gx = minGx; gx <= maxGx; gx++) {
+      const tx = gx >> 3;
+      if (tx < 0 || tx >= world.width) continue;
+      const tIdx = ty * world.width + tx;
+      const bId = world.blocks[tIdx] as BlockId;
+      const bit = 1 << (gx & 7);
+      const rowIdx = (tIdx << 3) + py;
+      if (bId === BlockId.SAND) {
+        if ((world.pixelRows[rowIdx] & bit) === 0) {
+          overlapsSand = true;
+          break;
+        }
+      } else if (
+        bId !== BlockId.AIR &&
+        world.sandOverlayCounts &&
+        world.sandOverlayCounts[tIdx] > 0 &&
+        (world.sandOverlayRows[rowIdx] & bit) !== 0
+      ) {
+        overlapsSand = true;
+        break;
+      }
+    }
+  }
+
+  if (!overlapsSand) return false;
+
+  // Test lifting upward in 2px increments (up to 14 sub-pixels = 28px) while ensuring headroom is clear
+  const maxLiftSteps = 14;
+  for (let step = 1; step <= maxLiftSteps; step++) {
+    const candidateY = player.y - step * SUB_PIXEL_SIZE;
+    if (candidateY < TILE_SIZE) break;
+
+    const cMinGy = Math.floor((candidateY + 0.1) / SUB_PIXEL_SIZE);
+    const cMaxGy = Math.floor((candidateY + player.height - 0.1) / SUB_PIXEL_SIZE);
+
+    let blocked = false;
+    for (let gy = cMinGy; gy <= cMaxGy && !blocked; gy++) {
+      const ty = gy >> 3;
+      if (ty < 0 || ty >= world.height) {
+        blocked = true;
+        break;
+      }
+      const py = gy & 7;
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const tx = gx >> 3;
+        if (tx < 0 || tx >= world.width) {
+          blocked = true;
+          break;
+        }
+        const tIdx = ty * world.width + tx;
+        const bId = world.blocks[tIdx] as BlockId;
+        const bit = 1 << (gx & 7);
+        const rowIdx = (tIdx << 3) + py;
+        if (bId !== BlockId.AIR && BLOCK_REGISTRY[bId]?.solid) {
+          if ((world.pixelRows[rowIdx] & bit) === 0) {
+            blocked = true;
+            break;
+          }
+        }
+        if (
+          bId !== BlockId.AIR &&
+          bId !== BlockId.SAND &&
+          world.sandOverlayCounts &&
+          world.sandOverlayCounts[tIdx] > 0 &&
+          (world.sandOverlayRows[rowIdx] & bit) !== 0
+        ) {
+          blocked = true;
+          break;
+        }
+      }
+    }
+
+    if (!blocked) {
+      // Smoothly lift player up to the clear surface (max 6px per frame for gentle buoyancy)
+      const neededLift = player.y - candidateY;
+      player.y -= Math.min(neededLift, 6);
+      if (player.vy > 0) player.vy = 0;
+      player.onGround = true;
+      return true;
+    }
+  }
+
+  return false;
+}

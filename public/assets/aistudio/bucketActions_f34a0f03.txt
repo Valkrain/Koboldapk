@@ -1,0 +1,278 @@
+import {
+  canBucketHoldFluid,
+  getFluidDisplayMeta,
+} from '../constants/toolFramework';
+import {
+  FluidContainerPayload,
+  FluidType,
+  InventorySlot,
+  ItemDefinition,
+  PIXELS_PER_BLOCK_SIDE,
+  PIXELS_PER_FULL_BLOCK,
+} from '../types/game';
+import { isSubPixelBlockedBySolidBlock, WorldBuffers } from './worldGen';
+
+export interface BucketWorldActionResult {
+  status: 'scooped' | 'poured' | 'blocked' | 'noop';
+  nextPayload?: FluidContainerPayload;
+  movedPixels: number;
+  fluidType: FluidType;
+  message?: string;
+  dirtyMinTx: number;
+  dirtyMaxTx: number;
+  dirtyMinTy: number;
+  dirtyMaxTy: number;
+}
+
+/** Syncs a single tile's fluids[idx] and fluidTypes[idx] directly from its 8x8 fluidPixels */
+function recomputeSingleTileFluidMeta(world: WorldBuffers, tileIdx: number) {
+  const base = tileIdx << 6;
+  let count = 0;
+  let dominant: FluidType = FluidType.NONE;
+  for (let i = 0; i < PIXELS_PER_FULL_BLOCK; i++) {
+    const f = world.fluidPixels[base | i] as FluidType;
+    if (f !== FluidType.NONE) {
+      count++;
+      dominant = f;
+    }
+  }
+  if (count === 0) {
+    world.fluids[tileIdx] = 0;
+    world.fluidTypes[tileIdx] = FluidType.NONE;
+  } else {
+    world.fluids[tileIdx] = count / PIXELS_PER_FULL_BLOCK;
+    world.fluidTypes[tileIdx] = dominant;
+  }
+}
+
+/**
+ * Executes direct 8x8 cellular fluid scoop & pour interaction for any Wooden or Metal Bucket.
+ * - If empty (or partially filled and clicking matching fluid), scoops up to `maxFluidPixels` sub-pixels.
+ * - If carrying liquid (full, or clicking open air/dry basin), pours carried fluid pixels into the world.
+ * - Enforces material compatibility (e.g., Wooden Buckets safely carry Water and warn on Acid/Magma).
+ */
+export function executeBucketWorldAction(
+  world: WorldBuffers,
+  targetTx: number,
+  targetTy: number,
+  slot: InventorySlot,
+  itemDef: ItemDefinition
+): BucketWorldActionResult {
+  const cfg = itemDef.utilityTool?.bucketConfig;
+  if (
+    !cfg ||
+    targetTx < 1 ||
+    targetTx >= world.width - 1 ||
+    targetTy < 1 ||
+    targetTy >= world.height - 1
+  ) {
+    return {
+      status: 'noop',
+      nextPayload: slot.fluidPayload,
+      movedPixels: 0,
+      fluidType: FluidType.NONE,
+      dirtyMinTx: targetTx,
+      dirtyMaxTx: targetTx,
+      dirtyMinTy: targetTy,
+      dirtyMaxTy: targetTy,
+    };
+  }
+
+  const currentPayload =
+    slot.fluidPayload &&
+    slot.fluidPayload.amountPixels > 0 &&
+    slot.fluidPayload.fluidType !== FluidType.NONE
+      ? slot.fluidPayload
+      : undefined;
+  const currentAmount = currentPayload ? currentPayload.amountPixels : 0;
+  const currentType = currentPayload ? currentPayload.fluidType : FluidType.NONE;
+
+  // Candidate tiles to sample when scooping (center first, then cardinal, then diagonal)
+  const scoopOffsets: ReadonlyArray<readonly [number, number]> = [
+    [0, 0],
+    [0, 1],
+    [-1, 0],
+    [1, 0],
+    [0, -1],
+    [-1, 1],
+    [1, 1],
+    [-1, -1],
+    [1, -1],
+  ];
+
+  const findNearbyFluidType = (): FluidType => {
+    for (const [dx, dy] of scoopOffsets) {
+      const tx = targetTx + dx;
+      const ty = targetTy + dy;
+      if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 1) continue;
+      const tIdx = ty * world.width + tx;
+      const fType = world.fluidTypes[tIdx] as FluidType;
+      if (world.fluids[tIdx] > 0 && fType !== FluidType.NONE) {
+        if (currentType === FluidType.NONE || fType === currentType) {
+          return fType;
+        }
+      }
+    }
+    const centerIdx = targetTy * world.width + targetTx;
+    if (world.fluids[centerIdx] > 0 && world.fluidTypes[centerIdx] !== FluidType.NONE) {
+      return world.fluidTypes[centerIdx] as FluidType;
+    }
+    return FluidType.NONE;
+  };
+
+  const nearbyFluid = findNearbyFluidType();
+
+  // 1. SCOOP PATH: Bucket has room AND target touches a compatible fluid source
+  const wantsScoop =
+    currentAmount < cfg.maxFluidPixels &&
+    nearbyFluid !== FluidType.NONE &&
+    (currentType === FluidType.NONE || currentType === nearbyFluid);
+
+  if (wantsScoop) {
+    if (!canBucketHoldFluid(itemDef, nearbyFluid)) {
+      const fName = getFluidDisplayMeta(nearbyFluid).name;
+      return {
+        status: 'blocked',
+        nextPayload: currentPayload,
+        movedPixels: 0,
+        fluidType: nearbyFluid,
+        message: `Needs Metal Bucket for ${fName}!`,
+        dirtyMinTx: targetTx,
+        dirtyMaxTx: targetTx,
+        dirtyMinTy: targetTy,
+        dirtyMaxTy: targetTy,
+      };
+    }
+
+    let needed = cfg.maxFluidPixels - currentAmount;
+    let scooped = 0;
+    let minTx = targetTx;
+    let maxTx = targetTx;
+    let minTy = targetTy;
+    let maxTy = targetTy;
+
+    for (const [dx, dy] of scoopOffsets) {
+      if (needed <= 0) break;
+      const tx = targetTx + dx;
+      const ty = targetTy + dy;
+      if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 1) continue;
+
+      const tIdx = ty * world.width + tx;
+      if (world.fluids[tIdx] <= 0 || (world.fluidTypes[tIdx] as FluidType) !== nearbyFluid) {
+        continue;
+      }
+
+      const base = tIdx << 6;
+      let removedFromTile = 0;
+      for (let py = 0; py < PIXELS_PER_BLOCK_SIDE && needed > 0; py++) {
+        const rowBase = base | (py << 3);
+        for (let px = 0; px < PIXELS_PER_BLOCK_SIDE && needed > 0; px++) {
+          if (world.fluidPixels[rowBase | px] === nearbyFluid) {
+            world.fluidPixels[rowBase | px] = FluidType.NONE;
+            needed--;
+            scooped++;
+            removedFromTile++;
+          }
+        }
+      }
+
+      if (removedFromTile > 0) {
+        recomputeSingleTileFluidMeta(world, tIdx);
+        if (tx < minTx) minTx = tx;
+        if (tx > maxTx) maxTx = tx;
+        if (ty < minTy) minTy = ty;
+        if (ty > maxTy) maxTy = ty;
+      }
+    }
+
+    if (scooped > 0) {
+      return {
+        status: 'scooped',
+        nextPayload: { fluidType: nearbyFluid, amountPixels: currentAmount + scooped },
+        movedPixels: scooped,
+        fluidType: nearbyFluid,
+        dirtyMinTx: minTx,
+        dirtyMaxTx: maxTx,
+        dirtyMinTy: minTy,
+        dirtyMaxTy: maxTy,
+      };
+    }
+  }
+
+  // 2. POUR PATH: Bucket currently holds fluid -> pour into target tile & open neighbors
+  if (currentAmount > 0 && currentType !== FluidType.NONE) {
+    const pourOffsets: ReadonlyArray<readonly [number, number]> = [
+      [0, 0],
+      [0, -1],
+      [-1, 0],
+      [1, 0],
+      [0, 1],
+    ];
+
+    let remaining = currentAmount;
+    let poured = 0;
+    let minTx = targetTx;
+    let maxTx = targetTx;
+    let minTy = targetTy;
+    let maxTy = targetTy;
+
+    for (const [dx, dy] of pourOffsets) {
+      if (remaining <= 0) break;
+      const tx = targetTx + dx;
+      const ty = targetTy + dy;
+      if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 1) continue;
+
+      const tIdx = ty * world.width + tx;
+      const base = tIdx << 6;
+      let addedToTile = 0;
+
+      for (let py = PIXELS_PER_BLOCK_SIDE - 1; py >= 0 && remaining > 0; py--) {
+        const rowBase = base | (py << 3);
+        for (let px = 0; px < PIXELS_PER_BLOCK_SIDE && remaining > 0; px++) {
+          if (
+            world.fluidPixels[rowBase | px] === FluidType.NONE &&
+            !isSubPixelBlockedBySolidBlock(world, tIdx, px, py)
+          ) {
+            world.fluidPixels[rowBase | px] = currentType;
+            remaining--;
+            poured++;
+            addedToTile++;
+          }
+        }
+      }
+
+      if (addedToTile > 0) {
+        recomputeSingleTileFluidMeta(world, tIdx);
+        if (tx < minTx) minTx = tx;
+        if (tx > maxTx) maxTx = tx;
+        if (ty < minTy) minTy = ty;
+        if (ty > maxTy) maxTy = ty;
+      }
+    }
+
+    if (poured > 0) {
+      return {
+        status: 'poured',
+        nextPayload:
+          remaining > 0 ? { fluidType: currentType, amountPixels: remaining } : undefined,
+        movedPixels: poured,
+        fluidType: currentType,
+        dirtyMinTx: minTx,
+        dirtyMaxTx: maxTx,
+        dirtyMinTy: minTy,
+        dirtyMaxTy: maxTy,
+      };
+    }
+  }
+
+  return {
+    status: 'noop',
+    nextPayload: currentPayload,
+    movedPixels: 0,
+    fluidType: FluidType.NONE,
+    dirtyMinTx: targetTx,
+    dirtyMaxTx: targetTx,
+    dirtyMinTy: targetTy,
+    dirtyMaxTy: targetTy,
+  };
+}

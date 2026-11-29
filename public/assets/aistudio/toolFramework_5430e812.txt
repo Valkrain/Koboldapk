@@ -1,0 +1,598 @@
+import {
+  BlockId,
+  BucketToolConfig,
+  CraftingRecipe,
+  FluidType,
+  ItemDefinition,
+  PIXELS_PER_FULL_BLOCK,
+  UtilityToolKind,
+  UtilityToolMaterialTier,
+  WoodSpecies,
+} from '../types/game';
+
+/**
+ * Extensible Utility Tool & Bucket Framework
+ * ------------------------------------------
+ * Data-driven definitions for Wooden Buckets (all 3 wood species: Oak, Birch, Ironwood),
+ * Metal Buckets (Copper, Iron — ready for Mythril, Cobalt, Infernal expansion), and
+ * shared utility tool archetype hooks (shovel, sieve, wrench) that plug directly into
+ * ITEM_REGISTRY, CRAFTING_RECIPES, ItemIcon, and world actions.
+ */
+
+export interface FluidDisplayMeta {
+  name: string;
+  shortTag: string;
+  surfaceColor: string;
+  bodyColor: string;
+  highlightColor: string;
+  hazardLevel: 'safe' | 'corrosive' | 'thermal';
+}
+
+export const FLUID_DISPLAY_META: Record<FluidType, FluidDisplayMeta> = {
+  [FluidType.NONE]: {
+    name: 'Empty',
+    shortTag: '',
+    surfaceColor: 'transparent',
+    bodyColor: 'transparent',
+    highlightColor: 'transparent',
+    hazardLevel: 'safe',
+  },
+  [FluidType.WATER]: {
+    name: 'Water',
+    shortTag: 'W',
+    surfaceColor: '#38BDF8',
+    bodyColor: '#0284C7',
+    highlightColor: '#BAE6FD',
+    hazardLevel: 'safe',
+  },
+  [FluidType.ACID]: {
+    name: 'Acid',
+    shortTag: 'A',
+    surfaceColor: '#4ADE80',
+    bodyColor: '#15803D',
+    highlightColor: '#BBF7D0',
+    hazardLevel: 'corrosive',
+  },
+  [FluidType.MAGMA]: {
+    name: 'Magma',
+    shortTag: 'M',
+    surfaceColor: '#F97316',
+    bodyColor: '#DC2626',
+    highlightColor: '#FDE047',
+    hazardLevel: 'thermal',
+  },
+};
+
+export function getFluidDisplayMeta(fluidType: FluidType): FluidDisplayMeta {
+  return FLUID_DISPLAY_META[fluidType] || FLUID_DISPLAY_META[FluidType.NONE];
+}
+
+/**
+ * Declarative archetype baseline for utility tools so future shovels, sieves,
+ * and wrenches inherit consistent defaults alongside buckets.
+ */
+export interface UtilityToolArchetypeSpec {
+  kind: UtilityToolKind;
+  displayGroup: string;
+  defaultReachTiles: number;
+  defaultUseTimeMs: number;
+  supportsFluidPayload: boolean;
+}
+
+export const UTILITY_TOOL_ARCHETYPES: Record<UtilityToolKind, UtilityToolArchetypeSpec> = {
+  bucket: {
+    kind: 'bucket',
+    displayGroup: 'Fluid Containers',
+    defaultReachTiles: 5.5,
+    defaultUseTimeMs: 180,
+    supportsFluidPayload: true,
+  },
+  shovel: {
+    kind: 'shovel',
+    displayGroup: 'Granular Excavators',
+    defaultReachTiles: 1.75,
+    defaultUseTimeMs: 185,
+    supportsFluidPayload: false,
+  },
+  chisel: {
+    kind: 'chisel',
+    displayGroup: 'Precision Carvers',
+    defaultReachTiles: 2.4,
+    defaultUseTimeMs: 135,
+    supportsFluidPayload: false,
+  },
+  fishing_rod: {
+    kind: 'fishing_rod',
+    displayGroup: 'Angling Rods',
+    defaultReachTiles: 7.5,
+    defaultUseTimeMs: 240,
+    supportsFluidPayload: false,
+  },
+  sieve: {
+    kind: 'sieve',
+    displayGroup: 'Sand & Ore Sifters',
+    defaultReachTiles: 3.5,
+    defaultUseTimeMs: 220,
+    supportsFluidPayload: false,
+  },
+  wrench: {
+    kind: 'wrench',
+    displayGroup: 'Mechanical Tools',
+    defaultReachTiles: 5.0,
+    defaultUseTimeMs: 160,
+    supportsFluidPayload: false,
+  },
+};
+
+export interface BucketBlueprint {
+  id: string;
+  name: string;
+  description: string;
+  materialTier: UtilityToolMaterialTier;
+  tier: number;
+  woodSpecies?: WoodSpecies;
+  woodVariant?: 'oak' | 'birch' | 'ironwood';
+  spriteUrl?: string;
+  requiredStation: BlockId;
+  ingredients: { itemId: string; count: number }[];
+  config: BucketToolConfig;
+}
+
+/**
+ * Master blueprint registry for all Wooden Buckets (Oak, Birch, Ironwood)
+ * and Metal Buckets (Copper, Iron — easily extendable with Mythril/Cobalt/Infernal).
+ */
+export const BUCKET_BLUEPRINTS: BucketBlueprint[] = [
+  // --- WOODEN BUCKETS (ALL 3 WOOD SPECIES: OAK, BIRCH, IRONWOOD) ---
+  {
+    id: 'oak_bucket',
+    name: 'Oak Wooden Bucket',
+    description:
+      'Stave-built Oak bucket banded in iron. Scoops and pours up to 64 px (1 full tile) of Water.',
+    materialTier: 'oak',
+    tier: 0,
+    woodSpecies: 0,
+    woodVariant: 'oak',
+    spriteUrl: '/assets/aistudio/tool-oak-bucket_1024x1024_nearest_2374ba55.png',
+    requiredStation: BlockId.WORKBENCH,
+    ingredients: [{ itemId: 'wood_pixels', count: 64 }],
+    config: {
+      maxFluidPixels: PIXELS_PER_FULL_BLOCK,
+      allowedFluids: [FluidType.WATER],
+      heatProof: false,
+      acidProof: false,
+      materialClass: 'wood',
+      staveDark: '#7A4620',
+      staveMid: '#B66F36',
+      staveLight: '#E6AE68',
+      hoopColor: '#3B342E',
+      rimHighlight: '#F3CFA0',
+    },
+  },
+  {
+    id: 'birch_bucket',
+    name: 'Birch Wooden Bucket',
+    description:
+      'Pale stave-built Birch bucket banded in iron. Scoops and pours up to 64 px (1 full tile) of Water.',
+    materialTier: 'birch',
+    tier: 0,
+    woodSpecies: 1,
+    woodVariant: 'birch',
+    spriteUrl: '/assets/aistudio/tool-birch-bucket_1024x1024_nearest_74a63bdf.png',
+    requiredStation: BlockId.WORKBENCH,
+    ingredients: [{ itemId: 'birch_wood_pixels', count: 64 }],
+    config: {
+      maxFluidPixels: PIXELS_PER_FULL_BLOCK,
+      allowedFluids: [FluidType.WATER],
+      heatProof: false,
+      acidProof: false,
+      materialClass: 'wood',
+      staveDark: '#A68D6A',
+      staveMid: '#DDD0B5',
+      staveLight: '#F7EFE0',
+      hoopColor: '#3B342E',
+      rimHighlight: '#FFFDF8',
+    },
+  },
+  {
+    id: 'ironwood_bucket',
+    name: 'Ironwood Wooden Bucket',
+    description:
+      'Dense slate-grained Ironwood bucket with riveted hoops. Scoops and pours up to 64 px (1 full tile) of Water.',
+    materialTier: 'ironwood',
+    tier: 0,
+    woodSpecies: 2,
+    woodVariant: 'ironwood',
+    spriteUrl: '/assets/aistudio/tool-ironwood-bucket_1024x1024_nearest_2414f828.png',
+    requiredStation: BlockId.WORKBENCH,
+    ingredients: [{ itemId: 'ironwood_pixels', count: 64 }],
+    config: {
+      maxFluidPixels: PIXELS_PER_FULL_BLOCK,
+      allowedFluids: [FluidType.WATER],
+      heatProof: false,
+      acidProof: false,
+      materialClass: 'wood',
+      staveDark: '#42505F',
+      staveMid: '#6E8093',
+      staveLight: '#A9BACB',
+      hoopColor: '#252F3A',
+      rimHighlight: '#CBD5E1',
+    },
+  },
+
+  // --- METAL BUCKETS (EXTENSIBLE METAL TIER FRAMEWORK: WATER, ACID & MAGMA) ---
+  {
+    id: 'copper_bucket',
+    name: 'Copper Metal Bucket',
+    description:
+      'Forged heat-resistant Copper bucket. Safely scoops and pours Water, Acid, and Underworld Magma (64 px).',
+    materialTier: 'copper',
+    tier: 0,
+    requiredStation: BlockId.ANVIL,
+    ingredients: [{ itemId: 'copper_pixels', count: 128 }],
+    config: {
+      maxFluidPixels: PIXELS_PER_FULL_BLOCK,
+      allowedFluids: [FluidType.WATER, FluidType.ACID, FluidType.MAGMA],
+      heatProof: true,
+      acidProof: true,
+      materialClass: 'metal',
+      staveDark: '#9A3412',
+      staveMid: '#EA580C',
+      staveLight: '#FB923C',
+      hoopColor: '#7C2D12',
+      rimHighlight: '#FED7AA',
+    },
+  },
+  {
+    id: 'iron_bucket',
+    name: 'Tempered Iron Bucket',
+    description:
+      'Heavy-gauge Tempered Iron bucket. Safely scoops and pours Water, Acid, and Magma (64 px).',
+    materialTier: 'iron',
+    tier: 1,
+    requiredStation: BlockId.ANVIL,
+    ingredients: [{ itemId: 'iron_pixels', count: 128 }],
+    config: {
+      maxFluidPixels: PIXELS_PER_FULL_BLOCK,
+      allowedFluids: [FluidType.WATER, FluidType.ACID, FluidType.MAGMA],
+      heatProof: true,
+      acidProof: true,
+      materialClass: 'metal',
+      staveDark: '#475569',
+      staveMid: '#94A3B8',
+      staveLight: '#CBD5E1',
+      hoopColor: '#334155',
+      rimHighlight: '#F8FAFC',
+    },
+  },
+];
+
+/** Builds an ItemDefinition + CraftingRecipe pair from a declarative BucketBlueprint */
+export function buildBucketItemAndRecipe(bp: BucketBlueprint): {
+  item: ItemDefinition;
+  recipe: CraftingRecipe;
+} {
+  const archetype = UTILITY_TOOL_ARCHETYPES.bucket;
+  const item: ItemDefinition = {
+    id: bp.id,
+    name: bp.name,
+    category: 'utility_tool',
+    description: bp.description,
+    maxStack: 1,
+    reachTiles: archetype.defaultReachTiles,
+    useTimeMs: archetype.defaultUseTimeMs,
+    iconColor: bp.config.staveMid,
+    iconAccent: bp.config.rimHighlight,
+    spriteUrl: bp.spriteUrl,
+    woodSpecies: bp.woodSpecies,
+    utilityTool: {
+      kind: 'bucket',
+      materialTier: bp.materialTier,
+      bucketConfig: bp.config,
+    },
+    tier: bp.tier,
+  };
+
+  const recipe: CraftingRecipe = {
+    id: `craft_${bp.id}`,
+    resultItemId: bp.id,
+    resultCount: 1,
+    ingredients: bp.ingredients,
+    requiredStation: bp.requiredStation,
+    category: 'tools',
+    woodVariant: bp.woodVariant,
+  };
+
+  return { item, recipe };
+}
+
+export const UTILITY_TOOL_ITEM_REGISTRY: Record<string, ItemDefinition> = {};
+export const UTILITY_TOOL_CRAFTING_RECIPES: CraftingRecipe[] = [];
+
+for (const bp of BUCKET_BLUEPRINTS) {
+  const { item, recipe } = buildBucketItemAndRecipe(bp);
+  UTILITY_TOOL_ITEM_REGISTRY[item.id] = item;
+  UTILITY_TOOL_CRAFTING_RECIPES.push(recipe);
+}
+
+export function isBucketItem(itemDef: ItemDefinition | null | undefined): boolean {
+  return Boolean(
+    itemDef &&
+      itemDef.category === 'utility_tool' &&
+      itemDef.utilityTool?.kind === 'bucket' &&
+      itemDef.utilityTool.bucketConfig
+  );
+}
+
+export function canBucketHoldFluid(
+  itemDef: ItemDefinition,
+  fluidType: FluidType
+): boolean {
+  const cfg = itemDef.utilityTool?.bucketConfig;
+  if (!cfg || fluidType === FluidType.NONE) return false;
+  return cfg.allowedFluids.includes(fluidType);
+}
+
+interface TimberVariantConfig {
+  id: 'oak' | 'birch' | 'ironwood';
+  label: string;
+  woodSpecies: WoodSpecies;
+  woodPixelItemId: string;
+  iconColor: string;
+  iconAccent: string;
+  sprites: {
+    sword: string;
+    axe: string;
+    pickaxe: string;
+    shovel: string;
+    chisel: string;
+    fishing_rod: string;
+  };
+}
+
+const TIMBER_VARIANT_CONFIGS: TimberVariantConfig[] = [
+  {
+    id: 'oak',
+    label: 'Oak',
+    woodSpecies: 0,
+    woodPixelItemId: 'wood_pixels',
+    iconColor: '#B67D4E',
+    iconAccent: '#DCA868',
+    sprites: {
+      sword: '/assets/aistudio/tool-oak-sword_1024x1024_nearest.png',
+      axe: '/assets/aistudio/tool-oak-axe_1024x1024_nearest_4135b4ab.png',
+      pickaxe: '/assets/aistudio/tool-oak-pickaxe_1024x1024_nearest_0c249670.png',
+      shovel: '/assets/aistudio/tool-oak-shovel_1024x1024_nearest_23abf849.png',
+      chisel: '/assets/aistudio/tool-oak-chisel_1024x1024_nearest_16673f34.png',
+      fishing_rod: '/assets/aistudio/tool-oak-fishing-rod_1024x1024_nearest_7a8ff611.png',
+    },
+  },
+  {
+    id: 'birch',
+    label: 'Birch',
+    woodSpecies: 1,
+    woodPixelItemId: 'birch_wood_pixels',
+    iconColor: '#C8B8A2',
+    iconAccent: '#DFD2BE',
+    sprites: {
+      sword: '/assets/aistudio/tool-birch-sword_1024x1024_nearest.png',
+      axe: '/assets/aistudio/tool-birch-axe_1024x1024_nearest_ad785204.png',
+      pickaxe: '/assets/aistudio/tool-birch-pickaxe_1024x1024_nearest_8f2df70e.png',
+      shovel: '/assets/aistudio/tool-birch-shovel_1024x1024_nearest_22049531.png',
+      chisel: '/assets/aistudio/tool-birch-chisel_1024x1024_nearest_5b5ce76b.png',
+      fishing_rod: '/assets/aistudio/tool-birch-fishing-rod_1024x1024_nearest_af56934b.png',
+    },
+  },
+  {
+    id: 'ironwood',
+    label: 'Ironwood',
+    woodSpecies: 2,
+    woodPixelItemId: 'ironwood_pixels',
+    iconColor: '#79899C',
+    iconAccent: '#9EB0C4',
+    sprites: {
+      sword: '/assets/aistudio/tool-ironwood-sword_1024x1024_nearest.png',
+      axe: '/assets/aistudio/tool-ironwood-axe_1024x1024_nearest_8fae7eb5.png',
+      pickaxe: '/assets/aistudio/tool-ironwood-pickaxe_1024x1024_nearest_20a83207.png',
+      shovel: '/assets/aistudio/tool-ironwood-shovel_1024x1024_nearest_8513652c.png',
+      chisel: '/assets/aistudio/tool-ironwood-chisel_1024x1024_nearest_680eafe0.png',
+      fishing_rod: '/assets/aistudio/tool-ironwood-fishing-rod_1024x1024_nearest_d2ed77aa.png',
+    },
+  },
+];
+
+export const TIMBER_GEAR_ITEM_REGISTRY: Record<string, ItemDefinition> = {};
+export const TIMBER_GEAR_CRAFTING_RECIPES: CraftingRecipe[] = [];
+
+for (const tv of TIMBER_VARIANT_CONFIGS) {
+  const swordId = `${tv.id}_sword`;
+  const axeId = `${tv.id}_axe`;
+  const pickaxeId = `${tv.id}_pickaxe`;
+  const shovelId = `${tv.id}_shovel`;
+  const chiselId = `${tv.id}_chisel`;
+  const rodId = `${tv.id}_fishing_rod`;
+
+  TIMBER_GEAR_ITEM_REGISTRY[swordId] = {
+    id: swordId,
+    name: `${tv.label} Wooden Sword`,
+    category: 'sword',
+    description: `Broad-bladed ${tv.label} timber sword for melee combat and clearing leaves, bushes, and brush.`,
+    maxStack: 1,
+    toolPower: 12,
+    weaponDamage: 15,
+    pixelCarveBudget: 22,
+    swingArcDegrees: 45,
+    reachTiles: 1.45,
+    useTimeMs: 220,
+    element: 'physical',
+    iconColor: tv.iconColor,
+    iconAccent: tv.iconAccent,
+    spriteUrl: tv.sprites.sword,
+    woodSpecies: tv.woodSpecies,
+    tier: 0,
+  };
+
+  TIMBER_GEAR_ITEM_REGISTRY[axeId] = {
+    id: axeId,
+    name: `${tv.label} Wood Axe`,
+    category: 'axe',
+    description: `${tv.label}-hafted felling axe specialized for chopping trees, cacti, and woody flora, plus breaking placed furniture.`,
+    maxStack: 1,
+    toolPower: 15,
+    weaponDamage: 19,
+    pixelCarveBudget: 26,
+    swingArcDegrees: 35,
+    reachTiles: 1.4,
+    useTimeMs: 240,
+    element: 'physical',
+    iconColor: tv.iconColor,
+    iconAccent: tv.iconAccent,
+    spriteUrl: tv.sprites.axe,
+    woodSpecies: tv.woodSpecies,
+    tier: 0,
+  };
+
+  TIMBER_GEAR_ITEM_REGISTRY[pickaxeId] = {
+    id: pickaxeId,
+    name: `${tv.label} Pickaxe`,
+    category: 'pickaxe',
+    description: `Carved ${tv.label} pickaxe for mining Stone, Ores, and Dirt strictly above your standing floor level.`,
+    maxStack: 1,
+    toolPower: 22,
+    weaponDamage: 22,
+    pixelCarveBudget: 32,
+    swingArcDegrees: 35,
+    reachTiles: 1.5,
+    useTimeMs: 215,
+    element: 'physical',
+    iconColor: tv.iconColor,
+    iconAccent: tv.iconAccent,
+    spriteUrl: tv.sprites.pickaxe,
+    woodSpecies: tv.woodSpecies,
+    tier: 0,
+  };
+
+  TIMBER_GEAR_ITEM_REGISTRY[shovelId] = {
+    id: shovelId,
+    name: `${tv.label} Shovel`,
+    category: 'utility_tool',
+    description: `${tv.label} spade specialized for digging Dirt, Stone, and Sand from below your standing level only.`,
+    maxStack: 1,
+    toolPower: 22,
+    weaponDamage: 20,
+    pixelCarveBudget: 34,
+    swingArcDegrees: 42,
+    reachTiles: 2.1,
+    useTimeMs: 185,
+    element: 'physical',
+    iconColor: tv.iconColor,
+    iconAccent: tv.iconAccent,
+    spriteUrl: tv.sprites.shovel,
+    woodSpecies: tv.woodSpecies,
+    utilityTool: {
+      kind: 'shovel',
+      materialTier: tv.id,
+      granularBonusMult: 2.25,
+    },
+    tier: 0,
+  };
+
+  TIMBER_GEAR_ITEM_REGISTRY[chiselId] = {
+    id: chiselId,
+    name: `${tv.label} Chisel`,
+    category: 'utility_tool',
+    description: `Precision ${tv.label} chisel. Opens the 2×2 Zoom Workbench on the right screen edge to visually & traversably sculpt blocks.`,
+    maxStack: 1,
+    toolPower: 95,
+    weaponDamage: 14,
+    pixelCarveBudget: 12,
+    swingArcDegrees: 18,
+    reachTiles: 3.0,
+    useTimeMs: 120,
+    element: 'physical',
+    iconColor: tv.iconColor,
+    iconAccent: tv.iconAccent,
+    spriteUrl: tv.sprites.chisel,
+    woodSpecies: tv.woodSpecies,
+    utilityTool: {
+      kind: 'chisel',
+      materialTier: tv.id,
+    },
+    tier: 0,
+  };
+
+  TIMBER_GEAR_ITEM_REGISTRY[rodId] = {
+    id: rodId,
+    name: `${tv.label} Fishing Rod`,
+    category: 'utility_tool',
+    description: `Flexible ${tv.label} angling rod. Cast into Water pools and reel in when the bobber dips.`,
+    maxStack: 1,
+    reachTiles: 7.5,
+    useTimeMs: 240,
+    iconColor: tv.iconColor,
+    iconAccent: tv.iconAccent,
+    spriteUrl: tv.sprites.fishing_rod,
+    woodSpecies: tv.woodSpecies,
+    utilityTool: {
+      kind: 'fishing_rod',
+      materialTier: tv.id,
+    },
+    tier: 0,
+  };
+
+  TIMBER_GEAR_CRAFTING_RECIPES.push(
+    {
+      id: `craft_${pickaxeId}`,
+      resultItemId: pickaxeId,
+      resultCount: 1,
+      ingredients: [{ itemId: tv.woodPixelItemId, count: 128 }],
+      category: 'tools',
+      woodVariant: tv.id,
+    },
+    {
+      id: `craft_${axeId}`,
+      resultItemId: axeId,
+      resultCount: 1,
+      ingredients: [{ itemId: tv.woodPixelItemId, count: 64 }],
+      category: 'tools',
+      woodVariant: tv.id,
+    },
+    {
+      id: `craft_${shovelId}`,
+      resultItemId: shovelId,
+      resultCount: 1,
+      ingredients: [{ itemId: tv.woodPixelItemId, count: 64 }],
+      category: 'tools',
+      woodVariant: tv.id,
+    },
+    {
+      id: `craft_${chiselId}`,
+      resultItemId: chiselId,
+      resultCount: 1,
+      ingredients: [{ itemId: tv.woodPixelItemId, count: 64 }],
+      category: 'tools',
+      woodVariant: tv.id,
+    },
+    {
+      id: `craft_${rodId}`,
+      resultItemId: rodId,
+      resultCount: 1,
+      ingredients: [
+        { itemId: tv.woodPixelItemId, count: 64 },
+        { itemId: 'foliage_pixels', count: 16 },
+      ],
+      category: 'tools',
+      woodVariant: tv.id,
+    },
+    {
+      id: `craft_${swordId}`,
+      resultItemId: swordId,
+      resultCount: 1,
+      ingredients: [{ itemId: tv.woodPixelItemId, count: 64 }],
+      category: 'weapons',
+      woodVariant: tv.id,
+    }
+  );
+}
+
+

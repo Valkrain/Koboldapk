@@ -1,0 +1,689 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Dices,
+  FlipHorizontal2,
+  Pause,
+  Play,
+  RotateCcw,
+} from 'lucide-react';
+import {
+  ARMOR_PALETTES,
+  CHARACTER_ANIMATIONS,
+  CHARACTER_ANIMATION_ORDER,
+  CHARACTER_PART_SLOTS,
+  CLOTH_PALETTES,
+  DEFAULT_CHARACTER_CUSTOMIZATION,
+  FUR_PALETTES,
+  FX_PALETTES,
+  NamedPalettePreset,
+  randomizeCharacterCustomization,
+} from '../constants/characterCatalog';
+import {
+  characterSpriteCompositor,
+  drawCharacterSpriteFrame,
+} from '../engine/characterSpriteEngine';
+import {
+  CharacterAnimationState,
+  CharacterCustomization,
+  CharacterPartSlotId,
+  PlayerState,
+} from '../types/game';
+import { soundFX } from '../utils/sound';
+
+type PreviewKitId = 'base' | 'iron' | 'cobalt' | 'infernal';
+type CreatorTab = 'parts' | 'colors';
+
+const PREVIEW_KITS: {
+  id: PreviewKitId;
+  label: string;
+  equippedArmor?: PlayerState['equippedArmor'];
+}[] = [
+  { id: 'base', label: 'Base Look' },
+  {
+    id: 'iron',
+    label: 'Iron Set',
+    equippedArmor: {
+      head: { itemId: 'iron_helm', count: 1 },
+      chest: { itemId: 'iron_breastplate', count: 1 },
+      legs: { itemId: 'iron_greaves', count: 1 },
+    },
+  },
+  {
+    id: 'cobalt',
+    label: 'Cobalt Plate',
+    equippedArmor: {
+      head: { itemId: 'mythril_crown', count: 1 },
+      chest: { itemId: 'cobalt_aegis', count: 1 },
+      legs: { itemId: 'iron_greaves', count: 1 },
+    },
+  },
+  {
+    id: 'infernal',
+    label: 'Magma Relic',
+    equippedArmor: {
+      head: { itemId: 'mythril_crown', count: 1 },
+      chest: { itemId: 'cobalt_aegis', count: 1 },
+      legs: { itemId: 'infernal_treads', count: 1 },
+    },
+  },
+];
+
+interface CharacterPortraitCanvasProps {
+  customization: CharacterCustomization;
+  width?: number;
+  height?: number;
+  scale?: number;
+}
+
+/**
+ * Compact live-animated hero portrait for the Start Menu customization button.
+ */
+export const CharacterMiniPreview: React.FC<CharacterPortraitCanvasProps> = ({
+  customization,
+  width = 44,
+  height = 48,
+  scale = 1.45,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [, setAssetTick] = useState(0);
+
+  useEffect(() => {
+    characterSpriteCompositor.preloadCoreSheets();
+    return characterSpriteCompositor.subscribe(() => setAssetTick((t) => t + 1));
+  }, []);
+
+  useEffect(() => {
+    let rafId = 0;
+    const spec = CHARACTER_ANIMATIONS.idle;
+    const startMs = performance.now();
+
+    const render = (now: number) => {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          const sheet = characterSpriteCompositor.getBakedSpriteSheet(customization);
+          if (sheet) {
+            const elapsed = (now - startMs) / 1000;
+            const frame = Math.floor(elapsed * spec.fps) % spec.frames;
+            drawCharacterSpriteFrame(
+              ctx,
+              sheet,
+              'idle',
+              frame,
+              canvas.width * 0.5,
+              canvas.height - 3,
+              scale,
+              1
+            );
+          }
+        }
+      }
+      rafId = requestAnimationFrame(render);
+    };
+
+    rafId = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafId);
+  }, [customization, scale]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={width}
+      height={height}
+      className="block shrink-0"
+      style={{ imageRendering: 'pixelated' }}
+    />
+  );
+};
+
+interface PaletteSectionProps {
+  title: string;
+  presets: NamedPalettePreset[];
+  selectedId: string;
+  customHex?: string;
+  defaultCustomHex: string;
+  onSelectPreset: (id: string) => void;
+  onSelectCustomHex: (hex: string) => void;
+}
+
+const PaletteSection: React.FC<PaletteSectionProps> = ({
+  title,
+  presets,
+  selectedId,
+  customHex,
+  defaultCustomHex,
+  onSelectPreset,
+  onSelectCustomHex,
+}) => {
+  const activePreset = presets.find((p) => p.id === selectedId);
+  const activeLabel =
+    selectedId === 'custom'
+      ? `Custom (${(customHex || defaultCustomHex).toUpperCase()})`
+      : activePreset?.name || presets[0].name;
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-xs font-bold text-[#24170F]">{title}</span>
+        <span className="text-[11px] text-[#6E5641] truncate">{activeLabel}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {presets.map((preset) => {
+          const isActive = selectedId === preset.id;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => onSelectPreset(preset.id)}
+              title={preset.name}
+              aria-label={`${title}: ${preset.name}`}
+              className={`group relative w-11 h-10 rounded-xl overflow-hidden border-[1.5px] transition-transform focus-visible:outline-2 focus-visible:outline-[#B52B36] ${
+                isActive
+                  ? 'border-[#B52B36] ring-2 ring-[#B52B36]/40 scale-105'
+                  : 'border-[#593B25] hover:scale-105'
+              }`}
+            >
+              <div className="w-full h-full grid grid-cols-4">
+                <span style={{ backgroundColor: preset.ramp.outline }} />
+                <span style={{ backgroundColor: preset.ramp.dark }} />
+                <span style={{ backgroundColor: preset.ramp.mid }} />
+                <span style={{ backgroundColor: preset.ramp.light }} />
+              </div>
+            </button>
+          );
+        })}
+
+        <label
+          title={`Pick custom ${title.toLowerCase()} color`}
+          className={`relative w-11 h-10 rounded-xl border-[1.5px] cursor-pointer flex items-center justify-center overflow-hidden transition-transform hover:scale-105 ${
+            selectedId === 'custom'
+              ? 'border-[#B52B36] ring-2 ring-[#B52B36]/40 scale-105'
+              : 'border-[#593B25]'
+          }`}
+          style={{
+            backgroundColor: customHex || defaultCustomHex,
+          }}
+        >
+          <input
+            type="color"
+            value={customHex || defaultCustomHex}
+            onChange={(e) => onSelectCustomHex(e.target.value)}
+            aria-label={`Custom ${title} color`}
+            className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+          />
+          <span className="px-1 py-0.5 rounded bg-[#24170F]/75 text-[#F7EEDB] text-[9px] font-bold pointer-events-none">
+            Pick
+          </span>
+        </label>
+      </div>
+    </div>
+  );
+};
+
+interface CharacterCreatorScreenProps {
+  initialCustomization: CharacterCustomization;
+  onSaveAndExit: (next: CharacterCustomization) => void;
+}
+
+export const CharacterCreatorScreen: React.FC<CharacterCreatorScreenProps> = ({
+  initialCustomization,
+  onSaveAndExit,
+}) => {
+  const [draft, setDraft] = useState<CharacterCustomization>(() => ({
+    ...initialCustomization,
+    parts: { ...initialCustomization.parts },
+  }));
+  const [activeTab, setActiveTab] = useState<CreatorTab>('parts');
+  const [animState, setAnimState] = useState<CharacterAnimationState>('idle');
+  const [isPlaying, setIsPlaying] = useState<boolean>(true);
+  const [facing, setFacing] = useState<1 | -1>(1);
+  const [previewKit, setPreviewKit] = useState<PreviewKitId>('base');
+  const [displayFrame, setDisplayFrame] = useState<number>(0);
+  const [, setAssetVersion] = useState<number>(0);
+
+  const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const frameFloatRef = useRef<number>(0);
+
+  useEffect(() => {
+    characterSpriteCompositor.preloadCoreSheets();
+    return characterSpriteCompositor.subscribe(() =>
+      setAssetVersion((v) => v + 1)
+    );
+  }, []);
+
+  const activeKitDef = useMemo(
+    () => PREVIEW_KITS.find((k) => k.id === previewKit) ?? PREVIEW_KITS[0],
+    [previewKit]
+  );
+
+  const equippedPieceCount = useMemo(
+    () =>
+      CHARACTER_PART_SLOTS.filter((slot) => {
+        const chosen = draft.parts[slot.id];
+        return chosen && chosen !== 'none';
+      }).length,
+    [draft.parts]
+  );
+
+  useEffect(() => {
+    frameFloatRef.current = 0;
+    setDisplayFrame(0);
+  }, [animState]);
+
+  // Live crisp nearest-neighbor stage preview animation loop
+  useEffect(() => {
+    let rafId = 0;
+    let lastTime = performance.now();
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.1, (now - lastTime) / 1000);
+      lastTime = now;
+
+      const spec = CHARACTER_ANIMATIONS[animState];
+      if (isPlaying) {
+        frameFloatRef.current =
+          (frameFloatRef.current + dtSec * spec.fps) % spec.frames;
+      }
+      const frameIdx = Math.floor(frameFloatRef.current) % spec.frames;
+      setDisplayFrame((prev) => (prev === frameIdx ? prev : frameIdx));
+
+      const canvas = stageCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const w = canvas.width;
+          const h = canvas.height;
+          ctx.clearRect(0, 0, w, h);
+
+          // Subtle recessed studio ground shadow plinth
+          const footY = Math.round(h * 0.84);
+          ctx.save();
+          ctx.fillStyle = 'rgba(36, 23, 15, 0.22)';
+          ctx.beginPath();
+          ctx.ellipse(w * 0.5, footY + 2, 42, 8, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+
+          const sheet = characterSpriteCompositor.getBakedSpriteSheet(
+            draft,
+            activeKitDef.equippedArmor
+          );
+          if (sheet) {
+            drawCharacterSpriteFrame(
+              ctx,
+              sheet,
+              animState,
+              frameIdx,
+              w * 0.5,
+              footY,
+              4.25,
+              facing
+            );
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [draft, animState, isPlaying, facing, activeKitDef]);
+
+  const handleSelectPart = (slotId: CharacterPartSlotId, variantId: string) => {
+    soundFX.playPickup();
+    setDraft((prev) => ({
+      ...prev,
+      parts: {
+        ...prev.parts,
+        [slotId]: variantId,
+      },
+    }));
+  };
+
+  const handleRandomize = () => {
+    soundFX.playCraftOrReforge();
+    setDraft(randomizeCharacterCustomization());
+  };
+
+  const handleReset = () => {
+    soundFX.playPickup();
+    setDraft({
+      ...DEFAULT_CHARACTER_CUSTOMIZATION,
+      parts: { ...DEFAULT_CHARACTER_CUSTOMIZATION.parts },
+    });
+    setPreviewKit('base');
+  };
+
+  const handleSave = () => {
+    soundFX.playCraftOrReforge();
+    onSaveAndExit(draft);
+  };
+
+  const currentAnimSpec = CHARACTER_ANIMATIONS[animState];
+
+  return (
+    <div className="relative w-full h-full bg-[#24170F] text-[#24170F] flex items-center justify-center p-3 sm:p-4 overflow-hidden select-none">
+      <div
+        className="absolute inset-0 pointer-events-none opacity-45"
+        style={{
+          background:
+            'radial-gradient(circle at 20% 20%, rgba(203, 180, 144, 0.24), transparent 48%), radial-gradient(circle at 82% 78%, rgba(181, 43, 54, 0.18), transparent 52%)',
+        }}
+      />
+
+      <div className="relative z-10 w-full max-w-5xl h-full max-h-[680px] bg-[#E6D5B8] border-2 border-[#593B25] rounded-3xl p-4 sm:p-5 shadow-[inset_2px_2px_0_#F7EEDB,0_20px_48px_rgba(12,7,4,0.6)] flex flex-col gap-3.5 overflow-hidden">
+        {/* Top Header */}
+        <div className="flex items-center justify-between gap-3 pb-2.5 border-b border-[#593B25]/40 shrink-0">
+          <div className="min-w-0">
+            <h1 className="font-display text-xl sm:text-2xl font-bold text-[#24170F] leading-tight truncate">
+              Character Creator
+            </h1>
+            <div className="flex items-center gap-2 text-xs text-[#6E5641] mt-0.5 tabular-nums">
+              <span>{equippedPieceCount} Active Pieces</span>
+              <span aria-hidden="true">·</span>
+              <span>{currentAnimSpec.label}</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Frame {displayFrame + 1}/{currentAnimSpec.frames}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleRandomize}
+              className="min-h-[40px] px-3 py-2 rounded-xl bg-[#CBB490] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Dices className="w-4 h-4 text-[#593B25]" />
+              <span>Randomize</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleReset}
+              className="min-h-[40px] px-3 py-2 rounded-xl bg-[#CBB490] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-[#593B25]" />
+              <span>Reset</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#B52B36] hover:bg-[#9E232D] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45),0_4px_12px_rgba(36,23,15,0.28)] text-[#F7EEDB] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Save &amp; Back</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Main 2-Column Landscape Workspace */}
+        <div className="flex-1 min-h-0 grid grid-cols-12 gap-4">
+          {/* Left Stage: Animated Live Preview */}
+          <div className="col-span-5 flex flex-col gap-2.5 min-h-0">
+            <div className="relative flex-1 min-h-[150px] rounded-2xl bg-[#CBB490] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex items-center justify-center overflow-hidden">
+              <div
+                className="absolute inset-0 pointer-events-none opacity-65"
+                style={{
+                  background:
+                    'radial-gradient(circle at 50% 44%, rgba(247, 238, 219, 0.7), rgba(203, 180, 144, 0.2) 65%, rgba(89, 59, 37, 0.14) 100%)',
+                }}
+              />
+              <canvas
+                ref={stageCanvasRef}
+                width={220}
+                height={188}
+                className="relative z-10 max-w-full max-h-full"
+                style={{ imageRendering: 'pixelated' }}
+              />
+
+              {/* Stage Playback Corner Controls */}
+              <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setFacing((f) => (f === 1 ? -1 : 1))}
+                  title="Flip facing direction"
+                  aria-label="Flip facing direction"
+                  className="w-9 h-9 rounded-lg bg-[#E6D5B8]/95 hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex items-center justify-center transition-colors"
+                >
+                  <FlipHorizontal2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsPlaying((p) => !p)}
+                  title={isPlaying ? 'Pause animation' : 'Play animation'}
+                  aria-label={isPlaying ? 'Pause animation' : 'Play animation'}
+                  className="w-9 h-9 rounded-lg bg-[#E6D5B8]/95 hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex items-center justify-center transition-colors"
+                >
+                  {isPlaying ? (
+                    <Pause className="w-4 h-4" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* 7-State Animation Preview Strip */}
+            <div className="space-y-1.5 shrink-0">
+              <div className="text-[11px] font-bold text-[#6E5641]">
+                Animation Preview
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {CHARACTER_ANIMATION_ORDER.map((id) => {
+                  const spec = CHARACTER_ANIMATIONS[id];
+                  const active = animState === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        setAnimState(id);
+                        setIsPlaying(true);
+                      }}
+                      className={`min-h-[36px] px-2 py-1 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors ${
+                        active
+                          ? 'bg-[#B52B36] border-[#593B25] text-[#F7EEDB] shadow-[inset_1px_1px_0_rgba(247,238,219,0.4)]'
+                          : 'bg-[#CBB490] hover:bg-[#F7EEDB] border-[#593B25]/70 text-[#24170F]'
+                      }`}
+                    >
+                      {spec.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Dynamic Armor Preview Strip */}
+            <div className="space-y-1.5 shrink-0">
+              <div className="text-[11px] font-bold text-[#6E5641]">
+                Preview Equipped Armor
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {PREVIEW_KITS.map((kit) => {
+                  const active = previewKit === kit.id;
+                  return (
+                    <button
+                      key={kit.id}
+                      type="button"
+                      onClick={() => setPreviewKit(kit.id)}
+                      className={`min-h-[34px] px-1.5 py-1 rounded-lg border text-[11px] font-semibold whitespace-nowrap truncate transition-colors ${
+                        active
+                          ? 'bg-[#593B25] border-[#24170F] text-[#F7EEDB]'
+                          : 'bg-[#CBB490]/85 hover:bg-[#F7EEDB] border-[#593B25]/60 text-[#24170F]'
+                      }`}
+                    >
+                      {kit.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Panel: Piece-by-Piece Part Picker & LUT Color Palettes */}
+          <div className="col-span-7 flex flex-col gap-3 min-h-0">
+            {/* Segmented Tab Switcher */}
+            <div className="flex items-center gap-1.5 p-1 rounded-xl bg-[#CBB490] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('parts')}
+                className={`flex-1 min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+                  activeTab === 'parts'
+                    ? 'bg-[#E6D5B8] text-[#24170F] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB]'
+                    : 'text-[#6E5641] hover:text-[#24170F]'
+                }`}
+              >
+                Parts &amp; Pieces (10 Slots)
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('colors')}
+                className={`flex-1 min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+                  activeTab === 'colors'
+                    ? 'bg-[#E6D5B8] text-[#24170F] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB]'
+                    : 'text-[#6E5641] hover:text-[#24170F]'
+                }`}
+              >
+                Colors &amp; Palettes
+              </button>
+            </div>
+
+            {/* Scrollable Controls Area */}
+            <div className="flex-1 min-h-0 overflow-y-auto pr-1.5 space-y-4">
+              {activeTab === 'parts' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {CHARACTER_PART_SLOTS.map((slot) => {
+                    const currentVariantId = draft.parts[slot.id];
+                    const selectedVariant = slot.variants.find(
+                      (v) => v.id === currentVariantId
+                    );
+                    return (
+                      <div
+                        key={slot.id}
+                        className="p-2.5 rounded-xl bg-[#CBB490]/90 border border-[#593B25]/70 space-y-2"
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-xs font-bold text-[#24170F] truncate">
+                            {String(slot.order).padStart(2, '0')}. {slot.label}
+                          </span>
+                          <span className="text-[10px] text-[#6E5641] truncate shrink-0">
+                            {selectedVariant?.name || 'None'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {slot.variants.map((variant) => {
+                            const isSelected = currentVariantId === variant.id;
+                            return (
+                              <button
+                                key={variant.id}
+                                type="button"
+                                onClick={() =>
+                                  handleSelectPart(slot.id, variant.id)
+                                }
+                                className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                                  isSelected
+                                    ? 'bg-[#B52B36] border-[#593B25] text-[#F7EEDB] shadow-[inset_1px_1px_0_rgba(247,238,219,0.35)]'
+                                    : 'bg-[#E6D5B8] hover:bg-[#F7EEDB] border-[#593B25]/70 text-[#24170F]'
+                                }`}
+                              >
+                                {variant.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* 4 Indexed LUT Palette Sections */}
+                  <PaletteSection
+                    title="Fur & Scale Tone"
+                    presets={FUR_PALETTES}
+                    selectedId={draft.furPaletteId}
+                    customHex={draft.customFurHex}
+                    defaultCustomHex="#CA8A04"
+                    onSelectPreset={(id) => {
+                      soundFX.playPickup();
+                      setDraft((prev) => ({ ...prev, furPaletteId: id }));
+                    }}
+                    onSelectCustomHex={(hex) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        furPaletteId: 'custom',
+                        customFurHex: hex,
+                      }))
+                    }
+                  />
+
+                  <PaletteSection
+                    title="Cloth & Cloak"
+                    presets={CLOTH_PALETTES}
+                    selectedId={draft.clothPaletteId}
+                    customHex={draft.customClothHex}
+                    defaultCustomHex="#822733"
+                    onSelectPreset={(id) => {
+                      soundFX.playPickup();
+                      setDraft((prev) => ({ ...prev, clothPaletteId: id }));
+                    }}
+                    onSelectCustomHex={(hex) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        clothPaletteId: 'custom',
+                        customClothHex: hex,
+                      }))
+                    }
+                  />
+
+                  <PaletteSection
+                    title="Armor Metal"
+                    presets={ARMOR_PALETTES}
+                    selectedId={draft.armorPaletteId}
+                    customHex={draft.customArmorHex}
+                    defaultCustomHex="#8E8E99"
+                    onSelectPreset={(id) => {
+                      soundFX.playPickup();
+                      setDraft((prev) => ({ ...prev, armorPaletteId: id }));
+                    }}
+                    onSelectCustomHex={(hex) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        armorPaletteId: 'custom',
+                        customArmorHex: hex,
+                      }))
+                    }
+                  />
+
+                  <PaletteSection
+                    title="Aura & Weapon FX"
+                    presets={FX_PALETTES}
+                    selectedId={draft.fxPaletteId}
+                    customHex={draft.customFxHex}
+                    defaultCustomHex="#FBBF24"
+                    onSelectPreset={(id) => {
+                      soundFX.playPickup();
+                      setDraft((prev) => ({ ...prev, fxPaletteId: id }));
+                    }}
+                    onSelectCustomHex={(hex) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        fxPaletteId: 'custom',
+                        customFxHex: hex,
+                      }))
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,548 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Compass, LocateFixed, Maximize2, Minus, Plus, X } from 'lucide-react';
+import { BLOCK_REGISTRY } from '../constants/registry';
+import { TILE_SIZE, WorldBuffers } from '../engine/worldGen';
+import { BlockId, FluidType, PlayerState, WallId } from '../types/game';
+
+interface FullScreenMapModalProps {
+  world: WorldBuffers;
+  player: PlayerState;
+  worldName: string;
+  onClose: () => void;
+}
+
+const MIN_REL_ZOOM = 0.85;
+const MAX_REL_ZOOM = 8.0;
+const ZOOM_STEP_FACTOR = 1.35;
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.startsWith('#') ? hex.slice(1) : hex;
+  if (clean.length === 3) {
+    return [
+      parseInt(clean[0] + clean[0], 16) || 0,
+      parseInt(clean[1] + clean[1], 16) || 0,
+      parseInt(clean[2] + clean[2], 16) || 0,
+    ];
+  }
+  if (clean.length >= 6) {
+    return [
+      parseInt(clean.slice(0, 2), 16) || 0,
+      parseInt(clean.slice(2, 4), 16) || 0,
+      parseInt(clean.slice(4, 6), 16) || 0,
+    ];
+  }
+  return [71, 85, 105];
+}
+
+export const FullScreenMapModal: React.FC<FullScreenMapModalProps> = ({
+  world,
+  player,
+  worldName,
+  onClose,
+}) => {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const playerTileX = (player.x + player.width * 0.5) / TILE_SIZE;
+  const playerTileY = (player.y + player.height * 0.5) / TILE_SIZE;
+  const spawnTileX = (player.spawnX ?? world.spawnX) / TILE_SIZE;
+  const spawnTileY = (player.spawnY ?? world.spawnY) / TILE_SIZE;
+
+  // Camera state in world-tile units + relative zoom multiplier (1.0 = fit full world)
+  const viewRef = useRef<{
+    centerX: number;
+    centerY: number;
+    relZoom: number;
+    fitPxPerTile: number;
+    cssW: number;
+    cssH: number;
+    initialized: boolean;
+  }>({
+    centerX: playerTileX,
+    centerY: playerTileY,
+    relZoom: 1.6,
+    fitPxPerTile: 2,
+    cssW: 800,
+    cssH: 500,
+    initialized: false,
+  });
+
+  const [displayRelZoom, setDisplayRelZoom] = useState<number>(1.6);
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+
+  // Active pointers for smooth single-finger pan & two-finger pinch-zoom
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const lastPinchDistRef = useRef<number | null>(null);
+
+  // Build crisp 1:1 pixel map buffer from world buffers
+  useEffect(() => {
+    const offscreen = document.createElement('canvas');
+    offscreen.width = world.width;
+    offscreen.height = world.height;
+    const oCtx = offscreen.getContext('2d');
+    if (!oCtx) return;
+
+    const imgData = oCtx.createImageData(world.width, world.height);
+    const data = imgData.data;
+
+    const colorCache = new Map<string, [number, number, number]>();
+    const getRgb = (hex: string): [number, number, number] => {
+      let cached = colorCache.get(hex);
+      if (!cached) {
+        cached = parseHexRgb(hex);
+        colorCache.set(hex, cached);
+      }
+      return cached;
+    };
+
+    const skyRgb = getRgb('#273C56');
+    const cavernRgb = getRgb('#161C27');
+    const waterRgb = getRgb('#38BDF8');
+    const acidRgb = getRgb('#10B981');
+    const magmaRgb = getRgb('#EF4444');
+    const sandRgb = getRgb(BLOCK_REGISTRY[BlockId.SAND]?.primaryColor || '#E2C37B');
+    const fallbackRgb: [number, number, number] = [71, 85, 105];
+
+    const { width, height, blocks, walls, fluids, fluidTypes, explored, surfaceHeights, sandOverlayCounts } =
+      world;
+
+    for (let ty = 0; ty < height; ty++) {
+      const rowOffset = ty * width;
+      for (let tx = 0; tx < width; tx++) {
+        const idx = rowOffset + tx;
+        const pIdx = idx * 4;
+
+        if (!explored || explored[idx] === 0) {
+          data[pIdx] = 0;
+          data[pIdx + 1] = 0;
+          data[pIdx + 2] = 0;
+          data[pIdx + 3] = 255;
+          continue;
+        }
+
+        const bId = blocks[idx] as BlockId;
+        const fVol = fluids[idx];
+        let rgb: [number, number, number];
+
+        if (bId !== BlockId.AIR) {
+          if (bId === BlockId.BEDROCK) {
+            rgb = [0, 0, 0];
+          } else {
+            const hex = BLOCK_REGISTRY[bId]?.primaryColor;
+            rgb = hex ? getRgb(hex) : fallbackRgb;
+          }
+        } else if (fVol > 0.05) {
+          const ft = fluidTypes[idx];
+          rgb = ft === FluidType.MAGMA ? magmaRgb : ft === FluidType.ACID ? acidRgb : waterRgb;
+        } else if (sandOverlayCounts && sandOverlayCounts[idx] >= 8) {
+          rgb = sandRgb;
+        } else {
+          const isOpenSky = ty <= surfaceHeights[tx] && walls[idx] === WallId.NONE;
+          rgb = isOpenSky ? skyRgb : cavernRgb;
+        }
+
+        data[pIdx] = rgb[0];
+        data[pIdx + 1] = rgb[1];
+        data[pIdx + 2] = rgb[2];
+        data[pIdx + 3] = 255;
+      }
+    }
+
+    oCtx.putImageData(imgData, 0, 0);
+    offscreenCanvasRef.current = offscreen;
+  }, [world]);
+
+  const clampView = useCallback(() => {
+    const v = viewRef.current;
+    v.relZoom = Math.min(MAX_REL_ZOOM, Math.max(MIN_REL_ZOOM, v.relZoom));
+    v.centerX = Math.min(world.width, Math.max(0, v.centerX));
+    v.centerY = Math.min(world.height, Math.max(0, v.centerY));
+  }, [world.width, world.height]);
+
+  const drawMap = useCallback(() => {
+    const canvas = canvasRef.current;
+    const offscreen = offscreenCanvasRef.current;
+    if (!canvas || !offscreen) return;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const v = viewRef.current;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.max(1, Math.floor(v.cssW * dpr));
+    const targetH = Math.max(1, Math.floor(v.cssH * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Pure black void outside world boundaries
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, v.cssW, v.cssH);
+
+    const pxPerTile = v.fitPxPerTile * v.relZoom;
+    const drawW = world.width * pxPerTile;
+    const drawH = world.height * pxPerTile;
+    const originX = v.cssW * 0.5 - v.centerX * pxPerTile;
+    const originY = v.cssH * 0.5 - v.centerY * pxPerTile;
+
+    // Crisp pixel-art upscaling
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(offscreen, originX, originY, drawW, drawH);
+
+    // Subtle timber border around the world bounds
+    ctx.strokeStyle = '#593B25';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(
+      Math.round(originX) - 1,
+      Math.round(originY) - 1,
+      Math.round(drawW) + 2,
+      Math.round(drawH) + 2
+    );
+
+    // Home spawn marker (drawn when distinct from player location)
+    if (Math.hypot(spawnTileX - playerTileX, spawnTileY - playerTileY) > 2.5) {
+      const sx = Math.round(originX + spawnTileX * pxPerTile);
+      const sy = Math.round(originY + spawnTileY * pxPerTile);
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(sx - 6, sy - 6, 12, 12);
+      ctx.fillStyle = '#166534';
+      ctx.fillRect(sx - 4, sy - 4, 8, 8);
+      ctx.fillStyle = '#F7EEDB';
+      ctx.fillRect(sx - 2, sy - 2, 4, 4);
+    }
+
+    // Player beacon marker (matches minimap amber core + crisp border)
+    const px = Math.round(originX + playerTileX * pxPerTile);
+    const py = Math.round(originY + playerTileY * pxPerTile);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(px - 7, py - 7, 14, 14);
+    ctx.fillStyle = '#F59E0B';
+    ctx.fillRect(px - 5, py - 5, 10, 10);
+    ctx.fillStyle = '#FEF08A';
+    ctx.fillRect(px - 2, py - 2, 4, 4);
+
+    ctx.restore();
+  }, [world.width, world.height, playerTileX, playerTileY, spawnTileX, spawnTileY]);
+
+  // Track viewport size & initialize fit-to-screen scale
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+
+    const updateMetrics = () => {
+      const rect = el.getBoundingClientRect();
+      const cssW = Math.max(120, rect.width);
+      const cssH = Math.max(120, rect.height);
+      const padX = Math.max(16, cssW * 0.04);
+      const padY = Math.max(16, cssH * 0.04);
+      const fitPxPerTile = Math.max(
+        0.5,
+        Math.min((cssW - padX) / world.width, (cssH - padY) / world.height)
+      );
+
+      const v = viewRef.current;
+      v.cssW = cssW;
+      v.cssH = cssH;
+      v.fitPxPerTile = fitPxPerTile;
+      if (!v.initialized) {
+        v.centerX = playerTileX;
+        v.centerY = playerTileY;
+        v.relZoom = 1.6;
+        v.initialized = true;
+        clampView();
+        setDisplayRelZoom(v.relZoom);
+      }
+      drawMap();
+    };
+
+    updateMetrics();
+    const ro = new ResizeObserver(updateMetrics);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [world.width, world.height, playerTileX, playerTileY, clampView, drawMap]);
+
+  const applyZoom = useCallback(
+    (nextRelZoom: number, anchorCssX?: number, anchorCssY?: number) => {
+      const v = viewRef.current;
+      const clampedZoom = Math.min(MAX_REL_ZOOM, Math.max(MIN_REL_ZOOM, nextRelZoom));
+      if (Math.abs(clampedZoom - v.relZoom) < 0.0005) return;
+
+      const ax = anchorCssX ?? v.cssW * 0.5;
+      const ay = anchorCssY ?? v.cssH * 0.5;
+      const oldPxPerTile = v.fitPxPerTile * v.relZoom;
+      const newPxPerTile = v.fitPxPerTile * clampedZoom;
+
+      // World tile under the anchor cursor remains fixed while zooming
+      const worldTileAtAnchorX = v.centerX + (ax - v.cssW * 0.5) / oldPxPerTile;
+      const worldTileAtAnchorY = v.centerY + (ay - v.cssH * 0.5) / oldPxPerTile;
+
+      v.relZoom = clampedZoom;
+      v.centerX = worldTileAtAnchorX - (ax - v.cssW * 0.5) / newPxPerTile;
+      v.centerY = worldTileAtAnchorY - (ay - v.cssH * 0.5) / newPxPerTile;
+      clampView();
+      setDisplayRelZoom(v.relZoom);
+      drawMap();
+    },
+    [clampView, drawMap]
+  );
+
+  const handleZoomIn = useCallback(() => {
+    applyZoom(viewRef.current.relZoom * ZOOM_STEP_FACTOR);
+  }, [applyZoom]);
+
+  const handleZoomOut = useCallback(() => {
+    applyZoom(viewRef.current.relZoom / ZOOM_STEP_FACTOR);
+  }, [applyZoom]);
+
+  const handleCenterOnPlayer = useCallback(() => {
+    const v = viewRef.current;
+    v.centerX = playerTileX;
+    v.centerY = playerTileY;
+    if (v.relZoom < 1.35) {
+      v.relZoom = 1.6;
+      setDisplayRelZoom(v.relZoom);
+    }
+    clampView();
+    drawMap();
+  }, [playerTileX, playerTileY, clampView, drawMap]);
+
+  const handleFitWorld = useCallback(() => {
+    const v = viewRef.current;
+    v.centerX = world.width * 0.5;
+    v.centerY = world.height * 0.5;
+    v.relZoom = 1.0;
+    clampView();
+    setDisplayRelZoom(v.relZoom);
+    drawMap();
+  }, [world.width, world.height, clampView, drawMap]);
+
+  // Keyboard shortcuts while map is open
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Escape' || e.code === 'KeyM') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      } else if (e.code === 'Equal' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        handleZoomIn();
+      } else if (e.code === 'Minus' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        handleZoomOut();
+      } else if (e.code === 'KeyC') {
+        e.preventDefault();
+        handleCenterOnPlayer();
+      } else if (e.code === 'Digit0' || e.code === 'KeyR') {
+        e.preventDefault();
+        handleFitWorld();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose, handleZoomIn, handleZoomOut, handleCenterOnPlayer, handleFitWorld]);
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ax = e.clientX - rect.left;
+    const ay = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+    applyZoom(viewRef.current.relZoom * factor, ax, ay);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const rect = e.currentTarget.getBoundingClientRect();
+    activePointersRef.current.set(e.pointerId, {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    });
+    if (activePointersRef.current.size === 1) {
+      setIsDragging(true);
+      lastPinchDistRef.current = null;
+    } else if (activePointersRef.current.size === 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      lastPinchDistRef.current = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const prev = activePointersRef.current.get(e.pointerId);
+    if (!prev) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const currX = e.clientX - rect.left;
+    const currY = e.clientY - rect.top;
+
+    if (activePointersRef.current.size === 1) {
+      const dx = currX - prev.x;
+      const dy = currY - prev.y;
+      activePointersRef.current.set(e.pointerId, { x: currX, y: currY });
+
+      const v = viewRef.current;
+      const pxPerTile = v.fitPxPerTile * v.relZoom;
+      v.centerX -= dx / pxPerTile;
+      v.centerY -= dy / pxPerTile;
+      clampView();
+      drawMap();
+    } else if (activePointersRef.current.size === 2) {
+      activePointersRef.current.set(e.pointerId, { x: currX, y: currY });
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+
+      if (lastPinchDistRef.current && lastPinchDistRef.current > 8 && dist > 8) {
+        const scale = dist / lastPinchDistRef.current;
+        applyZoom(viewRef.current.relZoom * scale, midX, midY);
+      }
+      lastPinchDistRef.current = dist;
+    }
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      lastPinchDistRef.current = null;
+    }
+    if (activePointersRef.current.size === 0) {
+      setIsDragging(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[#1B120C] flex flex-col select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Fullscreen World Map"
+    >
+      {/* Top Wood & Parchment Toolbar */}
+      <div className="flex items-center justify-between gap-2 px-3 sm:px-5 py-2 bg-[#E6D5B8] border-b-2 border-[#593B25] shadow-[inset_0_1px_0_#F7EEDB,0_4px_16px_rgba(36,23,15,0.45)] text-[#24170F] shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-[#CBB490] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex items-center justify-center shrink-0">
+            <Compass className="w-4 h-4 text-[#593B25]" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="font-display text-sm sm:text-base font-bold text-[#24170F] truncate">
+              World Map
+            </h2>
+            <div className="hidden md:block text-[11px] font-mono text-[#6E5641] truncate">
+              {worldName} · Paused
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Zoom Controls */}
+          <div
+            className="flex items-center bg-[#CBB490] border border-[#593B25] rounded-xl shadow-[inset_1px_1px_0_#F7EEDB] overflow-hidden"
+            role="group"
+            aria-label="Map Zoom Controls"
+          >
+            <button
+              type="button"
+              onClick={handleZoomOut}
+              disabled={displayRelZoom <= MIN_REL_ZOOM + 0.01}
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center text-[#24170F] hover:bg-[#F7EEDB] active:bg-[#E6D5B8] disabled:opacity-40 disabled:pointer-events-none transition-colors border-r border-[#593B25]/45"
+              title="Zoom Out (-)"
+              aria-label="Zoom Out"
+            >
+              <Minus className="w-4 h-4" />
+            </button>
+            <span className="px-2 min-w-[48px] text-center font-mono text-xs font-bold tabular-nums text-[#24170F]">
+              {displayRelZoom.toFixed(1)}×
+            </span>
+            <button
+              type="button"
+              onClick={handleZoomIn}
+              disabled={displayRelZoom >= MAX_REL_ZOOM - 0.01}
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center text-[#24170F] hover:bg-[#F7EEDB] active:bg-[#E6D5B8] disabled:opacity-40 disabled:pointer-events-none transition-colors border-l border-[#593B25]/45"
+              title="Zoom In (+)"
+              aria-label="Zoom In"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCenterOnPlayer}
+            className="min-w-[44px] min-h-[44px] px-2.5 sm:px-3 rounded-xl bg-[#CBB490] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+            title="Center on Player (C)"
+            aria-label="Center on Player"
+          >
+            <LocateFixed className="w-4 h-4" />
+            <span className="hidden sm:inline">Center</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleFitWorld}
+            className="min-w-[44px] min-h-[44px] px-2.5 sm:px-3 rounded-xl bg-[#CBB490] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+            title="Fit Whole World (R)"
+            aria-label="Fit Whole World"
+          >
+            <Maximize2 className="w-4 h-4" />
+            <span className="hidden sm:inline">Fit</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-w-[44px] min-h-[44px] px-3 sm:px-3.5 rounded-xl bg-[#B52B36] hover:bg-[#9E232D] border border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)] text-[#F7EEDB] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+            title="Close Map (Esc / M)"
+            aria-label="Close World Map"
+          >
+            <X className="w-4 h-4" />
+            <span className="hidden sm:inline">Close</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Fullscreen Interactive Map Canvas */}
+      <div ref={viewportRef} className="relative flex-1 overflow-hidden bg-[#000000]">
+        <canvas
+          ref={canvasRef}
+          onWheel={handleWheel}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          onDoubleClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            applyZoom(
+              viewRef.current.relZoom * 1.6,
+              e.clientX - rect.left,
+              e.clientY - rect.top
+            );
+          }}
+          className={`w-full h-full block touch-none ${
+            isDragging ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+        />
+
+        {/* Compact Bottom-Left Map Legend */}
+        <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-3 px-3 py-1.5 rounded-xl bg-[#E6D5B8]/92 border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB,0_4px_12px_rgba(0,0,0,0.5)] text-[11px] font-semibold text-[#24170F]">
+          <span className="flex items-center gap-1.5">
+            <span className="w-3 h-3 inline-block bg-[#F59E0B] border-2 border-[#000000]" />
+            <span>You</span>
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="w-3 h-3 inline-block bg-[#166534] border-2 border-[#000000]" />
+            <span>Spawn</span>
+          </span>
+          <span className="hidden sm:inline text-[#6E5641] font-normal">
+            Drag to pan · Scroll or pinch to zoom
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};

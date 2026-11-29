@@ -1,0 +1,1261 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ANY_WOOD_INGREDIENT_ID,
+  WOOD_PIXEL_ITEM_IDS,
+} from '../constants/furnitureRegistry';
+import { CHARACTER_ANIMATIONS } from '../constants/characterCatalog';
+import {
+  BIOME_REGISTRY,
+  BLOCK_REGISTRY,
+  CRAFTING_RECIPES,
+  isWeatherAllowedInBiome,
+  ITEM_REGISTRY,
+  MODIFIER_PREFIXES,
+  WEATHER_REGISTRY,
+} from '../constants/registry';
+import { getFluidDisplayMeta } from '../constants/toolFramework';
+import {
+  BiomeId,
+  BlockId,
+  BossBlueprint,
+  CharacterCustomization,
+  CraftingRecipe,
+  FluidType,
+  InventorySlot,
+  PIXELS_PER_FULL_BLOCK,
+  PlayerState,
+  WeatherId,
+} from '../types/game';
+import {
+  characterSpriteCompositor,
+  drawCharacterSpriteFrame,
+} from '../engine/characterSpriteEngine';
+import { getPlayerGearStats, isHeldSpriteToolOrWeapon } from '../engine/destruction';
+import {
+  generateRandomWorldName,
+  rollRandomFiveDigitSeed,
+} from '../engine/worldGen';
+import {
+  drawHeldItemSpriteOnCanvas,
+  subscribeToolSpriteCache,
+} from '../utils/toolSpriteCache';
+import { ItemIcon } from './ItemIcon';
+import {
+  Backpack,
+  Sparkles,
+  Shield,
+  Skull,
+  Compass,
+  Settings,
+  X,
+  Lock,
+  RefreshCw,
+  Volume2,
+  VolumeX,
+  Save,
+  Trash2,
+  LogOut,
+} from 'lucide-react';
+
+export type DrawerTab =
+  | 'inventory'
+  | 'reforge'
+  | 'boss_framework'
+  | 'biomes'
+  | 'world';
+
+interface GameDrawerModalProps {
+  activeTab: DrawerTab;
+  onSelectTab: (tab: DrawerTab) => void;
+  onClose: () => void;
+  inventory: (InventorySlot | null)[];
+  player: PlayerState;
+  characterCustomization: CharacterCustomization;
+  selectedHotbarIdx: number;
+  nearbyStations: BlockId[];
+  unlockedWorldTier: number;
+  bossBlueprints: BossBlueprint[];
+  currentBiome: BiomeId;
+  activeWeather: WeatherId;
+  worldName: string;
+  worldSeed: number;
+  isMuted: boolean;
+  uiScalePercent: number;
+  onChangeUiScalePercent: (percent: number) => void;
+  onCraftRecipe: (recipe: CraftingRecipe) => void;
+  onReforgeSlot: (slotIndex: number) => void;
+  onEquipArmorFromSlot: (slotIndex: number) => void;
+  onUnequipArmorSlot: (armorSlot: 'head' | 'chest' | 'legs') => void;
+  onSwapInventorySlots: (indexA: number, indexB: number) => void;
+  onChangeWeatherOverride: (weather: WeatherId) => void;
+  onSaveWorldNow: () => void;
+  onSaveAndQuit: () => void;
+  onQuitWithoutSaving: () => void;
+  onGenerateNewWorld: (seed: number, name: string) => void;
+  onToggleMute: () => void;
+}
+
+const EquipmentPaperDoll: React.FC<{
+  customization: CharacterCustomization;
+  equippedArmor: PlayerState['equippedArmor'];
+  heldSlot: InventorySlot | null;
+}> = ({ customization, equippedArmor, heldSlot }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [facing, setFacing] = useState<1 | -1>(1);
+  const [assetTick, setAssetTick] = useState(0);
+
+  useEffect(() => {
+    const unsubChar = characterSpriteCompositor.subscribe(() =>
+      setAssetTick((t) => t + 1)
+    );
+    const unsubTools = subscribeToolSpriteCache(() =>
+      setAssetTick((t) => t + 1)
+    );
+    return () => {
+      unsubChar();
+      unsubTools();
+    };
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let rafId = 0;
+    const heldDef = heldSlot ? ITEM_REGISTRY[heldSlot.itemId] : null;
+    const showHeld = isHeldSpriteToolOrWeapon(heldDef);
+    const idleSpec = CHARACTER_ANIMATIONS.idle;
+
+    const renderFrame = (now: number) => {
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+      ctx.imageSmoothingEnabled = false;
+
+      // Ground contact oval
+      const footX = Math.round(w * 0.5);
+      const footY = h - 18;
+      ctx.fillStyle = 'rgba(36, 23, 15, 0.24)';
+      ctx.fillRect(footX - 18, footY - 2, 36, 4);
+      ctx.fillStyle = 'rgba(36, 23, 15, 0.14)';
+      ctx.fillRect(footX - 12, footY - 4, 24, 2);
+
+      const frameIdx =
+        Math.floor((now / 1000) * idleSpec.fps) % idleSpec.frames;
+      const sheet = characterSpriteCompositor.getBakedSpriteSheet(
+        customization,
+        equippedArmor
+      );
+      if (sheet) {
+        drawCharacterSpriteFrame(
+          ctx,
+          sheet,
+          'idle',
+          frameIdx,
+          footX,
+          footY,
+          2.85,
+          facing
+        );
+      }
+
+      if (showHeld && heldDef) {
+        const bobY = Math.sin(now * 0.0038) * 1.4;
+        const handX = Math.round(footX + facing * 13);
+        const handY = Math.round(footY - 37 + bobY);
+        const carryAngle = facing === 1 ? -0.58 : Math.PI + 0.58;
+        drawHeldItemSpriteOnCanvas(
+          ctx,
+          heldDef,
+          handX,
+          handY,
+          facing,
+          carryAngle,
+          42
+        );
+      }
+
+      rafId = requestAnimationFrame(renderFrame);
+    };
+
+    rafId = requestAnimationFrame(renderFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [customization, equippedArmor, heldSlot, facing, assetTick]);
+
+  const heldDef = heldSlot ? ITEM_REGISTRY[heldSlot.itemId] : null;
+  const heldMod =
+    heldSlot?.modifierId && MODIFIER_PREFIXES[heldSlot.modifierId]
+      ? MODIFIER_PREFIXES[heldSlot.modifierId]
+      : null;
+
+  return (
+    <div className="w-[126px] shrink-0 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] p-2 flex flex-col items-center justify-between gap-1.5">
+      <div className="w-full flex items-center justify-between gap-1">
+        <span className="text-[10px] font-bold uppercase tracking-wider text-[#6E5641]">
+          Preview
+        </span>
+        <button
+          type="button"
+          onClick={() => setFacing((f) => (f === 1 ? -1 : 1))}
+          className="px-1.5 py-0.5 rounded bg-[#CBB490] hover:bg-[#B52B36] hover:text-[#F7EEDB] border border-[#593B25]/70 text-[10px] font-semibold text-[#24170F] transition-colors"
+          title="Flip Character Facing"
+        >
+          Flip
+        </button>
+      </div>
+      <canvas
+        ref={canvasRef}
+        width={112}
+        height={124}
+        className="w-[112px] h-[124px] rounded-lg bg-[#F7EEDB]/75 border border-[#593B25]/35"
+        style={{ imageRendering: 'pixelated' }}
+      />
+      <div className="w-full text-center">
+        <div className="text-[10px] font-bold text-[#24170F] truncate">
+          {heldDef
+            ? `${heldMod && heldMod.id !== 'standard' ? `${heldMod.name} ` : ''}${heldDef.name}`
+            : 'Unarmed'}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const GameDrawerModal: React.FC<GameDrawerModalProps> = ({
+  activeTab,
+  onSelectTab,
+  onClose,
+  inventory,
+  player,
+  characterCustomization,
+  selectedHotbarIdx,
+  nearbyStations,
+  bossBlueprints,
+  currentBiome,
+  activeWeather,
+  worldName,
+  worldSeed,
+  isMuted,
+  uiScalePercent,
+  onChangeUiScalePercent,
+  onCraftRecipe,
+  onReforgeSlot,
+  onEquipArmorFromSlot,
+  onUnequipArmorSlot,
+  onSwapInventorySlots,
+  onChangeWeatherOverride,
+  onSaveWorldNow,
+  onSaveAndQuit,
+  onQuitWithoutSaving,
+  onGenerateNewWorld,
+  onToggleMute,
+}) => {
+  const [craftCategory, setCraftCategory] = useState<'all' | CraftingRecipe['category']>('all');
+  const [woodFilter, setWoodFilter] = useState<'all' | 'oak' | 'birch' | 'ironwood'>('all');
+  const [selectedReforgeIdx, setSelectedReforgeIdx] = useState<number>(0);
+  const [selectedSwapIdx, setSelectedSwapIdx] = useState<number | null>(null);
+  const [confirmQuitWithoutSaving, setConfirmQuitWithoutSaving] = useState<boolean>(false);
+  const [newSeedInput, setNewSeedInput] = useState<string>('');
+  const [newWorldNameInput, setNewWorldNameInput] = useState<string>('');
+
+  useEffect(() => {
+    setConfirmQuitWithoutSaving(false);
+  }, [activeTab]);
+
+  const countItemInInventory = (itemId: string): number => {
+    let total = 0;
+    if (itemId === ANY_WOOD_INGREDIENT_ID) {
+      for (const slot of inventory) {
+        if (
+          slot &&
+          (WOOD_PIXEL_ITEM_IDS as readonly string[]).includes(slot.itemId)
+        ) {
+          total += slot.count;
+        }
+      }
+      return total;
+    }
+    for (const slot of inventory) {
+      if (slot && slot.itemId === itemId) total += slot.count;
+    }
+    return total;
+  };
+
+  const canCraftRecipe = (recipe: CraftingRecipe): { ok: boolean; reason?: string } => {
+    if (recipe.requiredStation && !nearbyStations.includes(recipe.requiredStation)) {
+      const stName = BLOCK_REGISTRY[recipe.requiredStation]?.name || 'Station';
+      return { ok: false, reason: `Stand near ${stName}` };
+    }
+    for (const ing of recipe.ingredients) {
+      if (countItemInInventory(ing.itemId) < ing.count) {
+        return { ok: false, reason: 'Need More Pixels' };
+      }
+    }
+    return { ok: true };
+  };
+
+  const gearStats = getPlayerGearStats(player);
+
+  const tabs: { id: DrawerTab; label: string; icon: React.ReactNode }[] = [
+    { id: 'inventory', label: 'Inventory & Craft', icon: <Backpack className="w-4 h-4" /> },
+    { id: 'reforge', label: 'Modifiers', icon: <Sparkles className="w-4 h-4" /> },
+    { id: 'boss_framework', label: 'Bosses (Locked)', icon: <Skull className="w-4 h-4" /> },
+    { id: 'biomes', label: 'Biome Atlas', icon: <Compass className="w-4 h-4" /> },
+    { id: 'world', label: 'World & Save', icon: <Settings className="w-4 h-4" /> },
+  ];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[#24170F]/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-6xl h-[92vh] max-h-[660px] bg-[#E6D5B8] border-2 border-[#593B25] shadow-[inset_1.5px_1.5px_0_#F7EEDB,0_16px_40px_rgba(36,23,15,0.5)] rounded-2xl flex flex-col overflow-hidden text-[#24170F]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top Modal Header & Single-Line Navigation Tabs */}
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b-2 border-[#593B25] bg-[#CBB490]/55">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            {tabs.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => onSelectTab(t.id)}
+                className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 border ${
+                  activeTab === t.id
+                    ? 'bg-[#B52B36] border-[#593B25] text-[#F7EEDB] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)]'
+                    : 'bg-[#E6D5B8]/70 border-[#593B25]/45 text-[#24170F] hover:bg-[#CBB490] shadow-[inset_1px_1px_0_#F7EEDB]'
+                }`}
+              >
+                {t.icon}
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="hidden sm:inline text-xs font-mono font-semibold text-[#6E5641]">
+              Paused
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-w-[44px] min-h-[44px] rounded-xl bg-[#CBB490] hover:bg-[#B52B36] text-[#24170F] hover:text-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex items-center justify-center shrink-0 transition-colors"
+              title="Resume Game (Esc)"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Modal Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+          {/* 1. UNIFIED INVENTORY, EQUIPPED GEAR & PIXEL CRAFTING SCREEN */}
+          {activeTab === 'inventory' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              {/* Left Column: Equipped Vanguard Gear + 24-Slot Inventory */}
+              <div className="lg:col-span-6 space-y-4">
+                {/* Equipped Armor & Gear Multipliers */}
+                <div className="bg-[#CBB490] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] rounded-2xl p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-bold text-[#24170F]">
+                      Equipped Gear
+                    </h2>
+                    <div className="text-[11px] font-mono text-[#6E5641]">
+                      <span>Carve {(gearStats.miningMult * 100).toFixed(0)}%</span>
+                      <span className="mx-1.5">·</span>
+                      <span>Power {(gearStats.damageMult * 100).toFixed(0)}%</span>
+                      <span className="mx-1.5">·</span>
+                      <span>
+                        Arc {(gearStats.arcMult * 100).toFixed(0)}% / {(gearStats.reachMult * 100).toFixed(0)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-3 items-stretch">
+                    <EquipmentPaperDoll
+                      customization={characterCustomization}
+                      equippedArmor={player.equippedArmor}
+                      heldSlot={inventory[selectedHotbarIdx] ?? null}
+                    />
+                    <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {(['head', 'chest', 'legs'] as const).map((slotKey) => {
+                        const equipped = player.equippedArmor[slotKey];
+                        const item = equipped ? ITEM_REGISTRY[equipped.itemId] : null;
+                        return (
+                          <div
+                            key={slotKey}
+                            className="p-2 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex flex-col justify-between gap-2"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="w-9 h-9 rounded-lg bg-[#F7EEDB] border border-[#593B25] flex items-center justify-center shrink-0">
+                                {item ? (
+                                  <ItemIcon
+                                    itemId={item.id}
+                                    modifierId={equipped?.modifierId}
+                                    size={20}
+                                  />
+                                ) : (
+                                  <Shield className="w-3.5 h-3.5 text-[#6E5641]" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-[10px] text-[#6E5641] capitalize">
+                                  {slotKey}
+                                </div>
+                                <div className="text-[11px] font-bold text-[#24170F] truncate">
+                                  {item ? item.name : 'Empty'}
+                                </div>
+                              </div>
+                            </div>
+                            {equipped && (
+                              <button
+                                type="button"
+                                onClick={() => onUnequipArmorSlot(slotKey)}
+                                className="w-full py-1 rounded-md bg-[#CBB490] hover:bg-[#B52B36] border border-[#593B25] text-[10px] font-semibold text-[#24170F] hover:text-[#F7EEDB] transition-colors"
+                              >
+                                Unequip
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 24-Slot Inventory Grid */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h2 className="font-display text-base font-bold text-[#24170F]">
+                      Inventory &amp; Quickslots (1–8)
+                    </h2>
+                    <span className="text-[11px] text-[#6E5641]">
+                      Tap two slots to swap · 64 px = 1 block
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+                    {inventory.map((slot, idx) => {
+                      const item = slot ? ITEM_REGISTRY[slot.itemId] : null;
+                      const isHotbar = idx < 8;
+                      const isSelectedForSwap = selectedSwapIdx === idx;
+                      const mod = slot?.modifierId ? MODIFIER_PREFIXES[slot.modifierId] : null;
+                      const isPixelStack = item?.category === 'pixel_stack';
+                      const fullBlocksAvailable =
+                        isPixelStack && slot
+                          ? Math.floor(slot.count / PIXELS_PER_FULL_BLOCK)
+                          : 0;
+
+                      return (
+                        <div
+                          key={idx}
+                          onClick={() => {
+                            if (selectedSwapIdx === null) {
+                              setSelectedSwapIdx(idx);
+                            } else if (selectedSwapIdx === idx) {
+                              setSelectedSwapIdx(null);
+                            } else {
+                              onSwapInventorySlots(selectedSwapIdx, idx);
+                              setSelectedSwapIdx(null);
+                            }
+                          }}
+                          className={`relative min-h-[72px] p-1.5 rounded-xl flex flex-col items-center justify-between cursor-pointer transition-colors shadow-[inset_1px_1px_0_#F7EEDB] ${
+                            isSelectedForSwap
+                              ? 'bg-[#F7EEDB] border-2 border-[#B52B36] ring-2 ring-[#B52B36]/30'
+                              : isHotbar
+                              ? 'bg-[#CBB490] border-[1.5px] border-[#593B25] hover:border-[#B52B36]'
+                              : 'bg-[#CBB490]/85 border border-[#593B25]/85 hover:border-[#593B25]'
+                          }`}
+                        >
+                          <div className="w-full flex items-center justify-between text-[10px] font-mono text-[#6E5641]">
+                            <span>{isHotbar ? `#${idx + 1}` : `${idx + 1}`}</span>
+                            {slot && (
+                              <span className="text-[#24170F] font-bold">
+                                {isPixelStack
+                                  ? `${slot.count}px`
+                                  : slot.count > 1
+                                  ? `×${slot.count}`
+                                  : ''}
+                              </span>
+                            )}
+                          </div>
+
+                          {item ? (
+                            <>
+                              <ItemIcon
+                                itemId={item.id}
+                                modifierId={slot?.modifierId}
+                                fluidPayload={slot?.fluidPayload}
+                                size={24}
+                              />
+                              <div className="w-full text-center">
+                                <div className="text-[10px] font-semibold text-[#24170F] truncate">
+                                  {mod && mod.id !== 'standard' ? `${mod.name} ` : ''}
+                                  {item.name}
+                                </div>
+                                {isPixelStack && (
+                                  <div className="text-[9px] font-mono font-semibold text-[#166534]">
+                                    ({fullBlocksAvailable} blk)
+                                  </div>
+                                )}
+                                {item.utilityTool?.bucketConfig && (
+                                  <div
+                                    className="text-[9px] font-mono font-semibold truncate"
+                                    style={{
+                                      color:
+                                        slot?.fluidPayload &&
+                                        slot.fluidPayload.amountPixels > 0 &&
+                                        slot.fluidPayload.fluidType !== FluidType.NONE
+                                          ? getFluidDisplayMeta(slot.fluidPayload.fluidType).bodyColor
+                                          : '#6E5641',
+                                    }}
+                                  >
+                                    {slot?.fluidPayload &&
+                                    slot.fluidPayload.amountPixels > 0 &&
+                                    slot.fluidPayload.fluidType !== FluidType.NONE
+                                      ? `${getFluidDisplayMeta(slot.fluidPayload.fluidType).name} ${Math.min(
+                                          100,
+                                          Math.round(
+                                            (slot.fluidPayload.amountPixels /
+                                              item.utilityTool.bucketConfig.maxFluidPixels) *
+                                              100
+                                          )
+                                        )}%`
+                                      : 'Empty'}
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          ) : (
+                            <div className="text-[10px] text-[#6E5641] my-auto">Empty</div>
+                          )}
+
+                          {item?.category === 'armor' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onEquipArmorFromSlot(idx);
+                              }}
+                              className="mt-1 w-full py-0.5 rounded bg-[#B52B36] hover:bg-[#9E232D] border border-[#593B25] text-[#F7EEDB] text-[10px] font-semibold"
+                            >
+                              Equip
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Column: Crafting Workshop */}
+              <div className="lg:col-span-6 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#593B25]">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-[#24170F]">
+                      Crafting Workshop
+                    </h2>
+                    <p className="text-[11px] text-[#6E5641]">
+                      Stations:{' '}
+                      {nearbyStations.length === 0
+                        ? 'Hand Crafting Only'
+                        : nearbyStations.map((s) => BLOCK_REGISTRY[s]?.name).join(' · ')}
+                    </p>
+                  </div>
+
+                  {/* Filter Buttons */}
+                  <div className="flex items-center gap-1 p-1 bg-[#CBB490] rounded-xl border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] overflow-x-auto max-w-full">
+                    {(
+                      ['all', 'furniture', 'building', 'stations', 'tools', 'weapons', 'armor'] as const
+                    ).map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setCraftCategory(cat)}
+                        className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize transition-colors whitespace-nowrap shrink-0 ${
+                          craftCategory === cat
+                            ? 'bg-[#B52B36] text-[#F7EEDB] shadow-[inset_1px_1px_0_rgba(247,238,219,0.35)]'
+                            : 'text-[#24170F] hover:bg-[#E6D5B8]/80'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Wood Style Filter for Furniture, Platforms, Workbenches, Wooden Tools & Swords */}
+                {(craftCategory === 'all' ||
+                  craftCategory === 'furniture' ||
+                  craftCategory === 'building' ||
+                  craftCategory === 'stations' ||
+                  craftCategory === 'tools' ||
+                  craftCategory === 'weapons') && (
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-[#6E5641]">Wood Set:</span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          { id: 'all', label: 'All Timber' },
+                          { id: 'oak', label: 'Oak' },
+                          { id: 'birch', label: 'Birch' },
+                          { id: 'ironwood', label: 'Ironwood' },
+                        ] as const
+                      ).map((w) => (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => setWoodFilter(w.id)}
+                          className={`min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+                            woodFilter === w.id
+                              ? 'bg-[#593B25] border-[#24170F] text-[#F7EEDB]'
+                              : 'bg-[#E6D5B8] border-[#593B25]/55 text-[#24170F] hover:bg-[#CBB490]'
+                          }`}
+                        >
+                          {w.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2.5 lg:max-h-[430px] lg:overflow-y-auto lg:pr-1">
+                  {CRAFTING_RECIPES.filter((r) => {
+                    if (craftCategory !== 'all' && r.category !== craftCategory) {
+                      return false;
+                    }
+                    if (
+                      woodFilter !== 'all' &&
+                      (craftCategory === 'all' ||
+                        craftCategory === 'furniture' ||
+                        craftCategory === 'building' ||
+                        craftCategory === 'stations' ||
+                        craftCategory === 'tools' ||
+                        craftCategory === 'weapons')
+                    ) {
+                      if (r.woodVariant && r.woodVariant !== woodFilter) {
+                        return false;
+                      }
+                      if (craftCategory === 'furniture' && !r.woodVariant) {
+                        return false;
+                      }
+                    }
+                    return true;
+                  }).map((recipe) => {
+                    const resultItem = ITEM_REGISTRY[recipe.resultItemId];
+                    if (!resultItem) return null;
+                    const status = canCraftRecipe(recipe);
+                    const stationName = recipe.requiredStation
+                      ? BLOCK_REGISTRY[recipe.requiredStation]?.name
+                      : 'Hand Crafting';
+
+                    return (
+                      <div
+                        key={recipe.id}
+                        className={`p-3 rounded-xl border flex items-center justify-between gap-3 transition-colors shadow-[inset_1px_1px_0_#F7EEDB] ${
+                          status.ok
+                            ? 'bg-[#CBB490] border-[#593B25]'
+                            : 'bg-[#CBB490]/65 border-[#593B25]/70 opacity-85'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <div className="w-10 h-10 rounded-xl bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#FFFFFF] flex items-center justify-center shrink-0">
+                            <ItemIcon itemId={resultItem.id} size={26} />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs sm:text-sm font-bold text-[#24170F] truncate">
+                                {resultItem.name}
+                              </span>
+                              {recipe.resultCount > 1 && (
+                                <span className="font-mono text-xs font-bold text-[#B52B36]">
+                                  ×{recipe.resultCount}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#6E5641] line-clamp-1">
+                              {resultItem.description}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1 text-[11px] mt-1 font-mono">
+                              {recipe.ingredients.map((ing, i) => {
+                                const have = countItemInInventory(ing.itemId);
+                                const enough = have >= ing.count;
+                                const ingLabel =
+                                  ing.itemId === ANY_WOOD_INGREDIENT_ID
+                                    ? 'Any Timber'
+                                    : ITEM_REGISTRY[ing.itemId]?.name || ing.itemId;
+                                return (
+                                  <React.Fragment key={ing.itemId}>
+                                    {i > 0 && <span className="text-[#593B25]">·</span>}
+                                    <span
+                                      className={
+                                        enough
+                                          ? 'text-[#166534] font-semibold'
+                                          : 'text-[#B52B36] font-semibold'
+                                      }
+                                    >
+                                      {ingLabel}: {have}/{ing.count} px
+                                    </span>
+                                  </React.Fragment>
+                                );
+                              })}
+                              <span className="text-[#593B25]">·</span>
+                              <span className="text-[#6E5641] font-sans">{stationName}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={!status.ok}
+                          onClick={() => onCraftRecipe(recipe)}
+                          className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors border ${
+                            status.ok
+                              ? 'bg-[#B52B36] hover:bg-[#9E232D] border-[#593B25] text-[#F7EEDB] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)]'
+                              : 'bg-[#E6D5B8]/70 border-[#593B25]/45 text-[#6E5641] cursor-not-allowed'
+                          }`}
+                        >
+                          {status.ok ? 'Craft' : status.reason}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 2. GEAR MODIFIER REFORGE TAB */}
+          {activeTab === 'reforge' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              <div className="lg:col-span-5 space-y-3">
+                <h2 className="font-display text-lg font-bold text-[#24170F]">
+                  Select Weapon, Tool, or Armor
+                </h2>
+                <p className="text-xs text-[#6E5641]">
+                  Modifiers expand your weapon&apos;s swing-arc angle, increase per-pixel carving budget, and unlock elemental weather synergies.
+                </p>
+
+                <div className="grid grid-cols-4 gap-2 pt-2">
+                  {inventory.map((slot, idx) => {
+                    if (!slot) return null;
+                    const item = ITEM_REGISTRY[slot.itemId];
+                    const isReforgeableUtility =
+                      item?.utilityTool?.kind === 'shovel' ||
+                      item?.utilityTool?.kind === 'chisel';
+                    if (
+                      !item ||
+                      (!['sword', 'axe', 'pickaxe', 'armor'].includes(item.category) &&
+                        !isReforgeableUtility)
+                    ) {
+                      return null;
+                    }
+                    const mod = slot.modifierId
+                      ? MODIFIER_PREFIXES[slot.modifierId]
+                      : MODIFIER_PREFIXES.standard;
+
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => setSelectedReforgeIdx(idx)}
+                        className={`min-h-[60px] p-2 rounded-xl flex flex-col items-center justify-center gap-1 transition-colors shadow-[inset_1px_1px_0_#F7EEDB] ${
+                          selectedReforgeIdx === idx
+                            ? 'bg-[#F7EEDB] border-2 border-[#B52B36] text-[#24170F]'
+                            : 'bg-[#CBB490] border border-[#593B25] text-[#24170F] hover:bg-[#CBB490]/80'
+                        }`}
+                      >
+                        <ItemIcon itemId={slot.itemId} modifierId={slot.modifierId} size={26} />
+                        <span
+                          className="text-[10px] font-bold truncate max-w-full"
+                          style={{ color: mod?.color || '#24170F' }}
+                        >
+                          {mod?.name}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 bg-[#CBB490] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] rounded-2xl p-5 flex flex-col justify-between space-y-4">
+                {(() => {
+                  const targetSlot = inventory[selectedReforgeIdx];
+                  const targetItem = targetSlot ? ITEM_REGISTRY[targetSlot.itemId] : null;
+                  if (!targetSlot || !targetItem) {
+                    return (
+                      <div className="text-sm text-[#6E5641] py-10 text-center">
+                        Select a Sword, Axe, Pickaxe, Shovel, Chisel, or Armor piece from the left panel to reforge its modifier.
+                      </div>
+                    );
+                  }
+
+                  const mod = targetSlot.modifierId
+                    ? MODIFIER_PREFIXES[targetSlot.modifierId]
+                    : MODIFIER_PREFIXES.standard;
+                  const woodPixelsHave = countItemInInventory(ANY_WOOD_INGREDIENT_ID);
+                  const stonePixelsHave = countItemInInventory('stone_pixels');
+                  const quartzPixelsHave = countItemInInventory('quartz_pixels');
+                  const canAfford =
+                    quartzPixelsHave >= 32 || stonePixelsHave >= 64 || woodPixelsHave >= 64;
+
+                  return (
+                    <>
+                      <div className="space-y-3">
+                        <div className="flex items-center gap-3.5">
+                          <div className="w-14 h-14 rounded-2xl bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#FFFFFF] flex items-center justify-center">
+                            <ItemIcon
+                              itemId={targetSlot.itemId}
+                              modifierId={targetSlot.modifierId}
+                              size={34}
+                            />
+                          </div>
+                          <div>
+                            <div className="text-xs text-[#6E5641] font-medium">
+                              Active Swing-Arc Calibration
+                            </div>
+                            <h3 className="text-base font-bold text-[#24170F]">
+                              <span style={{ color: mod.color }}>{mod.name}</span> {targetItem.name}
+                            </h3>
+                            <p className="text-xs text-[#6E5641] mt-0.5">{mod.description}</p>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 font-mono text-xs">
+                          <div className="p-2.5 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB]">
+                            <div className="text-[#6E5641] text-[11px] font-sans">Carving Speed</div>
+                            <div className="text-sm font-bold text-[#B52B36] mt-0.5">
+                              {(mod.miningSpeedMult * 100).toFixed(0)}%
+                            </div>
+                          </div>
+                          <div className="p-2.5 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB]">
+                            <div className="text-[#6E5641] text-[11px] font-sans">Carve Power</div>
+                            <div className="text-sm font-bold text-[#24170F] mt-0.5">
+                              {(mod.damageMult * 100).toFixed(0)}%
+                            </div>
+                          </div>
+                          <div className="p-2.5 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB]">
+                            <div className="text-[#6E5641] text-[11px] font-sans">Swing Arc Width</div>
+                            <div className="text-sm font-bold text-[#166534] mt-0.5">
+                              {(mod.arcWidthMult * 100).toFixed(0)}%
+                            </div>
+                          </div>
+                          <div className="p-2.5 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB]">
+                            <div className="text-[#6E5641] text-[11px] font-sans">Element Bias</div>
+                            <div className="text-sm font-bold text-[#593B25] capitalize mt-0.5">
+                              {mod.elementBonus || targetItem.element || 'Physical'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="pt-3 border-t border-[#593B25] flex items-center justify-between gap-3">
+                        <div className="text-xs text-[#6E5641]">
+                          Reforge Cost:{' '}
+                          <span className="text-[#24170F] font-semibold font-mono">
+                            64 Timber/Stone Pixels
+                          </span>{' '}
+                          or{' '}
+                          <span className="text-[#24170F] font-semibold font-mono">
+                            32 Quartz Pixels
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!canAfford}
+                          onClick={() => onReforgeSlot(selectedReforgeIdx)}
+                          className={`min-h-[44px] px-5 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors border ${
+                            canAfford
+                              ? 'bg-[#B52B36] hover:bg-[#9E232D] border-[#593B25] text-[#F7EEDB] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)]'
+                              : 'bg-[#E6D5B8]/70 border-[#593B25]/45 text-[#6E5641] cursor-not-allowed'
+                          }`}
+                        >
+                          <RefreshCw className="w-4 h-4" />
+                          <span>Reforge Modifier</span>
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+
+          {/* 3. LOCKED TIERED BOSS FRAMEWORK TAB (BLOCKED UNTIL LATER VERSION) */}
+          {activeTab === 'boss_framework' && (
+            <div className="space-y-4">
+              <div className="p-4 rounded-2xl bg-[#CBB490] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-11 h-11 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex items-center justify-center text-[#B52B36] shrink-0">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-[#24170F]">
+                      Biome, Depth &amp; Time-of-Day Enemies Active · Tiered Bosses Locked
+                    </h2>
+                    <p className="text-xs text-[#6E5641] mt-0.5">
+                      Hostile creatures spawn at a lowered rate (up to 5 active across all zones, checking every 12s) varied by biome, depth, and day/night cycle—while respecting enclosed shelter rooms and spawn/bed safe zones and dropping distinct monster resources for future crafting. Tiered Boss altars remain locked until a future update.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+                {bossBlueprints.map((bp) => (
+                  <div
+                    key={bp.id}
+                    className="p-4 rounded-2xl bg-[#CBB490] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] flex flex-col justify-between space-y-3"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between text-xs font-mono">
+                        <span className="text-[#B52B36] font-bold">TIER {bp.tier} ARCHETYPE</span>
+                        <span className="text-[#6E5641] flex items-center gap-1">
+                          <Lock className="w-3.5 h-3.5" /> Locked
+                        </span>
+                      </div>
+                      <h3 className="text-sm font-bold text-[#24170F] mt-1.5">{bp.name}</h3>
+                      <p className="text-xs text-[#6E5641] mt-1">
+                        Target Region: {BIOME_REGISTRY[bp.targetBiome]?.name} · {bp.phases.length}{' '}
+                        Configured Phases
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled
+                      className="min-h-[42px] w-full px-3 py-2 rounded-xl bg-[#E6D5B8] border border-[#593B25]/55 text-[#6E5641] text-xs font-semibold flex items-center justify-center gap-2 cursor-not-allowed"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Spawning Blocked in This Version</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 5. 6-BIOME ATLAS & DYNAMIC WEATHER TAB */}
+          {activeTab === 'biomes' && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#593B25]">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-[#24170F]">
+                    World Biome Topology & Dynamic Weather Engine
+                  </h2>
+                  <p className="text-xs text-[#6E5641] mt-0.5">
+                    3 Active Overworld Biomes (Center Grasslands · Randomized West/East Desert & Forest) · 2 Underground Strata · 1 Obsidian Underworld
+                  </p>
+                </div>
+
+                {/* Weather Simulator Trigger */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-xs text-[#6E5641] font-medium mr-1">Weather Cycle:</span>
+                  {(Object.keys(WEATHER_REGISTRY) as WeatherId[]).map((wId) => {
+                    const wDef = WEATHER_REGISTRY[wId];
+                    const allowedInCurrent = isWeatherAllowedInBiome(wId, currentBiome);
+                    const allowedNames = wDef.allowedBiomes
+                      .map((bId) => BIOME_REGISTRY[bId]?.name)
+                      .filter(Boolean)
+                      .join(', ');
+                    return (
+                      <button
+                        key={wId}
+                        type="button"
+                        onClick={() => onChangeWeatherOverride(wId)}
+                        title={
+                          wId === 'clear'
+                            ? 'All Biomes'
+                            : `Biomes: ${allowedNames}`
+                        }
+                        className={`min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                          activeWeather === wId
+                            ? 'bg-[#B52B36] border-[#593B25] text-[#F7EEDB] shadow-[inset_1px_1px_0_rgba(247,238,219,0.4)]'
+                            : allowedInCurrent
+                            ? 'bg-[#CBB490] border-[#593B25] text-[#24170F] hover:bg-[#E6D5B8] shadow-[inset_1px_1px_0_#F7EEDB]'
+                            : 'bg-[#CBB490]/55 border-[#593B25]/45 text-[#6E5641] hover:bg-[#E6D5B8]/70'
+                        }`}
+                      >
+                        {wDef.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {Object.values(BIOME_REGISTRY).map((b) => {
+                  const isCurrent = b.id === currentBiome;
+                  const isDormant = b.id === 'frostpeak_tundra';
+                  return (
+                    <div
+                      key={b.id}
+                      className={`p-4 rounded-xl flex flex-col justify-between space-y-3 shadow-[inset_1px_1px_0_#F7EEDB] ${
+                        isCurrent
+                          ? 'bg-[#F7EEDB] border-2 border-[#B52B36]'
+                          : 'bg-[#CBB490] border border-[#593B25]'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between text-xs font-mono">
+                          <span className="text-[#593B25] font-semibold">{b.stratum} Stratum</span>
+                          <span
+                            className={`font-semibold ${
+                              isDormant ? 'text-[#6E5641]' : 'text-[#166534]'
+                            }`}
+                          >
+                            {isDormant ? 'Dormant · Reserved' : 'Open Exploration'}
+                          </span>
+                        </div>
+                        <h3 className="text-base font-bold text-[#24170F] mt-1 flex items-center gap-2">
+                          <span>{b.name}</span>
+                          {isCurrent && (
+                            <span className="text-[11px] font-bold text-[#B52B36]">
+                              (Current)
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-xs text-[#6E5641] mt-1">{b.description}</p>
+                      </div>
+
+                      <div className="pt-2 border-t border-[#593B25]/50 space-y-1 text-xs">
+                        <div className="text-[#6E5641]">
+                          Pixel Stacks:{' '}
+                          <span className="text-[#24170F] font-semibold">
+                            {b.signatureOres.join(' · ')}
+                          </span>
+                        </div>
+                        <div className="text-[#B52B36] font-medium text-[11px]">{b.hazardNote}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 6. WORLD MANAGEMENT & LOCAL PERSISTENCE TAB */}
+          {activeTab === 'world' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="bg-[#CBB490] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] rounded-2xl p-5 flex flex-col justify-between space-y-4">
+                <div className="space-y-4">
+                  <h2 className="font-display text-base font-bold text-[#24170F]">
+                    Current World
+                  </h2>
+                  <div className="space-y-2 text-xs font-mono">
+                    <div className="flex justify-between py-1.5 border-b border-[#593B25]/55">
+                      <span className="text-[#6E5641] font-sans">World Name</span>
+                      <span className="text-[#24170F] font-bold">{worldName}</span>
+                    </div>
+                    <div className="flex justify-between py-1.5 border-b border-[#593B25]/55">
+                      <span className="text-[#6E5641] font-sans">Seed</span>
+                      <span className="text-[#B52B36] font-bold">#{worldSeed}</span>
+                    </div>
+                  </div>
+
+                  {/* UI Scale Slider */}
+                  <div className="p-3 rounded-xl bg-[#E6D5B8] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#24170F]">
+                        UI Scale
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-bold text-[#B52B36] tabular-nums">
+                          {uiScalePercent}%
+                        </span>
+                        {uiScalePercent !== 100 && (
+                          <button
+                            type="button"
+                            onClick={() => onChangeUiScalePercent(100)}
+                            className="px-2 py-0.5 rounded bg-[#CBB490] hover:bg-[#F7EEDB] border border-[#593B25]/70 text-[10px] font-semibold text-[#24170F] transition-colors"
+                          >
+                            Reset 100%
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={60}
+                      max={140}
+                      step={5}
+                      value={uiScalePercent}
+                      onChange={(e) =>
+                        onChangeUiScalePercent(Number(e.target.value))
+                      }
+                      aria-label="UI Scale Percentage"
+                      className="w-full accent-[#B52B36] cursor-pointer"
+                    />
+                    <div className="flex justify-between text-[10px] font-mono text-[#6E5641]">
+                      <span>60% (Compact)</span>
+                      <span>100% (Auto)</span>
+                      <span>140% (Large)</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-3 pt-2">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={onSaveWorldNow}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#B52B36] hover:bg-[#9E232D] border border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)] text-[#F7EEDB] text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Save className="w-4 h-4 shrink-0" />
+                      <span>Save World</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onSaveAndQuit}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#166534] hover:bg-[#14532D] border border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.4)] text-[#F7EEDB] text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <LogOut className="w-4 h-4 shrink-0" />
+                      <span>Save &amp; Quit</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onToggleMute}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {isMuted ? <VolumeX className="w-4 h-4 shrink-0" /> : <Volume2 className="w-4 h-4 shrink-0" />}
+                      <span>{isMuted ? 'Sound Muted' : 'Audio FX Active'}</span>
+                    </button>
+                  </div>
+
+                  <div className="pt-2 border-t border-[#593B25]/45">
+                    {!confirmQuitWithoutSaving ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmQuitWithoutSaving(true)}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#B52B36] text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <LogOut className="w-4 h-4 shrink-0" />
+                        <span>Quit Without Saving</span>
+                      </button>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-[#F7EEDB] border border-[#B52B36] space-y-2.5">
+                        <p className="text-xs font-semibold text-[#24170F]">
+                          Discard unsaved changes and return to Title Menu?
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmQuitWithoutSaving(false);
+                              onQuitWithoutSaving();
+                            }}
+                            className="min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#B52B36] hover:bg-[#9E232D] border border-[#593B25] text-[#F7EEDB] text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <LogOut className="w-3.5 h-3.5 shrink-0" />
+                            <span>Confirm Quit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmQuitWithoutSaving(false)}
+                            className="min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#CBB490] hover:bg-[#E6D5B8] border border-[#593B25] text-[#24170F] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-[#CBB490] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] rounded-2xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-bold text-[#24170F]">
+                    Generate New World
+                  </h2>
+                  <span className="text-[11px] text-[#6E5641]">
+                    Blank = Random Name &amp; 5-Digit Seed
+                  </span>
+                </div>
+
+                <div className="space-y-3">
+                  <label className="block">
+                    <span className="text-xs font-semibold text-[#24170F]">
+                      World Name (Optional)
+                    </span>
+                    <div className="mt-1 flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={newWorldNameInput}
+                        onChange={(e) => setNewWorldNameInput(e.target.value)}
+                        placeholder="Optional (Random Two-Word Name)"
+                        className="w-full px-3 py-2 rounded-xl bg-[#F7EEDB] border border-[#593B25] text-xs text-[#24170F] placeholder-[#6E5641] focus:outline-none focus:ring-2 focus:ring-[#B52B36]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setNewWorldNameInput(generateRandomWorldName())}
+                        className="min-w-[38px] min-h-[38px] rounded-xl bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex items-center justify-center transition-colors shrink-0"
+                        title="Roll Random Two-Word World Name"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </label>
+                  <label className="block">
+                    <span className="text-xs font-semibold text-[#24170F]">
+                      Numeric Seed (Optional)
+                    </span>
+                    <div className="mt-1 flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        value={newSeedInput}
+                        onChange={(e) => setNewSeedInput(e.target.value)}
+                        placeholder="Optional (Random 5-Digit Seed)"
+                        className="w-full px-3 py-2 rounded-xl bg-[#F7EEDB] border border-[#593B25] text-xs font-mono text-[#24170F] placeholder-[#6E5641] focus:outline-none focus:ring-2 focus:ring-[#B52B36]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setNewSeedInput(String(rollRandomFiveDigitSeed()))
+                        }
+                        className="min-w-[38px] min-h-[38px] rounded-xl bg-[#E6D5B8] hover:bg-[#F7EEDB] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex items-center justify-center transition-colors shrink-0"
+                        title="Roll Random 5-Digit Seed"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const trimmedSeed = newSeedInput.trim();
+                      const parsedSeed = trimmedSeed
+                        ? Math.abs(parseInt(trimmedSeed, 10))
+                        : NaN;
+                      const hasCustomSeed = !Number.isNaN(parsedSeed) && parsedSeed > 0;
+                      const finalSeed = hasCustomSeed
+                        ? parsedSeed
+                        : rollRandomFiveDigitSeed();
+                      const trimmedName = newWorldNameInput.trim();
+                      const finalName =
+                        hasCustomSeed && trimmedName
+                          ? trimmedName
+                          : trimmedName || generateRandomWorldName();
+                      onGenerateNewWorld(finalSeed, finalName);
+                      onClose();
+                    }}
+                    className="min-h-[44px] w-full py-2.5 px-4 rounded-xl bg-[#B52B36] hover:bg-[#9E232D] border border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)] text-[#F7EEDB] text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Generate &amp; Launch</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

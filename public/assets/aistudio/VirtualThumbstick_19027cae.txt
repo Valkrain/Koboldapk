@@ -1,0 +1,127 @@
+import React, { useEffect, useRef, useState } from 'react';
+
+export interface ThumbstickVector {
+  x: number; // -1 to 1
+  y: number; // -1 to 1
+  jumpPressed: boolean;
+}
+
+interface VirtualThumbstickProps {
+  paused?: boolean;
+  onChange: (vec: ThumbstickVector) => void;
+}
+
+export const VirtualThumbstick: React.FC<VirtualThumbstickProps> = ({
+  paused = false,
+  onChange,
+}) => {
+  const baseRef = useRef<HTMLDivElement>(null);
+  const [knobPos, setKnobPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [active, setActive] = useState(false);
+
+  const MAX_RADIUS = 38;
+
+  useEffect(() => {
+    if (!paused) return;
+    setActive(false);
+    setKnobPos({ x: 0, y: 0 });
+    onChange({ x: 0, y: 0, jumpPressed: false });
+  }, [paused, onChange]);
+
+  const updateStick = (clientX: number, clientY: number) => {
+    if (!baseRef.current || paused) return;
+    const rect = baseRef.current.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const scaleRatio = rect.width > 0 ? rect.width / 112 : 1;
+
+    const dx = (clientX - centerX) / scaleRatio;
+    const dy = (clientY - centerY) / scaleRatio;
+    const dist = Math.hypot(dx, dy);
+
+    const clampedDist = Math.min(dist, MAX_RADIUS);
+    const angle = Math.atan2(dy, dx);
+
+    const kx = Math.cos(angle) * clampedDist;
+    const ky = Math.sin(angle) * clampedDist;
+
+    setKnobPos({ x: kx, y: ky });
+
+    const normX = Math.abs(kx / MAX_RADIUS) < 0.14 ? 0 : kx / MAX_RADIUS;
+    const normY = Math.abs(ky / MAX_RADIUS) < 0.14 ? 0 : ky / MAX_RADIUS;
+
+    // Pulling stick upward triggers jump for smooth one-thumb traversal
+    const autoJump = normY < -0.58;
+    onChange({
+      x: normX,
+      y: normY,
+      jumpPressed: autoJump,
+    });
+  };
+
+  const resetStick = () => {
+    setActive(false);
+    setKnobPos({ x: 0, y: 0 });
+    onChange({ x: 0, y: 0, jumpPressed: false });
+  };
+
+  return (
+    <div
+      style={{
+        transform: 'scale(var(--ui-scale, 1))',
+        transformOrigin: 'bottom left',
+      }}
+      className="fixed bottom-2.5 left-2.5 z-30 flex items-end pointer-events-auto select-none"
+    >
+      {/* Analog Directional Thumbstick (Tilt upward to jump) */}
+      <div
+        ref={baseRef}
+        onPointerDown={(e) => {
+          if (paused) return;
+          e.stopPropagation();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          setActive(true);
+          updateStick(e.clientX, e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (!active || paused) return;
+          e.stopPropagation();
+          updateStick(e.clientX, e.clientY);
+        }}
+        onPointerUp={(e) => {
+          e.stopPropagation();
+          resetStick();
+        }}
+        onPointerCancel={(e) => {
+          e.stopPropagation();
+          resetStick();
+        }}
+        className={`relative w-28 h-28 rounded-full flex items-center justify-center transition-colors border-2 shadow-[inset_1.5px_1.5px_0_#F7EEDB,0_8px_20px_rgba(36,23,15,0.35)] ${
+          active
+            ? 'bg-[#E6D5B8] border-[#B52B36]'
+            : 'bg-[#E6D5B8]/90 border-[#593B25]'
+        }`}
+        aria-label="Movement Thumbstick"
+      >
+        {/* Crosshair guides */}
+        <div className="absolute inset-4 rounded-full border border-[#593B25]/35 pointer-events-none" />
+        <div className="absolute w-full h-px bg-[#593B25]/35 pointer-events-none" />
+        <div className="absolute h-full w-px bg-[#593B25]/35 pointer-events-none" />
+
+        {/* Thumb Knob */}
+        <div
+          style={{
+            transform: `translate3d(${knobPos.x}px, ${knobPos.y}px, 0)`,
+          }}
+          className={`w-12 h-12 rounded-full flex items-center justify-center pointer-events-none transition-transform duration-75 border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB,0_3px_8px_rgba(36,23,15,0.28)] ${
+            active
+              ? 'bg-[#B52B36] text-[#F7EEDB]'
+              : 'bg-[#CBB490] text-[#24170F]'
+          }`}
+        >
+          <div className="w-3.5 h-3.5 rounded-full bg-current opacity-85" />
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,464 @@
+import { isWeatherAllowedInBiome, WEATHER_REGISTRY } from '../constants/registry';
+import { BlockId, FluidType, WallId, WeatherId } from '../types/game';
+import {
+  getBiomeAtTile,
+  getColumnWeatherRoofTileY,
+  TILE_SIZE,
+  WorldBuffers,
+} from './worldGen';
+
+export interface WeatherAmbientRenderParams {
+  ctx: CanvasRenderingContext2D;
+  world: WorldBuffers;
+  weather: WeatherId;
+  cw: number;
+  ch: number;
+  camLeftWorldX: number;
+  camTopWorldY: number;
+  renderZoom: number;
+  startTx: number;
+  endTx: number;
+  startTy: number;
+  endTy: number;
+  animClockMs: number;
+  /** Smoothly interpolated 0..1 exposure factor (1 = unsheltered in active biome weather, 0 = sheltered indoors/underground) */
+  hazeExposureFactor: number;
+}
+
+/**
+ * Checks whether world tile `(tx, ty)` is in an exposed overworld sky column
+ * whose surface biome permits `weather`, above any solid roof/overhang, and outside any background wall.
+ */
+function isTileValidForWeatherParticle(
+  world: WorldBuffers,
+  weather: WeatherId,
+  tx: number,
+  ty: number
+): { valid: boolean; roofY: number } {
+  if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 1) {
+    return { valid: false, roofY: 0 };
+  }
+  const surfY = world.surfaceHeights[tx];
+  if (ty > surfY) {
+    return { valid: false, roofY: surfY };
+  }
+  const colBiome = getBiomeAtTile(tx, surfY, world.width, world.height, world.seed);
+  if (!isWeatherAllowedInBiome(weather, colBiome)) {
+    return { valid: false, roofY: surfY };
+  }
+  const roofY = getColumnWeatherRoofTileY(world, tx);
+  if (ty >= roofY || world.walls[ty * world.width + tx] !== WallId.NONE) {
+    return { valid: false, roofY };
+  }
+  return { valid: true, roofY };
+}
+
+/**
+ * Renders shelter-aware atmospheric weather haze & storm vignette that smoothly fades out
+ * whenever the player steps under a solid roof, inside an enclosed room, or underground.
+ */
+function renderShelterAwareAtmosphericHaze(
+  ctx: CanvasRenderingContext2D,
+  weather: WeatherId,
+  cw: number,
+  ch: number,
+  animClockMs: number,
+  exposureFactor: number
+) {
+  if (weather === 'clear' || exposureFactor <= 0.008) return;
+  const wDef = WEATHER_REGISTRY[weather];
+  if (!wDef || wDef.hazeAlpha <= 0) return;
+
+  const baseAlpha = wDef.hazeAlpha * Math.min(1, Math.max(0, exposureFactor));
+  ctx.save();
+
+  if (weather === 'sandstorm') {
+    // Warm ochre-amber blowing desert dust veil + low-altitude sand haze bands
+    const pulse = 0.92 + Math.sin(animClockMs * 0.0022) * 0.08;
+    const grad = ctx.createLinearGradient(0, 0, 0, ch);
+    grad.addColorStop(0, `rgba(146, 64, 14, ${(baseAlpha * 0.65 * pulse).toFixed(3)})`);
+    grad.addColorStop(0.55, `rgba(180, 83, 9, ${(baseAlpha * 0.85 * pulse).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(217, 119, 6, ${(baseAlpha * 1.05 * pulse).toFixed(3)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, cw, ch);
+  } else if (weather === 'blizzard') {
+    // Sub-zero glacial whiteout frost veil + perimeter ice vignette
+    const pulse = 0.93 + Math.sin(animClockMs * 0.0028) * 0.07;
+    const grad = ctx.createLinearGradient(0, 0, 0, ch);
+    grad.addColorStop(0, `rgba(224, 242, 254, ${(baseAlpha * 0.95 * pulse).toFixed(3)})`);
+    grad.addColorStop(0.5, `rgba(186, 230, 253, ${(baseAlpha * 0.68 * pulse).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(240, 249, 255, ${(baseAlpha * 0.88 * pulse).toFixed(3)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, cw, ch);
+
+    // Subtle frosty screen-edge vignette when unsheltered in a blizzard
+    const rad = ctx.createRadialGradient(
+      cw * 0.5,
+      ch * 0.5,
+      Math.min(cw, ch) * 0.28,
+      cw * 0.5,
+      ch * 0.5,
+      Math.max(cw, ch) * 0.72
+    );
+    rad.addColorStop(0, 'rgba(224, 242, 254, 0)');
+    rad.addColorStop(1, `rgba(224, 242, 254, ${(baseAlpha * 0.75 * pulse).toFixed(3)})`);
+    ctx.fillStyle = rad;
+    ctx.fillRect(0, 0, cw, ch);
+  } else if (weather === 'monsoon_rain') {
+    // Overcast storm-slate atmospheric dimming
+    const grad = ctx.createLinearGradient(0, 0, 0, ch);
+    grad.addColorStop(0, `rgba(15, 23, 42, ${(baseAlpha * 0.95).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(30, 58, 95, ${(baseAlpha * 0.65).toFixed(3)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, cw, ch);
+  } else if (weather === 'ashfall') {
+    // Smoldering ember-charcoal volcanic haze
+    const pulse = 0.92 + Math.sin(animClockMs * 0.0019) * 0.08;
+    const grad = ctx.createLinearGradient(0, 0, 0, ch);
+    grad.addColorStop(0, `rgba(41, 18, 12, ${(baseAlpha * 0.85 * pulse).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(124, 45, 18, ${(baseAlpha * 0.72 * pulse).toFixed(3)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, cw, ch);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders biome-restricted, shelter-clipped overworld weather ambient effects:
+ * - Abrasive Sandstorm (`scorched_dunes`): swirling sand wind eddies, multi-layered tumbling silica grains, and dune saltation kicks.
+ * - Sub-Zero Blizzard (`frostpeak_tundra`, `verdant_frontier`): dense 3-tier falling white snowflakes, crystalline cross-flakes, and gale streaks.
+ * - Volcanic Ashfall (`grasslands`, `scorched_dunes`): fluttering charcoal ash flakes and buoyant glowing ember cinders.
+ * - Monsoon Downpour (`grasslands`, `verdant_frontier`): surface water-drop impact splash crowns where physical falling water pixels strike terrain, roofs, and pools.
+ */
+export function renderBiomeWeatherAmbientPass(params: WeatherAmbientRenderParams) {
+  const {
+    ctx,
+    world,
+    weather,
+    cw,
+    ch,
+    camLeftWorldX,
+    camTopWorldY,
+    renderZoom,
+    startTx,
+    endTx,
+    startTy,
+    animClockMs,
+    hazeExposureFactor,
+  } = params;
+
+  // 1. Render shelter-aware atmospheric haze (smoothly fades out even after storm ends or player enters shelter)
+  renderShelterAwareAtmosphericHaze(
+    ctx,
+    weather,
+    cw,
+    ch,
+    animClockMs,
+    hazeExposureFactor
+  );
+
+  if (weather === 'clear') return;
+
+  // Check if at least one visible column is above surface horizon and belongs to a compatible biome
+  let anyValidOverworldColInView = false;
+  for (let tx = startTx; tx <= endTx; tx++) {
+    const surfY = world.surfaceHeights[tx];
+    if (startTy <= surfY) {
+      const colBiome = getBiomeAtTile(tx, surfY, world.width, world.height, world.seed);
+      if (isWeatherAllowedInBiome(weather, colBiome)) {
+        anyValidOverworldColInView = true;
+        break;
+      }
+    }
+  }
+  if (!anyValidOverworldColInView) return;
+
+  ctx.save();
+
+  // ==========================================================================
+  // 1. ABRASIVE SANDSTORM (Swirling Sand Eddies, Silica Grit & Dune Saltation)
+  // ==========================================================================
+  if (weather === 'sandstorm') {
+    const sandPalette = ['#FDE047', '#F59E0B', '#D97706', '#B45309'] as const;
+
+    // Layer A: 14 Swirling Sinusoidal Sand Eddies (wind ribbons curling across exposed dunes)
+    ctx.lineWidth = 1.5;
+    for (let e = 0; e < 14; e++) {
+      const speedX = 0.52 + (e % 3) * 0.14;
+      const baseSx = (e * 137 + animClockMs * speedX) % (cw + 120) - 60;
+      const baseSy =
+        (e * 83 + animClockMs * 0.08 + Math.sin(animClockMs * 0.003 + e * 1.7) * 28) % ch;
+      const sy = baseSy < 0 ? baseSy + ch : baseSy;
+
+      const worldX = camLeftWorldX + baseSx / renderZoom;
+      const worldY = camTopWorldY + sy / renderZoom;
+      const tx = Math.floor(worldX / TILE_SIZE);
+      const ty = Math.floor(worldY / TILE_SIZE);
+      const check = isTileValidForWeatherParticle(world, weather, tx, ty);
+      if (!check.valid) continue;
+
+      ctx.strokeStyle = e % 2 === 0 ? 'rgba(253, 224, 71, 0.26)' : 'rgba(245, 158, 11, 0.24)';
+      ctx.beginPath();
+      const segs = 6;
+      for (let s = 0; s <= segs; s++) {
+        const t = s / segs;
+        const swirlPhase = animClockMs * 0.008 + e * 2.1 + t * Math.PI * 1.65;
+        const px = baseSx + t * 34 + Math.cos(swirlPhase) * 5;
+        const py = sy + Math.sin(swirlPhase) * (6 + (e % 3) * 2);
+        if (s === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+
+    // Layer B: 92 Swirling & Tumbling Silica Sand Grains
+    for (let i = 0; i < 92; i++) {
+      const layer = i % 3;
+      const speedX = layer === 0 ? 0.48 : layer === 1 ? 0.72 : 0.96;
+      const speedY = layer === 0 ? 0.12 : layer === 1 ? 0.18 : 0.24;
+      const swirlRadius = layer === 0 ? 9 : layer === 1 ? 15 : 22;
+      const swirlAngle = animClockMs * (0.005 + layer * 0.0018) + i * 1.13;
+
+      const rawSx =
+        (i * 79 + animClockMs * speedX + Math.cos(swirlAngle) * swirlRadius) % cw;
+      const rawSy =
+        (i * 53 + animClockMs * speedY + Math.sin(swirlAngle) * (swirlRadius * 0.65)) % ch;
+      const sx = rawSx < 0 ? rawSx + cw : rawSx;
+      const sy = rawSy < 0 ? rawSy + ch : rawSy;
+
+      const worldX = camLeftWorldX + sx / renderZoom;
+      const worldY = camTopWorldY + sy / renderZoom;
+      const tx = Math.floor(worldX / TILE_SIZE);
+      const ty = Math.floor(worldY / TILE_SIZE);
+      const check = isTileValidForWeatherParticle(world, weather, tx, ty);
+      if (!check.valid) continue;
+
+      ctx.globalAlpha = layer === 0 ? 0.42 : layer === 1 ? 0.64 : 0.82;
+      ctx.fillStyle = sandPalette[i & 3];
+      const grainW = layer === 2 ? 4 : 3;
+      const grainH = layer === 0 ? 2 : 2.5;
+      ctx.fillRect(Math.round(sx), Math.round(sy), grainW, grainH);
+
+      // Subtle trailing wind grit streak on fast foreground sand grains
+      if (layer === 2 && (i & 1) === 0) {
+        ctx.globalAlpha = 0.32;
+        ctx.fillRect(Math.round(sx - 6), Math.round(sy + 0.5), 5, 1.5);
+      }
+    }
+
+    // Layer C: Surface Saltation Dust Kicks skimming directly over exposed desert dunes
+    ctx.globalAlpha = 0.55;
+    for (let tx = startTx; tx <= endTx; tx++) {
+      if (tx < 1 || tx >= world.width - 1) continue;
+      const surfY = world.surfaceHeights[tx];
+      const colBiome = getBiomeAtTile(tx, surfY, world.width, world.height, world.seed);
+      if (!isWeatherAllowedInBiome(weather, colBiome)) continue;
+
+      const roofY = getColumnWeatherRoofTileY(world, tx);
+      const aboveIdx = Math.max(1, roofY - 1) * world.width + tx;
+      if (world.walls[aboveIdx] !== WallId.NONE) continue;
+
+      const phase = animClockMs * 0.011 + tx * 1.9;
+      const bouncePx = Math.abs(Math.sin(phase)) * 10 + 1;
+      const wx = tx * TILE_SIZE + ((animClockMs * 0.45 + tx * 7) % TILE_SIZE);
+      const wy = roofY * TILE_SIZE - bouncePx / renderZoom;
+
+      const sx = (wx - camLeftWorldX) * renderZoom;
+      const sy = (wy - camTopWorldY) * renderZoom;
+      if (sx < -8 || sx > cw + 8 || sy < -8 || sy > ch + 8) continue;
+
+      ctx.fillStyle = (tx & 1) === 0 ? '#FDE047' : '#F59E0B';
+      ctx.fillRect(Math.round(sx), Math.round(sy), 2.5, 2);
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // ==========================================================================
+  // 2. SUB-ZERO BLIZZARD (Dense 3-Tier Falling White Flakes & Freezing Gusts)
+  // ==========================================================================
+  if (weather === 'blizzard') {
+    const totalFlakes = 118;
+    for (let i = 0; i < totalFlakes; i++) {
+      // 3 Parallax Depth Tiers: 0 = deep fine snow, 1 = midground tumbling flakes, 2 = foreground crystalline cross-flakes
+      const tier = i < 44 ? 0 : i < 94 ? 1 : 2;
+      const speedX = tier === 0 ? -0.18 : tier === 1 ? -0.32 : -0.48;
+      const speedY = tier === 0 ? 0.28 : tier === 1 ? 0.44 : 0.62;
+      const swayAmp = tier === 0 ? 10 : tier === 1 ? 18 : 24;
+      const swayFreq = tier === 0 ? 0.0024 : tier === 1 ? 0.0036 : 0.0048;
+
+      const rawSx =
+        (i * 89 + animClockMs * speedX + Math.sin(animClockMs * swayFreq + i * 1.37) * swayAmp) %
+        cw;
+      const rawSy = (i * 61 + animClockMs * speedY) % ch;
+      const sx = rawSx < 0 ? rawSx + cw : rawSx;
+      const sy = rawSy < 0 ? rawSy + ch : rawSy;
+
+      const worldX = camLeftWorldX + sx / renderZoom;
+      const worldY = camTopWorldY + sy / renderZoom;
+      const tx = Math.floor(worldX / TILE_SIZE);
+      const ty = Math.floor(worldY / TILE_SIZE);
+      const check = isTileValidForWeatherParticle(world, weather, tx, ty);
+      if (!check.valid) continue;
+
+      const rx = Math.round(sx);
+      const ry = Math.round(sy);
+
+      if (tier === 0) {
+        ctx.globalAlpha = 0.48;
+        ctx.fillStyle = '#BAE6FD';
+        ctx.fillRect(rx, ry, 2, 2);
+      } else if (tier === 1) {
+        ctx.globalAlpha = 0.8;
+        ctx.fillStyle = (i & 1) === 0 ? '#FFFFFF' : '#F0F9FF';
+        ctx.fillRect(rx, ry, 3, 3);
+      } else {
+        // Crisp 5x5 pixel-art crystalline cross snowflake
+        ctx.globalAlpha = 0.94;
+        ctx.fillStyle = '#E0F2FE';
+        ctx.fillRect(rx - 2, ry, 5, 1.5);
+        ctx.fillRect(rx, ry - 2, 1.5, 5);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(rx - 0.5, ry - 0.5, 2.5, 2.5);
+      }
+    }
+
+    // Subtle angled blizzard gale streaks
+    ctx.strokeStyle = 'rgba(224, 242, 254, 0.24)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (let g = 0; g < 12; g++) {
+      const rawSx = (g * 149 - animClockMs * 0.68) % cw;
+      const rawSy = (g * 97 + animClockMs * 0.42) % ch;
+      const sx = rawSx < 0 ? rawSx + cw : rawSx;
+      const sy = rawSy < 0 ? rawSy + ch : rawSy;
+
+      const worldX = camLeftWorldX + sx / renderZoom;
+      const worldY = camTopWorldY + sy / renderZoom;
+      const tx = Math.floor(worldX / TILE_SIZE);
+      const ty = Math.floor(worldY / TILE_SIZE);
+      const check = isTileValidForWeatherParticle(world, weather, tx, ty);
+      if (!check.valid) continue;
+
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx - 18, sy + 10);
+    }
+    ctx.stroke();
+
+    ctx.restore();
+    return;
+  }
+
+  // ==========================================================================
+  // 3. VOLCANIC ASHFALL (Fluttering Charcoal Ash Flakes & Glowing Embers)
+  // ==========================================================================
+  if (weather === 'ashfall') {
+    const ashColors = ['#94A3B8', '#64748B', '#475569'] as const;
+
+    // Layer A: 56 Fluttering Volcanic Ash Flakes
+    for (let i = 0; i < 56; i++) {
+      const sway = Math.sin(animClockMs * 0.0028 + i * 1.41) * 22;
+      const rawSx = (i * 83 + animClockMs * 0.11 + sway) % cw;
+      const rawSy = (i * 71 + animClockMs * (0.2 + (i % 3) * 0.05)) % ch;
+      const sx = rawSx < 0 ? rawSx + cw : rawSx;
+      const sy = rawSy < 0 ? rawSy + ch : rawSy;
+
+      const worldX = camLeftWorldX + sx / renderZoom;
+      const worldY = camTopWorldY + sy / renderZoom;
+      const tx = Math.floor(worldX / TILE_SIZE);
+      const ty = Math.floor(worldY / TILE_SIZE);
+      const check = isTileValidForWeatherParticle(world, weather, tx, ty);
+      if (!check.valid) continue;
+
+      ctx.globalAlpha = 0.62;
+      ctx.fillStyle = ashColors[i % 3];
+      ctx.fillRect(Math.round(sx), Math.round(sy), i % 2 === 0 ? 3 : 2.5, 2);
+    }
+
+    // Layer B: 30 Glowing Ember Cinders pulsing on thermal currents
+    for (let e = 0; e < 30; e++) {
+      const swirlX = Math.sin(animClockMs * 0.0042 + e * 2.05) * 18;
+      const swirlY = Math.cos(animClockMs * 0.0035 + e * 1.65) * 10;
+      const rawSx = (e * 113 + animClockMs * 0.16 + swirlX) % cw;
+      const rawSy = (e * 89 + animClockMs * 0.24 + swirlY) % ch;
+      const sx = rawSx < 0 ? rawSx + cw : rawSx;
+      const sy = rawSy < 0 ? rawSy + ch : rawSy;
+
+      const worldX = camLeftWorldX + sx / renderZoom;
+      const worldY = camTopWorldY + sy / renderZoom;
+      const tx = Math.floor(worldX / TILE_SIZE);
+      const ty = Math.floor(worldY / TILE_SIZE);
+      const check = isTileValidForWeatherParticle(world, weather, tx, ty);
+      if (!check.valid) continue;
+
+      const pulse = 0.55 + 0.45 * Math.sin(animClockMs * 0.012 + e * 1.9);
+      const rx = Math.round(sx);
+      const ry = Math.round(sy);
+      ctx.globalAlpha = 0.78 * pulse;
+      ctx.fillStyle = '#FB923C';
+      ctx.fillRect(rx - 1, ry - 1, 3.5, 3.5);
+      ctx.globalAlpha = 0.95 * pulse;
+      ctx.fillStyle = '#FDE047';
+      ctx.fillRect(rx, ry, 1.5, 1.5);
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // ==========================================================================
+  // 4. MONSOON DOWNPOUR (Ground & Pool Impact Splashes for Physical Rain Pixels)
+  // ==========================================================================
+  if (weather === 'monsoon_rain') {
+    // Rain itself falls as physical 2x2px FluidType.WATER cells in world.fluidPixels.
+    // Here we render crisp micro-splash droplet crowns where raindrops strike exposed roofs, terrain, or pools.
+    for (let tx = startTx; tx <= endTx; tx++) {
+      if (tx < 1 || tx >= world.width - 1) continue;
+      const surfY = world.surfaceHeights[tx];
+      const colBiome = getBiomeAtTile(tx, surfY, world.width, world.height, world.seed);
+      if (!isWeatherAllowedInBiome(weather, colBiome)) continue;
+
+      const roofY = getColumnWeatherRoofTileY(world, tx);
+      const landTy = roofY - 1;
+      if (landTy < 1 || landTy > surfY) continue;
+      const landIdx = landTy * world.width + tx;
+      if (world.walls[landIdx] !== WallId.NONE) continue;
+
+      // Trigger splash crown animation when rain water is landing or pooling on this exposed column
+      const hasLandingWater =
+        (world.fluidTypes[landIdx] === FluidType.WATER && world.fluids[landIdx] > 0) ||
+        (landTy > 1 &&
+          world.fluidTypes[(landTy - 1) * world.width + tx] === FluidType.WATER &&
+          world.fluids[(landTy - 1) * world.width + tx] > 0) ||
+        (world.blocks[roofY * world.width + tx] as BlockId) !== BlockId.AIR;
+
+      if (!hasLandingWater) continue;
+
+      const cycle = (animClockMs * 0.0085 + tx * 1.73) % 1;
+      if (cycle > 0.55) continue;
+
+      const t = cycle / 0.55;
+      const poolVol =
+        world.fluidTypes[landIdx] === FluidType.WATER ? world.fluids[landIdx] : 0;
+      const impactWorldX =
+        tx * TILE_SIZE + (((tx * 37 + Math.floor(animClockMs / 180)) % 12) + 2);
+      const impactWorldY = (roofY - Math.min(0.85, poolVol)) * TILE_SIZE;
+
+      const sx = (impactWorldX - camLeftWorldX) * renderZoom;
+      const sy = (impactWorldY - camTopWorldY) * renderZoom;
+      if (sx < -8 || sx > cw + 8 || sy < -8 || sy > ch + 8) continue;
+
+      const spread = (1.5 + t * 4.5) * Math.max(1, renderZoom * 0.65);
+      const lift = Math.sin(t * Math.PI) * 3.5 * Math.max(1, renderZoom * 0.65);
+
+      ctx.globalAlpha = (1 - t) * 0.82;
+      ctx.fillStyle = '#BAE6FD';
+      ctx.fillRect(Math.round(sx - spread), Math.round(sy - lift - 1), 2, 2);
+      ctx.fillRect(Math.round(sx + spread - 1), Math.round(sy - lift - 1), 2, 2);
+    }
+
+    ctx.restore();
+  }
+}

@@ -1,0 +1,1196 @@
+import { BiomeId } from '../types/game';
+import { TILE_SIZE } from './worldGen';
+
+export type ParallaxBiomeKey = 'grasslands' | 'forest' | 'desert' | 'snow';
+
+interface CelestialMaskSpec {
+  cx: number;
+  cy: number;
+  radius: number;
+  /** Optional aurora RGB hex colors to preserve intact on the sky & extract into an aurora veil */
+  preserveAuroraColors?: number[];
+}
+
+interface BiomeTimeAssetSpec {
+  skyUrl: string;
+  farUrl: string;
+  midUrl: string;
+  celestialMask: CelestialMaskSpec;
+  glowCoreRgb: [number, number, number];
+  glowOuterRgb: [number, number, number];
+  glowIntensity: number;
+}
+
+interface BiomeParallaxSpec {
+  day: BiomeTimeAssetSpec;
+  twilight: BiomeTimeAssetSpec;
+}
+
+const SNOW_AURORA_COLORS = [0x38bdf8, 0x2c8c8c, 0x5eead4];
+
+const PARALLAX_ASSET_SPECS: Record<ParallaxBiomeKey, BiomeParallaxSpec> = {
+  grasslands: {
+    day: {
+      skyUrl: 'procedural:grasslands_day_sky',
+      farUrl: 'procedural:grasslands_day_far',
+      midUrl: 'procedural:grasslands_day_mid',
+      celestialMask: { cx: 210, cy: 70, radius: 34 },
+      glowCoreRgb: [255, 248, 210],
+      glowOuterRgb: [253, 224, 130],
+      glowIntensity: 0.78,
+    },
+    twilight: {
+      skyUrl: 'procedural:grasslands_twilight_sky',
+      farUrl: 'procedural:grasslands_twilight_far',
+      midUrl: 'procedural:grasslands_twilight_mid',
+      celestialMask: { cx: 210, cy: 70, radius: 30 },
+      glowCoreRgb: [236, 242, 255],
+      glowOuterRgb: [148, 163, 232],
+      glowIntensity: 0.48,
+    },
+  },
+  forest: {
+    day: {
+      skyUrl: '/assets/aistudio/01_forest_day_sky_640x360_5b1fbdee.png',
+      farUrl: '/assets/aistudio/02_forest_day_far_640x360_c75957cc.png',
+      midUrl: '/assets/aistudio/03_forest_day_mid_640x360_0f7be0c1.png',
+      celestialMask: { cx: 118, cy: 68, radius: 33 },
+      glowCoreRgb: [255, 246, 200],
+      glowOuterRgb: [253, 224, 130],
+      glowIntensity: 0.72,
+    },
+    twilight: {
+      skyUrl: '/assets/aistudio/01_forest_twilight_sky_640x360_4012a2bf.png',
+      farUrl: '/assets/aistudio/02_forest_twilight_far_640x360_c53f74f9.png',
+      midUrl: '/assets/aistudio/03_forest_twilight_mid_640x360_f4f57db3.png',
+      celestialMask: { cx: 118, cy: 66, radius: 31 },
+      glowCoreRgb: [236, 238, 255],
+      glowOuterRgb: [148, 163, 232],
+      glowIntensity: 0.46,
+    },
+  },
+  desert: {
+    day: {
+      skyUrl: '/assets/aistudio/01_desert_day_sky_640x360_cc50496c.png',
+      farUrl: '/assets/aistudio/02_desert_day_far_640x360_d4cc890c.png',
+      midUrl: '/assets/aistudio/03_desert_day_mid_640x360_9d4272c0.png',
+      celestialMask: { cx: 320, cy: 74, radius: 39 },
+      glowCoreRgb: [255, 244, 198],
+      glowOuterRgb: [251, 178, 92],
+      glowIntensity: 0.85,
+    },
+    twilight: {
+      skyUrl: '/assets/aistudio/01_desert_twilight_sky_640x360_d657a067.png',
+      farUrl: '/assets/aistudio/02_desert_twilight_far_640x360_340774da.png',
+      midUrl: '/assets/aistudio/03_desert_twilight_mid_640x360_f8edfd49.png',
+      celestialMask: { cx: 320, cy: 78, radius: 33 },
+      glowCoreRgb: [252, 224, 178],
+      glowOuterRgb: [204, 108, 120],
+      glowIntensity: 0.48,
+    },
+  },
+  snow: {
+    day: {
+      skyUrl: '/assets/aistudio/01_snow_day_sky_640x360_854e2147.png',
+      farUrl: '/assets/aistudio/02_snow_day_far_640x360_527a3282.png',
+      midUrl: '/assets/aistudio/03_snow_day_mid_640x360_71925acc.png',
+      celestialMask: { cx: 500, cy: 66, radius: 32 },
+      glowCoreRgb: [255, 255, 255],
+      glowOuterRgb: [186, 230, 253],
+      glowIntensity: 0.78,
+    },
+    twilight: {
+      skyUrl: '/assets/aistudio/01_snow_twilight_sky_640x360_cb2ce7f6.png',
+      farUrl: '/assets/aistudio/02_snow_twilight_far_640x360_dce22104.png',
+      midUrl: '/assets/aistudio/03_snow_twilight_mid_640x360_739cf5b4.png',
+      celestialMask: {
+        cx: 500,
+        cy: 66,
+        radius: 30,
+        preserveAuroraColors: SNOW_AURORA_COLORS,
+      },
+      glowCoreRgb: [232, 246, 255],
+      glowOuterRgb: [94, 212, 236],
+      glowIntensity: 0.52,
+    },
+  },
+};
+
+const PARALLAX_BIOME_KEYS: ParallaxBiomeKey[] = ['grasslands', 'forest', 'desert', 'snow'];
+
+/**
+ * Generates seamless 640x360 2px-stepped pixel-art parallax layers for Sunlit Grasslands
+ * (Layer 01 Sky + Clouds + Sun/Moon, Layer 02 Distant Treeless Highland Hills, Layer 03 Rolling Wildflower Meadow Hills)
+ * matching the exact pixel cadence and color discipline of the Forest, Desert, and Snow parallax sets.
+ */
+function generateGrasslandsParallaxCanvas(key: string): HTMLCanvasElement {
+  const W = 640;
+  const H = 360;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
+
+  const isDay = key.includes('_day_');
+
+  const drawSteppedCloud = (
+    cx: number,
+    cy: number,
+    halfW: number,
+    peakH: number,
+    topCol: string,
+    midCol: string,
+    shadeCol: string
+  ) => {
+    for (let dx = -halfW; dx <= halfW; dx += 2) {
+      const nx = dx / halfW;
+      const lobeA = Math.sqrt(Math.max(0, 1 - nx * nx));
+      const lobeB = Math.sqrt(Math.max(0, 1 - Math.pow((dx - halfW * 0.35) / (halfW * 0.5), 2))) * 0.72;
+      const lobeC = Math.sqrt(Math.max(0, 1 - Math.pow((dx + halfW * 0.42) / (halfW * 0.44), 2))) * 0.65;
+      const hPx = Math.max(2, Math.round(Math.max(lobeA, lobeB, lobeC) * peakH) & ~1);
+      const wrapX = ((cx + dx) % W + W) % W;
+
+      ctx.fillStyle = shadeCol;
+      ctx.fillRect(wrapX, cy - 4, 2, 4);
+      if (hPx > 4) {
+        ctx.fillStyle = midCol;
+        ctx.fillRect(wrapX, cy - hPx + 4, 2, Math.max(2, hPx - 8));
+        ctx.fillStyle = topCol;
+        ctx.fillRect(wrapX, cy - hPx, 2, 4);
+      }
+    }
+  };
+
+  // LAYER 01: Clean Stepped Sky Bands + Flat-Bottomed Cumulus Clouds + Sun / Crescent Moon
+  if (key.endsWith('_sky')) {
+    const bands = isDay
+      ? [
+          { yEnd: 74, col: '#2D88CF' },
+          { yEnd: 148, col: '#43A0E0' },
+          { yEnd: 222, col: '#63B8ED' },
+          { yEnd: 292, col: '#8CD1F6' },
+          { yEnd: 360, col: '#BBE6FC' },
+        ]
+      : [
+          { yEnd: 76, col: '#111A36' },
+          { yEnd: 152, col: '#1C2B54' },
+          { yEnd: 226, col: '#2C4073' },
+          { yEnd: 294, col: '#415991' },
+          { yEnd: 360, col: '#5F73A6' },
+        ];
+
+    let yStart = 0;
+    for (const band of bands) {
+      ctx.fillStyle = band.col;
+      ctx.fillRect(0, yStart, W, band.yEnd - yStart);
+      yStart = band.yEnd;
+    }
+
+    if (!isDay) {
+      // Crisp 2px pixel stars in upper twilight bands
+      for (let i = 0; i < 64; i++) {
+        const sx = ((i * 197 + 43) % 318) * 2;
+        const sy = ((i * 89 + 17) % 105) * 2;
+        if (Math.hypot(sx - 210, sy - 70) < 42) continue;
+        ctx.fillStyle = i % 3 === 0 ? '#F0F6FF' : '#93B4E8';
+        ctx.fillRect(sx, sy, 2, 2);
+      }
+    }
+
+    // Seamless horizontal clouds wrapped cleanly across width 640
+    const cloudSpecs = isDay
+      ? [
+          { cx: 88, cy: 132, hw: 56, ph: 24, t: '#FFFFFF', m: '#ECF6FF', s: '#CEE6FA' },
+          { cx: 342, cy: 108, hw: 48, ph: 20, t: '#FFFFFF', m: '#ECF6FF', s: '#CEE6FA' },
+          { cx: 518, cy: 148, hw: 64, ph: 26, t: '#FFFFFF', m: '#ECF6FF', s: '#CEE6FA' },
+          { cx: 214, cy: 186, hw: 44, ph: 18, t: '#F5FBFF', m: '#E2F1FD', s: '#C6E2F9' },
+        ]
+      : [
+          { cx: 92, cy: 138, hw: 54, ph: 20, t: '#4D659E', m: '#3D5285', s: '#2C3D69' },
+          { cx: 356, cy: 112, hw: 46, ph: 18, t: '#465C91', m: '#384B7A', s: '#283861' },
+          { cx: 526, cy: 152, hw: 60, ph: 22, t: '#546CA6', m: '#42588C', s: '#314370' },
+        ];
+    for (const c of cloudSpecs) {
+      drawSteppedCloud(c.cx, c.cy, c.hw, c.ph, c.t, c.m, c.s);
+    }
+
+    // Crisp 2px-stepped Sun (Day) or Crescent Moon (Twilight) at (210, 70) for extraction
+    const celCx = 210;
+    const celCy = 70;
+    if (isDay) {
+      for (let py = celCy - 30; py <= celCy + 30; py += 2) {
+        for (let px = celCx - 30; px <= celCx + 30; px += 2) {
+          const d = Math.hypot(px - celCx, py - celCy);
+          if (d <= 28) {
+            ctx.fillStyle = d <= 16 ? '#FFFBE0' : d <= 22 ? '#FDE047' : '#FBBF24';
+            ctx.fillRect(px, py, 2, 2);
+          }
+        }
+      }
+    } else {
+      for (let py = celCy - 26; py <= celCy + 26; py += 2) {
+        for (let px = celCx - 26; px <= celCx + 26; px += 2) {
+          const d = Math.hypot(px - celCx, py - celCy);
+          const sd = Math.hypot(px - (celCx + 7), py - (celCy - 4));
+          if (d <= 22) {
+            if (d <= 17 && sd > 15) {
+              ctx.fillStyle = '#F0F6FF';
+            } else if (d <= 17) {
+              ctx.fillStyle = '#182447';
+            } else {
+              ctx.fillStyle = '#253966';
+            }
+            ctx.fillRect(px, py, 2, 2);
+          }
+        }
+      }
+    }
+    return canvas;
+  }
+
+  // LAYER 02: Distant Treeless Emerald-Teal Rolling Hills & Soft Highland Ridges
+  if (key.endsWith('_far')) {
+    const k1 = (Math.PI * 2) / W;
+    const ridgeHighlight = isDay ? '#6FB59B' : '#3C5B78';
+    const ridgeUpper = isDay ? '#51967D' : '#2C4661';
+    const ridgeLower = isDay ? '#3D7A66' : '#1F344B';
+    const hillHighlight = isDay ? '#478C72' : '#284058';
+    const hillBody = isDay ? '#346E5A' : '#1B2E43';
+    const hillDeep = isDay ? '#27594A' : '#142336';
+
+    for (let px = 0; px < W; px += 2) {
+      // Back distant ridge silhouette (periodic across 640px so horizontally seamless)
+      const backY =
+        Math.round(
+          (204 +
+            Math.sin(px * k1 * 2 + 0.5) * 14 +
+            Math.sin(px * k1 * 3 + 1.9) * 8 +
+            Math.cos(px * k1 * 5) * 3) /
+            2
+        ) * 2;
+      ctx.fillStyle = ridgeHighlight;
+      ctx.fillRect(px, backY, 2, 4);
+      ctx.fillStyle = ridgeUpper;
+      ctx.fillRect(px, backY + 4, 2, 28);
+      ctx.fillStyle = ridgeLower;
+      ctx.fillRect(px, backY + 32, 2, H - (backY + 32));
+
+      // Slightly closer sweeping highland slope
+      const frontY =
+        Math.round(
+          (224 +
+            Math.sin(px * k1 * 2 + 2.7) * 11 +
+            Math.cos(px * k1 * 4 + 0.8) * 6) /
+            2
+        ) * 2;
+      ctx.fillStyle = hillHighlight;
+      ctx.fillRect(px, frontY, 2, 4);
+      ctx.fillStyle = hillBody;
+      ctx.fillRect(px, frontY + 4, 2, 34);
+      ctx.fillStyle = hillDeep;
+      ctx.fillRect(px, frontY + 38, 2, H - (frontY + 38));
+    }
+    return canvas;
+  }
+
+  // LAYER 03: Closest Treeless Rolling Meadow Hills Dotted with Crisp Pixel Wildflowers
+  const k1 = (Math.PI * 2) / W;
+  const turfRim = isDay ? '#4ADE80' : '#3C8566';
+  const meadowTop = isDay ? '#22C55E' : '#2A634E';
+  const meadowMid = isDay ? '#16A34A' : '#1E4A3D';
+  const meadowLow = isDay ? '#15803D' : '#15362F';
+  const meadowBase = isDay ? '#14532D' : '#0E2421';
+  const flowerColors = isDay
+    ? ['#F43F5E', '#FACC15', '#60A5FA', '#C084FC', '#FFFBEB']
+    : ['#9F1239', '#CA8A04', '#3B82F6', '#7E22CE', '#CBD5E1'];
+
+  for (let px = 0; px < W; px += 2) {
+    const hillY =
+      Math.round(
+        (252 +
+          Math.sin(px * k1 * 2 + 1.1) * 14 +
+          Math.cos(px * k1 * 3 + 2.2) * 8 +
+          Math.sin(px * k1 * 6) * 2) /
+          2
+      ) * 2;
+
+    ctx.fillStyle = turfRim;
+    ctx.fillRect(px, hillY, 2, 4);
+    ctx.fillStyle = meadowTop;
+    ctx.fillRect(px, hillY + 4, 2, 16);
+    ctx.fillStyle = meadowMid;
+    ctx.fillRect(px, hillY + 20, 2, 26);
+    ctx.fillStyle = meadowLow;
+    ctx.fillRect(px, hillY + 46, 2, 32);
+    ctx.fillStyle = meadowBase;
+    ctx.fillRect(px, hillY + 78, 2, H - (hillY + 78));
+
+    // Secondary foreground grassy swell
+    const foreY =
+      Math.round(
+        (282 +
+          Math.sin(px * k1 * 3 + 0.2) * 10 +
+          Math.cos(px * k1 * 5 + 1.4) * 4) /
+          2
+      ) * 2;
+    ctx.fillStyle = meadowTop;
+    ctx.fillRect(px, foreY, 2, 2);
+    ctx.fillStyle = meadowMid;
+    ctx.fillRect(px, foreY + 2, 2, 18);
+    ctx.fillStyle = meadowLow;
+    ctx.fillRect(px, foreY + 20, 2, 26);
+    ctx.fillStyle = meadowBase;
+    ctx.fillRect(px, foreY + 46, 2, H - (foreY + 46));
+
+    // Crisp 2px pixel wildflowers scattered across sunlit meadow crests & slopes (no trees!)
+    const h1 = ((px * 73 + 19) * 2654435761) >>> 0;
+    if (h1 % 11 === 0) {
+      const fy = hillY + 6 + ((h1 >>> 4) % 14) * 2;
+      ctx.fillStyle = flowerColors[(h1 >>> 8) % flowerColors.length];
+      ctx.fillRect(px, fy, 2, 2);
+    }
+    if (h1 % 13 === 0) {
+      const fy2 = foreY + 4 + ((h1 >>> 6) % 10) * 2;
+      ctx.fillStyle = flowerColors[(h1 >>> 10) % flowerColors.length];
+      ctx.fillRect(px, fy2, 2, 2);
+    }
+  }
+  return canvas;
+}
+
+interface ProcessedSkyBundle {
+  cleanSkyCanvas: HTMLCanvasElement;
+  celestialCanvas: HTMLCanvasElement;
+  auroraVeilCanvas: HTMLCanvasElement | null;
+  topBandCss: string;
+  bottomBandCss: string;
+}
+
+interface ProcessedLayerImage {
+  image: HTMLImageElement | HTMLCanvasElement;
+  bottomFillCss: string;
+}
+
+function rgbToHexKey(r: number, g: number, b: number): number {
+  return (r << 16) | (g << 8) | b;
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Extracts the pixel-art Sun or Moon from a 01_*_sky image into a standalone transparent sprite,
+ * inpaints the vacated sky region seamlessly with each scanline's horizontal sky-band color,
+ * and separates Snow Twilight's aurora curtains into an optional foreground sky veil so the
+ * moving Moon can glide naturally behind the aurora.
+ */
+function processSkyImage(
+  img: HTMLImageElement | HTMLCanvasElement,
+  spec: BiomeTimeAssetSpec
+): ProcessedSkyBundle {
+  const w = ('naturalWidth' in img ? img.naturalWidth : img.width) || 640;
+  const h = ('naturalHeight' in img ? img.naturalHeight : img.height) || 360;
+
+  const cleanSkyCanvas = document.createElement('canvas');
+  cleanSkyCanvas.width = w;
+  cleanSkyCanvas.height = h;
+  const skyCtx = cleanSkyCanvas.getContext('2d')!;
+  skyCtx.imageSmoothingEnabled = false;
+  skyCtx.drawImage(img, 0, 0, w, h);
+
+  const imgData = skyCtx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+
+  // Sample each scanline's dominant sky-band color outside the celestial cutout
+  const { cx, cy, radius, preserveAuroraColors } = spec.celestialMask;
+  const auroraSet = preserveAuroraColors ? new Set(preserveAuroraColors) : null;
+  const bandR = new Uint8Array(h);
+  const bandG = new Uint8Array(h);
+  const bandB = new Uint8Array(h);
+
+  for (let y = 0; y < h; y++) {
+    const counts = new Map<number, number>();
+    let bestKey = 0;
+    let bestCount = -1;
+    const rowOff = y * w * 4;
+    for (let x = 0; x < w; x += 3) {
+      if (Math.abs(x - cx) <= radius + 4 && Math.abs(y - cy) <= radius + 4) {
+        continue;
+      }
+      const i = rowOff + x * 4;
+      const key = rgbToHexKey(data[i], data[i + 1], data[i + 2]);
+      if (auroraSet && auroraSet.has(key)) continue;
+      const next = (counts.get(key) || 0) + 1;
+      counts.set(key, next);
+      if (next > bestCount) {
+        bestCount = next;
+        bestKey = key;
+      }
+    }
+    bandR[y] = (bestKey >> 16) & 255;
+    bandG[y] = (bestKey >> 8) & 255;
+    bandB[y] = bestKey & 255;
+  }
+
+  // Extract celestial sprite into tight square canvas centered on (cx, cy)
+  const spriteSize = radius * 2 + 4;
+  const celestialCanvas = document.createElement('canvas');
+  celestialCanvas.width = spriteSize;
+  celestialCanvas.height = spriteSize;
+  const celCtx = celestialCanvas.getContext('2d')!;
+  const celImg = celCtx.createImageData(spriteSize, spriteSize);
+  const celData = celImg.data;
+  const half = Math.floor(spriteSize / 2);
+  const rSq = radius * radius;
+
+  const minY = Math.max(0, cy - radius);
+  const maxY = Math.min(h - 1, cy + radius);
+  const minX = Math.max(0, cx - radius);
+  const maxX = Math.min(w - 1, cx + radius);
+
+  for (let y = minY; y <= maxY; y++) {
+    const dy = y - cy;
+    const br = bandR[y];
+    const bg = bandG[y];
+    const bb = bandB[y];
+    for (let x = minX; x <= maxX; x++) {
+      const dx = x - cx;
+      if (dx * dx + dy * dy > rSq) continue;
+
+      const idx = (y * w + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const key = rgbToHexKey(r, g, b);
+
+      // Keep aurora curtain intact in sky canvas and exclude it from moon sprite
+      if (auroraSet && auroraSet.has(key)) {
+        continue;
+      }
+
+      const diff = Math.abs(r - br) + Math.abs(g - bg) + Math.abs(b - bb);
+      if (diff > 10) {
+        // Copy pixel into extracted celestial sprite
+        const sx = dx + half;
+        const sy = dy + half;
+        if (sx >= 0 && sx < spriteSize && sy >= 0 && sy < spriteSize) {
+          const ci = (sy * spriteSize + sx) * 4;
+          celData[ci] = r;
+          celData[ci + 1] = g;
+          celData[ci + 2] = b;
+          celData[ci + 3] = 255;
+        }
+        // Inpaint the vacated sky pixel cleanly with this scanline's sky band color
+        data[idx] = br;
+        data[idx + 1] = bg;
+        data[idx + 2] = bb;
+      }
+    }
+  }
+
+  // If Snow Twilight had the aurora crossing over part of the moon, synthesize a clean,
+  // unoccluded pixel-art crescent moon matching Snow Twilight's exact halo/crescent palette
+  // so the independently moving moon is whole even when clear of the aurora.
+  if (auroraSet) {
+    const mCtx = celCtx;
+    mCtx.clearRect(0, 0, spriteSize, spriteSize);
+    const mCx = half;
+    const mCy = half;
+    // Pixel-art stepped disc at 2px native pixel pitch matching 640x360 artwork
+    const outerR = 23;
+    const innerR = 17;
+    const shadowOx = 7;
+    const shadowOy = -4;
+    const shadowR = 15;
+    for (let py = 0; py < spriteSize; py += 2) {
+      for (let px = 0; px < spriteSize; px += 2) {
+        const dx = px + 1 - mCx;
+        const dy = py + 1 - mCy;
+        const dist = Math.hypot(dx, dy);
+        if (dist <= outerR) {
+          const sDist = Math.hypot(dx - shadowOx, dy - shadowOy);
+          if (dist <= innerR && sDist > shadowR) {
+            mCtx.fillStyle = '#f0f6ff';
+            mCtx.fillRect(px, py, 2, 2);
+          } else if (dist <= innerR) {
+            mCtx.fillStyle = '#182447';
+            mCtx.fillRect(px, py, 2, 2);
+          } else {
+            mCtx.fillStyle = '#253966';
+            mCtx.fillRect(px, py, 2, 2);
+          }
+        }
+      }
+    }
+  } else {
+    celCtx.putImageData(celImg, 0, 0);
+  }
+
+  // Optional aurora veil extraction so moving moon passes naturally behind the northern lights
+  let auroraVeilCanvas: HTMLCanvasElement | null = null;
+  if (auroraSet) {
+    auroraVeilCanvas = document.createElement('canvas');
+    auroraVeilCanvas.width = w;
+    auroraVeilCanvas.height = h;
+    const aCtx = auroraVeilCanvas.getContext('2d')!;
+    const aImg = aCtx.createImageData(w, h);
+    const aData = aImg.data;
+    for (let y = 0; y < Math.min(h, 150); y++) {
+      const br = bandR[y];
+      const bg = bandG[y];
+      const bb = bandB[y];
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const key = rgbToHexKey(data[idx], data[idx + 1], data[idx + 2]);
+        if (auroraSet.has(key)) {
+          aData[idx] = data[idx];
+          aData[idx + 1] = data[idx + 1];
+          aData[idx + 2] = data[idx + 2];
+          aData[idx + 3] = 235;
+          // Restore clean sky behind aurora on layer 01 so aurora renders once above the moon
+          data[idx] = br;
+          data[idx + 1] = bg;
+          data[idx + 2] = bb;
+        }
+      }
+    }
+    aCtx.putImageData(aImg, 0, 0);
+  }
+
+  skyCtx.putImageData(imgData, 0, 0);
+
+  const topBandCss = `rgb(${bandR[2]}, ${bandG[2]}, ${bandB[2]})`;
+  const bottomBandCss = `rgb(${bandR[h - 2]}, ${bandG[h - 2]}, ${bandB[h - 2]})`;
+
+  return {
+    cleanSkyCanvas,
+    celestialCanvas,
+    auroraVeilCanvas,
+    topBandCss,
+    bottomBandCss,
+  };
+}
+
+function sampleLayerBottomColor(img: HTMLImageElement | HTMLCanvasElement): string {
+  const w = ('naturalWidth' in img ? img.naturalWidth : img.width) || 640;
+  const h = ('naturalHeight' in img ? img.naturalHeight : img.height) || 360;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = 4;
+  const ctx = c.getContext('2d');
+  if (!ctx) return 'rgba(0,0,0,0)';
+  ctx.drawImage(img, 0, h - 4, w, 4, 0, 0, w, 4);
+  const d = ctx.getImageData(0, 2, w, 1).data;
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+  for (let x = 0; x < w; x += 4) {
+    const i = x * 4;
+    if (d[i + 3] > 200) {
+      rSum += d[i];
+      gSum += d[i + 1];
+      bSum += d[i + 2];
+      count++;
+    }
+  }
+  if (count === 0) return 'rgba(0,0,0,0)';
+  return `rgb(${Math.round(rSum / count)}, ${Math.round(gSum / count)}, ${Math.round(
+    bSum / count
+  )})`;
+}
+
+export function mapBiomeIdToParallaxKey(biome: BiomeId): ParallaxBiomeKey | null {
+  if (biome === 'grasslands') return 'grasslands';
+  if (biome === 'verdant_frontier') return 'forest';
+  if (biome === 'scorched_dunes') return 'desert';
+  if (biome === 'frostpeak_tundra') return 'snow';
+  return null;
+}
+
+export interface ParallaxRenderParams {
+  ctx: CanvasRenderingContext2D;
+  canvasWidth: number;
+  canvasHeight: number;
+  cameraX: number;
+  cameraY: number;
+  worldTime: number;
+  sunBrightness: number;
+  activeBiome: BiomeId;
+  localSurfaceTileY: number;
+  dtMs: number;
+}
+
+class ParallaxBackgroundEngine {
+  private skyCache = new Map<string, ProcessedSkyBundle>();
+  private layerCache = new Map<string, ProcessedLayerImage>();
+  private loadingUrls = new Set<string>();
+  private failedUrls = new Set<string>();
+  private pendingUrlPromises = new Map<string, Promise<void>>();
+  private allLoadedPromise: Promise<void> | null = null;
+  private preloaded = false;
+
+  // Smooth transition state
+  private biomeWeights: Record<ParallaxBiomeKey, number> = {
+    grasslands: 1,
+    forest: 0,
+    desert: 0,
+    snow: 0,
+  };
+  private lastOverworldBiome: ParallaxBiomeKey = 'grasslands';
+  private smoothedSurfaceTileY: number | null = null;
+
+  public getLoadProgress(): { loaded: number; total: number; ready: boolean } {
+    const total = PARALLAX_BIOME_KEYS.length * 2 * 3; // 4 biomes * 2 periods * 3 layers = 24
+    const loaded = this.skyCache.size + this.layerCache.size + this.failedUrls.size;
+    return {
+      loaded: Math.min(total, loaded),
+      total,
+      ready: loaded >= total,
+    };
+  }
+
+  public preloadAll() {
+    void this.ensureAllLoaded();
+  }
+
+  /**
+   * Downloads, decodes, and processes all 18 biome/time parallax assets (including
+   * pixel-art Sun/Moon extraction, sky inpainting, aurora veil separation, and horizon fills).
+   * Always settles cleanly even if an individual asset fails, preventing loading deadlocks.
+   */
+  public ensureAllLoaded(): Promise<void> {
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
+      return Promise.resolve();
+    }
+    if (this.allLoadedPromise) {
+      return this.allLoadedPromise;
+    }
+    this.preloaded = true;
+    const tasks: Promise<void>[] = [];
+    for (const biome of PARALLAX_BIOME_KEYS) {
+      const spec = PARALLAX_ASSET_SPECS[biome];
+      for (const period of ['day', 'twilight'] as const) {
+        const entry = spec[period];
+        tasks.push(this.requestSky(entry));
+        tasks.push(this.requestLayer(entry.farUrl));
+        tasks.push(this.requestLayer(entry.midUrl));
+      }
+    }
+    this.allLoadedPromise = Promise.all(tasks).then(() => undefined);
+    return this.allLoadedPromise;
+  }
+
+  private requestSky(spec: BiomeTimeAssetSpec): Promise<void> {
+    const url = spec.skyUrl;
+    if (this.skyCache.has(url) || this.failedUrls.has(url)) {
+      return Promise.resolve();
+    }
+    if (url.startsWith('procedural:')) {
+      const canvas = generateGrasslandsParallaxCanvas(url);
+      this.skyCache.set(url, processSkyImage(canvas, spec));
+      return Promise.resolve();
+    }
+    const existing = this.pendingUrlPromises.get(url);
+    if (existing) return existing;
+
+    this.loadingUrls.add(url);
+    const p = new Promise<void>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        this.skyCache.set(url, processSkyImage(img, spec));
+        resolve();
+      };
+      img.onerror = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        this.failedUrls.add(url);
+        resolve();
+      };
+      img.src = url;
+    });
+    this.pendingUrlPromises.set(url, p);
+    return p;
+  }
+
+  private requestLayer(url: string): Promise<void> {
+    if (this.layerCache.has(url) || this.failedUrls.has(url)) {
+      return Promise.resolve();
+    }
+    if (url.startsWith('procedural:')) {
+      const canvas = generateGrasslandsParallaxCanvas(url);
+      this.layerCache.set(url, {
+        image: canvas,
+        bottomFillCss: sampleLayerBottomColor(canvas),
+      });
+      return Promise.resolve();
+    }
+    const existing = this.pendingUrlPromises.get(url);
+    if (existing) return existing;
+
+    this.loadingUrls.add(url);
+    const p = new Promise<void>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        this.layerCache.set(url, {
+          image: img,
+          bottomFillCss: sampleLayerBottomColor(img),
+        });
+        resolve();
+      };
+      img.onerror = () => {
+        this.loadingUrls.delete(url);
+        this.pendingUrlPromises.delete(url);
+        this.failedUrls.add(url);
+        resolve();
+      };
+      img.src = url;
+    });
+    this.pendingUrlPromises.set(url, p);
+    return p;
+  }
+
+  public resetTransitionState(initialBiome: BiomeId, surfaceTileY: number) {
+    const mapped = mapBiomeIdToParallaxKey(initialBiome) ?? 'grasslands';
+    this.lastOverworldBiome = mapped;
+    this.biomeWeights = {
+      grasslands: mapped === 'grasslands' ? 1 : 0,
+      forest: mapped === 'forest' ? 1 : 0,
+      desert: mapped === 'desert' ? 1 : 0,
+      snow: mapped === 'snow' ? 1 : 0,
+    };
+    this.smoothedSurfaceTileY = surfaceTileY;
+  }
+
+  private drawTiledLayer(
+    ctx: CanvasRenderingContext2D,
+    source: HTMLImageElement | HTMLCanvasElement,
+    cw: number,
+    ch: number,
+    tileW: number,
+    tileH: number,
+    cameraX: number,
+    speedX: number,
+    drawY: number,
+    alpha: number,
+    topExtensionCss?: string,
+    bottomExtensionCss?: string
+  ) {
+    if (alpha <= 0.004) return;
+    ctx.save();
+    ctx.globalAlpha = clamp01(alpha);
+    ctx.imageSmoothingEnabled = false;
+
+    const rawShift = cameraX * speedX;
+    const modShift = ((rawShift % tileW) + tileW) % tileW;
+    let x = -Math.floor(modShift);
+
+    // Seamless sky top extension when camera climbs very high
+    if (topExtensionCss && drawY > 0) {
+      ctx.fillStyle = topExtensionCss;
+      ctx.fillRect(0, 0, cw, Math.ceil(drawY) + 1);
+    }
+
+    while (x < cw) {
+      ctx.drawImage(source, x, drawY, tileW, tileH);
+      x += tileW;
+    }
+
+    // Seamless ground/horizon bottom extension if scrolled slightly above canvas bottom
+    if (bottomExtensionCss && drawY + tileH < ch) {
+      ctx.fillStyle = bottomExtensionCss;
+      ctx.fillRect(0, Math.floor(drawY + tileH) - 1, cw, ch - (drawY + tileH) + 2);
+    }
+
+    ctx.restore();
+  }
+
+  private drawCelestialBody(
+    ctx: CanvasRenderingContext2D,
+    sprite: HTMLCanvasElement,
+    cx: number,
+    cy: number,
+    scale: number,
+    alpha: number,
+    coreRgb: [number, number, number],
+    outerRgb: [number, number, number],
+    glowIntensity: number,
+    horizonWarmth: number
+  ) {
+    if (alpha <= 0.004) return;
+    const drawW = Math.round(sprite.width * scale);
+    const drawH = Math.round(sprite.height * scale);
+
+    // 1. Multi-stage atmospheric radial light emission behind and around the celestial disc
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+
+    // Blend slightly warmer amber near sunrise/sunset for daytime sun
+    const outerR = Math.round(outerRgb[0] + (255 - outerRgb[0]) * horizonWarmth * 0.35);
+    const outerG = Math.round(outerRgb[1] + (165 - outerRgb[1]) * horizonWarmth * 0.35);
+    const outerB = Math.round(outerRgb[2] * (1 - horizonWarmth * 0.45));
+
+    const outerRadius = drawW * (2.6 + horizonWarmth * 0.65);
+    const outerGrad = ctx.createRadialGradient(cx, cy, drawW * 0.12, cx, cy, outerRadius);
+    outerGrad.addColorStop(
+      0,
+      `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * glowIntensity * 0.55).toFixed(3)})`
+    );
+    outerGrad.addColorStop(
+      0.32,
+      `rgba(${outerR}, ${outerG}, ${outerB}, ${(alpha * glowIntensity * 0.28).toFixed(3)})`
+    );
+    outerGrad.addColorStop(
+      0.7,
+      `rgba(${outerR}, ${outerG}, ${outerB}, ${(alpha * glowIntensity * 0.09).toFixed(3)})`
+    );
+    outerGrad.addColorStop(1, `rgba(${outerR}, ${outerG}, ${outerB}, 0)`);
+
+    ctx.fillStyle = outerGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tight crisp luminous corona hugging the pixel-art sun/moon disc
+    const coronaRadius = drawW * 0.92;
+    const coronaGrad = ctx.createRadialGradient(cx, cy, drawW * 0.16, cx, cy, coronaRadius);
+    coronaGrad.addColorStop(
+      0,
+      `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * glowIntensity * 0.62).toFixed(3)})`
+    );
+    coronaGrad.addColorStop(
+      0.55,
+      `rgba(${outerR}, ${outerG}, ${outerB}, ${(alpha * glowIntensity * 0.22).toFixed(3)})`
+    );
+    coronaGrad.addColorStop(1, `rgba(${outerR}, ${outerG}, ${outerB}, 0)`);
+
+    ctx.fillStyle = coronaGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, coronaRadius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 2. Crisp nearest-neighbor extracted pixel-art Sun / Crescent Moon sprite
+    ctx.save();
+    ctx.globalAlpha = clamp01(alpha);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(
+      sprite,
+      Math.round(cx - drawW * 0.5),
+      Math.round(cy - drawH * 0.5),
+      drawW,
+      drawH
+    );
+    ctx.restore();
+  }
+
+  public render(params: ParallaxRenderParams) {
+    this.preloadAll();
+
+    const {
+      ctx,
+      canvasWidth: cw,
+      canvasHeight: ch,
+      cameraX,
+      cameraY,
+      worldTime,
+      activeBiome,
+      localSurfaceTileY,
+      dtMs,
+    } = params;
+
+    // 1. Update smoothed overworld biome blend vector (Forest / Desert / Snow)
+    const overworldTarget = mapBiomeIdToParallaxKey(activeBiome);
+    if (overworldTarget) {
+      this.lastOverworldBiome = overworldTarget;
+    }
+    const targetBiome = this.lastOverworldBiome;
+    const biomeRate = Math.min(1, 1 - Math.exp(-Math.max(1, dtMs) * 0.0032));
+    let weightSum = 0;
+    for (const key of PARALLAX_BIOME_KEYS) {
+      const target = key === targetBiome ? 1 : 0;
+      this.biomeWeights[key] += (target - this.biomeWeights[key]) * biomeRate;
+      if (this.biomeWeights[key] < 0.002) this.biomeWeights[key] = 0;
+      weightSum += this.biomeWeights[key];
+    }
+    if (weightSum > 0) {
+      for (const key of PARALLAX_BIOME_KEYS) {
+        this.biomeWeights[key] /= weightSum;
+      }
+    }
+
+    // 2. Smooth local surface horizon elevation so hills don't jitter vertical parallax
+    if (this.smoothedSurfaceTileY === null) {
+      this.smoothedSurfaceTileY = localSurfaceTileY;
+    } else {
+      const surfRate = Math.min(1, 1 - Math.exp(-Math.max(1, dtMs) * 0.005));
+      this.smoothedSurfaceTileY +=
+        (localSurfaceTileY - this.smoothedSurfaceTileY) * surfRate;
+    }
+
+    const surfaceAnchorYpx = this.smoothedSurfaceTileY * TILE_SIZE;
+    const depthPx = cameraY - surfaceAnchorYpx;
+    const depthTiles = depthPx / TILE_SIZE;
+
+    // Underground smooth fade-out (100% visible at/above surface -> 0% deep in caves)
+    const undergroundFade = 1 - smoothstep(2.5, 16.0, depthTiles);
+    if (undergroundFade <= 0.003) {
+      return;
+    }
+
+    // 3. Continuous Day <-> Twilight/Night cross-fade derived from solar elevation
+    // worldTime: 0.0 = dawn, 0.25 = noon, 0.50 = dusk, 0.75 = midnight
+    const solarSin = Math.sin(worldTime * Math.PI * 2);
+    const twilightMix = 1 - smoothstep(-0.24, 0.30, solarSin);
+    const dayMix = 1 - twilightMix;
+
+    // 4. Scale 640x360 pixel-art to cover viewport height cleanly with horizontal tiling
+    const scale = Math.max(1, (ch * 1.06) / 360);
+    const tileW = Math.round(640 * scale);
+    const tileH = Math.round(360 * scale);
+    const baseDrawY = Math.round((ch - tileH) * 0.5);
+
+    // Vertical parallax offsets: layers scroll upward as camera descends underground
+    const skyY = Math.round(baseDrawY - depthPx * 0.10);
+    const celestialOffsetY = -depthPx * 0.12;
+    const farY = Math.round(baseDrawY - depthPx * 0.22);
+    const midY = Math.round(baseDrawY - depthPx * 0.36);
+
+    // Active biomes sorted largest weight first so lower-weight blends layer cleanly on top
+    const activeBiomes = PARALLAX_BIOME_KEYS.filter(
+      (k) => this.biomeWeights[k] > 0.005
+    ).sort((a, b) => this.biomeWeights[b] - this.biomeWeights[a]);
+
+    // =========================================================================
+    // PASS 1 — LAYER 01 (FARTHEST): CLEAN SKY (Clouds, Stars, Day↔Twilight)
+    // =========================================================================
+    for (const biome of activeBiomes) {
+      const bw = this.biomeWeights[biome] * undergroundFade;
+      const spec = PARALLAX_ASSET_SPECS[biome];
+      const daySky = this.skyCache.get(spec.day.skyUrl);
+      const nightSky = this.skyCache.get(spec.twilight.skyUrl);
+
+      if (daySky && dayMix > 0.004) {
+        this.drawTiledLayer(
+          ctx,
+          daySky.cleanSkyCanvas,
+          cw,
+          ch,
+          tileW,
+          tileH,
+          cameraX,
+          0.04,
+          skyY,
+          bw * dayMix,
+          daySky.topBandCss,
+          daySky.bottomBandCss
+        );
+      }
+      if (nightSky && twilightMix > 0.004) {
+        this.drawTiledLayer(
+          ctx,
+          nightSky.cleanSkyCanvas,
+          cw,
+          ch,
+          tileW,
+          tileH,
+          cameraX,
+          0.04,
+          skyY,
+          bw * twilightMix,
+          nightSky.topBandCss,
+          nightSky.bottomBandCss
+        );
+      }
+    }
+
+    // =========================================================================
+    // PASS 2 — SEPARATED TIME-DRIVEN PIXEL-ART SUN & MOON + LIGHT EMISSION
+    // Rendered behind Layer 02 so celestials naturally rise & set behind distant peaks!
+    // =========================================================================
+    // Sun arc: rises slightly before dawn (0.95 -> 0.0) and sets slightly after dusk (0.55)
+    const wrappedSunTime = worldTime > 0.85 ? worldTime - 1.0 : worldTime;
+    const sunProgress = (wrappedSunTime + 0.05) / 0.60;
+    const sunVisible = sunProgress > -0.05 && sunProgress < 1.05;
+    if (sunVisible) {
+      const sunElev = Math.sin(clamp01(sunProgress) * Math.PI);
+      const sunEdgeAlpha =
+        smoothstep(-0.02, 0.08, sunProgress) *
+        (1 - smoothstep(0.92, 1.02, sunProgress));
+      const sunAlpha = sunEdgeAlpha * undergroundFade * (0.25 + 0.75 * dayMix);
+      const sunX = cw * (0.08 + clamp01(sunProgress) * 0.84);
+      const sunY = ch * (0.58 - sunElev * 0.43) + celestialOffsetY;
+      const horizonWarmth = 1 - smoothstep(0.05, 0.48, sunElev);
+
+      for (const biome of activeBiomes) {
+        const bw = this.biomeWeights[biome];
+        const daySpec = PARALLAX_ASSET_SPECS[biome].day;
+        const daySky = this.skyCache.get(daySpec.skyUrl);
+        if (!daySky) continue;
+        this.drawCelestialBody(
+          ctx,
+          daySky.celestialCanvas,
+          sunX,
+          sunY,
+          scale * 0.92,
+          sunAlpha * bw,
+          daySpec.glowCoreRgb,
+          daySpec.glowOuterRgb,
+          daySpec.glowIntensity,
+          horizonWarmth
+        );
+      }
+    }
+
+    // Moon arc: rises near dusk (0.45) and sets just after dawn (1.05 -> 0.05)
+    const wrappedMoonTime = worldTime < 0.15 ? worldTime + 1.0 : worldTime;
+    const moonProgress = (wrappedMoonTime - 0.45) / 0.60;
+    const moonVisible = moonProgress > -0.05 && moonProgress < 1.05;
+    if (moonVisible) {
+      const moonElev = Math.sin(clamp01(moonProgress) * Math.PI);
+      const moonEdgeAlpha =
+        smoothstep(-0.02, 0.08, moonProgress) *
+        (1 - smoothstep(0.92, 1.02, moonProgress));
+      const moonAlpha = moonEdgeAlpha * undergroundFade * (0.20 + 0.80 * twilightMix);
+      const moonX = cw * (0.10 + clamp01(moonProgress) * 0.80);
+      const moonY = ch * (0.56 - moonElev * 0.40) + celestialOffsetY;
+
+      for (const biome of activeBiomes) {
+        const bw = this.biomeWeights[biome];
+        const nightSpec = PARALLAX_ASSET_SPECS[biome].twilight;
+        const nightSky = this.skyCache.get(nightSpec.skyUrl);
+        if (!nightSky) continue;
+        this.drawCelestialBody(
+          ctx,
+          nightSky.celestialCanvas,
+          moonX,
+          moonY,
+          scale * 0.92,
+          moonAlpha * bw,
+          nightSpec.glowCoreRgb,
+          nightSpec.glowOuterRgb,
+          nightSpec.glowIntensity,
+          0
+        );
+      }
+    }
+
+    // PASS 2B — Snow Twilight Aurora Veil gliding softly in front of the Moon
+    if (this.biomeWeights.snow > 0.005 && twilightMix > 0.005) {
+      const snowNightSky = this.skyCache.get(PARALLAX_ASSET_SPECS.snow.twilight.skyUrl);
+      if (snowNightSky?.auroraVeilCanvas) {
+        this.drawTiledLayer(
+          ctx,
+          snowNightSky.auroraVeilCanvas,
+          cw,
+          ch,
+          tileW,
+          tileH,
+          cameraX,
+          0.06,
+          skyY,
+          this.biomeWeights.snow * twilightMix * undergroundFade
+        );
+      }
+    }
+
+    // =========================================================================
+    // PASS 3 — LAYER 02 (MIDDLE DISTANCE): FAR MOUNTAINS / MESAS / SNOW PEAKS
+    // =========================================================================
+    for (const biome of activeBiomes) {
+      const bw = this.biomeWeights[biome] * undergroundFade;
+      const spec = PARALLAX_ASSET_SPECS[biome];
+      const dayFar = this.layerCache.get(spec.day.farUrl);
+      const nightFar = this.layerCache.get(spec.twilight.farUrl);
+
+      if (dayFar && dayMix > 0.004) {
+        this.drawTiledLayer(
+          ctx,
+          dayFar.image,
+          cw,
+          ch,
+          tileW,
+          tileH,
+          cameraX,
+          0.14,
+          farY,
+          bw * dayMix,
+          undefined,
+          dayFar.bottomFillCss
+        );
+      }
+      if (nightFar && twilightMix > 0.004) {
+        this.drawTiledLayer(
+          ctx,
+          nightFar.image,
+          cw,
+          ch,
+          tileW,
+          tileH,
+          cameraX,
+          0.14,
+          farY,
+          bw * twilightMix,
+          undefined,
+          nightFar.bottomFillCss
+        );
+      }
+    }
+
+    // =========================================================================
+    // PASS 4 — LAYER 03 (CLOSEST BACKDROP): ROLLING TREES / DUNES / SNOW PINES
+    // =========================================================================
+    for (const biome of activeBiomes) {
+      const bw = this.biomeWeights[biome] * undergroundFade;
+      const spec = PARALLAX_ASSET_SPECS[biome];
+      const dayMid = this.layerCache.get(spec.day.midUrl);
+      const nightMid = this.layerCache.get(spec.twilight.midUrl);
+
+      if (dayMid && dayMix > 0.004) {
+        this.drawTiledLayer(
+          ctx,
+          dayMid.image,
+          cw,
+          ch,
+          tileW,
+          tileH,
+          cameraX,
+          0.30,
+          midY,
+          bw * dayMix,
+          undefined,
+          dayMid.bottomFillCss
+        );
+      }
+      if (nightMid && twilightMix > 0.004) {
+        this.drawTiledLayer(
+          ctx,
+          nightMid.image,
+          cw,
+          ch,
+          tileW,
+          tileH,
+          cameraX,
+          0.30,
+          midY,
+          bw * twilightMix,
+          undefined,
+          nightMid.bottomFillCss
+        );
+      }
+    }
+  }
+}
+
+export const parallaxBackgroundEngine = new ParallaxBackgroundEngine();

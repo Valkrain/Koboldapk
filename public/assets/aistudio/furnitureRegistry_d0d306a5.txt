@@ -1,0 +1,718 @@
+import {
+  BlockId,
+  BlockMetadata,
+  CraftingRecipe,
+  FurniturePropKind,
+  ItemDefinition,
+  WoodSpecies,
+} from '../types/game';
+
+export type WoodStyleKey = 'oak' | 'birch' | 'ironwood';
+
+export type PropSpriteVariantKey =
+  | 'workbench'
+  | 'table'
+  | 'chair'
+  | 'bench'
+  | 'bed'
+  | 'bookshelf'
+  | 'chest'
+  | 'crate'
+  | 'barrel'
+  | 'door_closed'
+  | 'door_open'
+  | 'platform_center'
+  | 'platform_left'
+  | 'platform_right'
+  | 'platform_beam';
+
+export function woodSpeciesToKey(species: number): WoodStyleKey {
+  const s = species & 0x03;
+  if (s === 1) return 'birch';
+  if (s === 2) return 'ironwood';
+  return 'oak';
+}
+
+export function woodKeyToSpecies(key: WoodStyleKey): WoodSpecies {
+  if (key === 'birch') return 1;
+  if (key === 'ironwood') return 2;
+  return 0;
+}
+
+/**
+ * Exact paths to all 45 uploaded Oak, Birch, and Ironwood crafted furniture & platform PNG assets.
+ */
+export const FURNITURE_PROP_URLS: Record<
+  WoodStyleKey,
+  Record<PropSpriteVariantKey, string>
+> = {
+  oak: {
+    workbench: '/assets/aistudio/prop-oak-workbench_16x16_818b0fe7.png',
+    table: '/assets/aistudio/prop-oak-table_16x16_26f8319a.png',
+    chair: '/assets/aistudio/prop-oak-chair_16x16_c2c9152d.png',
+    bench: '/assets/aistudio/prop-oak-bench_16x16_ee35ca06.png',
+    bed: '/assets/aistudio/prop-oak-bed_16x16_6f24b283.png',
+    bookshelf: '/assets/aistudio/prop-oak-bookshelf_16x16_f0198aea.png',
+    chest: '/assets/aistudio/prop-oak-chest_16x16_a0bb53b8.png',
+    crate: '/assets/aistudio/prop-oak-crate_16x16_a5089e20.png',
+    barrel: '/assets/aistudio/prop-oak-barrel_16x16_08b2202e.png',
+    door_closed: '/assets/aistudio/prop-oak-door-closed_8x16_06bb1138.png',
+    door_open: '/assets/aistudio/prop-oak-door-open_16x16_ed314a95.png',
+    platform_center: '/assets/aistudio/prop-oak-platform-center_16x16_2cf16381.png',
+    platform_left: '/assets/aistudio/prop-oak-platform-left_16x16_c22fdaba.png',
+    platform_right: '/assets/aistudio/prop-oak-platform-right_16x16_7488ee04.png',
+    platform_beam: '/assets/aistudio/prop-oak-platform-beam_16x16_21e7c41c.png',
+  },
+  birch: {
+    workbench: '/assets/aistudio/prop-birch-workbench_16x16_42a27dc7.png',
+    table: '/assets/aistudio/prop-birch-table_16x16_bb7dcde5.png',
+    chair: '/assets/aistudio/prop-birch-chair_16x16_8d6d9092.png',
+    bench: '/assets/aistudio/prop-birch-bench_16x16_8b9109c9.png',
+    bed: '/assets/aistudio/prop-birch-bed_16x16_40c8f096.png',
+    bookshelf: '/assets/aistudio/prop-birch-bookshelf_16x16_9a70ba15.png',
+    chest: '/assets/aistudio/prop-birch-chest_16x16_ce99fb94.png',
+    crate: '/assets/aistudio/prop-birch-crate_16x16_bb02192c.png',
+    barrel: '/assets/aistudio/prop-birch-barrel_16x16_d87c78c2.png',
+    door_closed: '/assets/aistudio/prop-birch-door-closed_8x16_83d157a8.png',
+    door_open: '/assets/aistudio/prop-birch-door-open_16x16_a6928e0e.png',
+    platform_center: '/assets/aistudio/prop-birch-platform-center_16x16_f76b3e02.png',
+    platform_left: '/assets/aistudio/prop-birch-platform-left_16x16_2839646a.png',
+    platform_right: '/assets/aistudio/prop-birch-platform-right_16x16_f117d224.png',
+    platform_beam: '/assets/aistudio/prop-birch-platform-beam_16x16_86823746.png',
+  },
+  ironwood: {
+    workbench: '/assets/aistudio/prop-ironwood-workbench_16x16_e21ad49d.png',
+    table: '/assets/aistudio/prop-ironwood-table_16x16_010c6712.png',
+    chair: '/assets/aistudio/prop-ironwood-chair_16x16_d6b29140.png',
+    bench: '/assets/aistudio/prop-ironwood-bench_16x16_ea769c8a.png',
+    bed: '/assets/aistudio/prop-ironwood-bed_16x16_883e8dfe.png',
+    bookshelf: '/assets/aistudio/prop-ironwood-bookshelf_16x16_3c615036.png',
+    chest: '/assets/aistudio/prop-ironwood-chest_16x16_65770316.png',
+    crate: '/assets/aistudio/prop-ironwood-crate_16x16_b8c5dfa0.png',
+    barrel: '/assets/aistudio/prop-ironwood-barrel_16x16_01e0e501.png',
+    door_closed: '/assets/aistudio/prop-ironwood-door-closed_8x16_266a0287.png',
+    door_open: '/assets/aistudio/prop-ironwood-door-open_16x16_76ab6f36.png',
+    platform_center: '/assets/aistudio/prop-ironwood-platform-center_16x16_33d1348f.png',
+    platform_left: '/assets/aistudio/prop-ironwood-platform-left_16x16_1bf3aab2.png',
+    platform_right: '/assets/aistudio/prop-ironwood-platform-right_16x16_99c0302b.png',
+    platform_beam: '/assets/aistudio/prop-ironwood-platform-beam_16x16_f623548e.png',
+  },
+};
+
+export function getFurnitureItemSpriteUrl(
+  wood: WoodStyleKey,
+  kind: FurniturePropKind
+): string {
+  if (kind === 'door') return FURNITURE_PROP_URLS[wood].door_open;
+  if (kind === 'platform') return FURNITURE_PROP_URLS[wood].platform_center;
+  return FURNITURE_PROP_URLS[wood][kind];
+}
+
+export const ANY_WOOD_INGREDIENT_ID = 'any_wood_pixels';
+
+export const WOOD_PIXEL_ITEM_IDS = [
+  'wood_pixels',
+  'birch_wood_pixels',
+  'ironwood_pixels',
+] as const;
+
+export function getWoodPixelItemIdForSpecies(species: number): string {
+  const s = species & 0x03;
+  if (s === 1) return 'birch_wood_pixels';
+  if (s === 2) return 'ironwood_pixels';
+  return 'wood_pixels';
+}
+
+export const TREE_SEED_ITEM_IDS = [
+  'oak_seed',
+  'birch_seed',
+  'ironwood_seed',
+  'tree_seed',
+] as const;
+
+export function getTreeSeedItemIdForSpecies(species: number): string {
+  const s = species & 0x03;
+  if (s === 1) return 'birch_seed';
+  if (s === 2) return 'ironwood_seed';
+  return 'oak_seed';
+}
+
+export function isTreeSeedItemId(itemId: string): boolean {
+  return (TREE_SEED_ITEM_IDS as readonly string[]).includes(itemId);
+}
+
+export function getWoodDisplayName(species: number): string {
+  const s = species & 0x03;
+  if (s === 1) return 'Birch';
+  if (s === 2) return 'Ironwood';
+  return 'Oak';
+}
+
+export function getWoodDropColors(species: number): {
+  primary: string;
+  secondary: string;
+  accent: string;
+} {
+  const s = species & 0x03;
+  if (s === 1) {
+    return { primary: '#DDD0B5', secondary: '#B8A482', accent: '#F7EFE0' };
+  }
+  if (s === 2) {
+    return { primary: '#6E8093', secondary: '#435161', accent: '#A9BACB' };
+  }
+  return { primary: '#B66F36', secondary: '#7D411A', accent: '#E6AE68' };
+}
+
+export function isFurnitureBlockId(blockId: BlockId): boolean {
+  return (
+    blockId === BlockId.WOOD_PLATFORM ||
+    blockId === BlockId.WORKBENCH ||
+    blockId === BlockId.FURNACE ||
+    blockId === BlockId.ANVIL ||
+    blockId === BlockId.RUNIC_FORGE ||
+    blockId === BlockId.BOSS_ALTAR ||
+    blockId === BlockId.DOOR ||
+    blockId === BlockId.TABLE ||
+    blockId === BlockId.CHAIR ||
+    blockId === BlockId.BENCH ||
+    blockId === BlockId.BED ||
+    blockId === BlockId.BOOKSHELF ||
+    blockId === BlockId.CHEST ||
+    blockId === BlockId.CRATE ||
+    blockId === BlockId.BARREL
+  );
+}
+
+/**
+ * Returns the proportional multi-tile footprint (in 16x16 tiles) for any furniture prop or crafting station,
+ * scaled to fit the 1.5x3-tile player sprite.
+ */
+export function getFurnitureFootprint(blockId: BlockId): {
+  width: number;
+  height: number;
+} {
+  switch (blockId) {
+    case BlockId.BED:
+      return { width: 3, height: 2 };
+    case BlockId.BOOKSHELF:
+      return { width: 2, height: 3 };
+    case BlockId.DOOR:
+      return { width: 1, height: 3 };
+    case BlockId.CHAIR:
+      return { width: 1, height: 2 };
+    case BlockId.TABLE:
+    case BlockId.CHEST:
+    case BlockId.CRATE:
+    case BlockId.BARREL:
+    case BlockId.BENCH:
+    case BlockId.WORKBENCH:
+    case BlockId.FURNACE:
+    case BlockId.ANVIL:
+    case BlockId.RUNIC_FORGE:
+    case BlockId.BOSS_ALTAR:
+      return { width: 2, height: 2 };
+    default:
+      return { width: 1, height: 1 };
+  }
+}
+
+/**
+ * Resolves the exact wood-variant or station item ID dropped when breaking a placed furniture,
+ * station, workbench, or platform block in the world.
+ */
+export function getFurnitureDropItemId(
+  blockId: BlockId,
+  species: number
+): string | null {
+  const s = species & 0x03;
+  const prefix = s === 1 ? 'birch' : s === 2 ? 'ironwood' : 'oak';
+
+  switch (blockId) {
+    case BlockId.WORKBENCH:
+      return s === 0 ? 'workbench' : `${prefix}_workbench`;
+    case BlockId.FURNACE:
+      return 'furnace';
+    case BlockId.ANVIL:
+      return 'anvil';
+    case BlockId.WOOD_PLATFORM:
+      return s === 0 ? 'wood_platform' : `${prefix}_platform`;
+    case BlockId.DOOR:
+      return `${prefix}_door`;
+    case BlockId.TABLE:
+      return `${prefix}_table`;
+    case BlockId.CHAIR:
+      return `${prefix}_chair`;
+    case BlockId.BENCH:
+      return `${prefix}_bench`;
+    case BlockId.BED:
+      return `${prefix}_bed`;
+    case BlockId.BOOKSHELF:
+      return `${prefix}_bookshelf`;
+    case BlockId.CHEST:
+      return `${prefix}_chest`;
+    case BlockId.CRATE:
+      return `${prefix}_crate`;
+    case BlockId.BARREL:
+      return `${prefix}_barrel`;
+    default:
+      return null;
+  }
+}
+
+export const FURNITURE_BLOCK_REGISTRY: Record<
+  | BlockId.DOOR
+  | BlockId.TABLE
+  | BlockId.CHAIR
+  | BlockId.BENCH
+  | BlockId.BED
+  | BlockId.BOOKSHELF
+  | BlockId.CHEST
+  | BlockId.CRATE
+  | BlockId.BARREL,
+  BlockMetadata
+> = {
+  [BlockId.DOOR]: {
+    id: BlockId.DOOR,
+    name: 'Timber Door',
+    pixelHp: 1.0,
+    hardness: 5,
+    materialResistance: 0.15,
+    requiredWorldTier: 0,
+    solid: true,
+    collisionMode: 'solid',
+    isFurniture: true,
+    isDoor: true,
+    multiTileWidth: 1,
+    multiTileHeight: 3,
+    primaryColor: '#A35E2B',
+    secondaryColor: '#7D411A',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.TABLE]: {
+    id: BlockId.TABLE,
+    name: 'Crafted Table',
+    pixelHp: 0.9,
+    hardness: 5,
+    materialResistance: 0.15,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    multiTileWidth: 2,
+    multiTileHeight: 2,
+    primaryColor: '#B66F36',
+    secondaryColor: '#7D411A',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.CHAIR]: {
+    id: BlockId.CHAIR,
+    name: 'Crafted Chair',
+    pixelHp: 0.8,
+    hardness: 5,
+    materialResistance: 0.1,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    multiTileWidth: 1,
+    multiTileHeight: 2,
+    primaryColor: '#B66F36',
+    secondaryColor: '#7D411A',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.BENCH]: {
+    id: BlockId.BENCH,
+    name: 'Crafted Bench',
+    pixelHp: 0.85,
+    hardness: 5,
+    materialResistance: 0.12,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    multiTileWidth: 2,
+    multiTileHeight: 2,
+    primaryColor: '#B66F36',
+    secondaryColor: '#7D411A',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.BED]: {
+    id: BlockId.BED,
+    name: 'Crafted Bed',
+    pixelHp: 0.9,
+    hardness: 5,
+    materialResistance: 0.12,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    isBed: true,
+    multiTileWidth: 3,
+    multiTileHeight: 2,
+    primaryColor: '#B66F36',
+    secondaryColor: '#2E7D32',
+    accentColor: '#F7EFE0',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.BOOKSHELF]: {
+    id: BlockId.BOOKSHELF,
+    name: 'Crafted Bookshelf',
+    pixelHp: 1.0,
+    hardness: 5,
+    materialResistance: 0.18,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    multiTileWidth: 2,
+    multiTileHeight: 3,
+    primaryColor: '#92400E',
+    secondaryColor: '#1E40AF',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.CHEST]: {
+    id: BlockId.CHEST,
+    name: 'Storage Chest',
+    pixelHp: 1.1,
+    hardness: 5,
+    materialResistance: 0.2,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    isContainer: true,
+    multiTileWidth: 2,
+    multiTileHeight: 2,
+    primaryColor: '#B66F36',
+    secondaryColor: '#5E758C',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.CRATE]: {
+    id: BlockId.CRATE,
+    name: 'Storage Crate',
+    pixelHp: 0.95,
+    hardness: 5,
+    materialResistance: 0.15,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    isContainer: true,
+    multiTileWidth: 2,
+    multiTileHeight: 2,
+    primaryColor: '#B66F36',
+    secondaryColor: '#5E758C',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+  [BlockId.BARREL]: {
+    id: BlockId.BARREL,
+    name: 'Storage Barrel',
+    pixelHp: 0.95,
+    hardness: 5,
+    materialResistance: 0.15,
+    requiredWorldTier: 0,
+    solid: false,
+    platform: true,
+    collisionMode: 'platform_walkthrough',
+    isFurniture: true,
+    isContainer: true,
+    multiTileWidth: 2,
+    multiTileHeight: 2,
+    primaryColor: '#A35E2B',
+    secondaryColor: '#5E758C',
+    accentColor: '#E6AE68',
+    dropPixelItemId: 'wood_pixels',
+    preferredTool: 'axe',
+  },
+};
+
+interface WoodStyleSpec {
+  key: WoodStyleKey;
+  label: string;
+  species: WoodSpecies;
+  woodPixelId: string;
+  iconColor: string;
+  iconAccent: string;
+}
+
+const WOOD_STYLES: WoodStyleSpec[] = [
+  {
+    key: 'oak',
+    label: 'Oak',
+    species: 0,
+    woodPixelId: 'wood_pixels',
+    iconColor: '#B66F36',
+    iconAccent: '#E6AE68',
+  },
+  {
+    key: 'birch',
+    label: 'Birch',
+    species: 1,
+    woodPixelId: 'birch_wood_pixels',
+    iconColor: '#DDD0B5',
+    iconAccent: '#F7EFE0',
+  },
+  {
+    key: 'ironwood',
+    label: 'Ironwood',
+    species: 2,
+    woodPixelId: 'ironwood_pixels',
+    iconColor: '#6E8093',
+    iconAccent: '#A9BACB',
+  },
+];
+
+interface PropBlueprint {
+  kind: FurniturePropKind;
+  blockId: BlockId;
+  suffix: string;
+  oakLegacyId?: string;
+  titleSuffix: string;
+  category: 'station' | 'furniture';
+  recipeCategory: 'stations' | 'building' | 'furniture';
+  woodCost: number;
+  extraIngredient?: { itemId: string; count: number };
+  resultCount: number;
+  requiresWorkbench: boolean;
+  maxStack: number;
+  description: (woodLabel: string) => string;
+}
+
+const PROP_BLUEPRINTS: PropBlueprint[] = [
+  {
+    kind: 'workbench',
+    blockId: BlockId.WORKBENCH,
+    suffix: 'workbench',
+    oakLegacyId: 'workbench',
+    titleSuffix: 'Workbench',
+    category: 'station',
+    recipeCategory: 'stations',
+    woodCost: 128,
+    resultCount: 1,
+    requiresWorkbench: false,
+    maxStack: 99,
+    description: (w) =>
+      `Full-sized 2×2 ${w} artisan workbench. Stand near any Workbench to unlock furniture, masonry, and tool blueprints.`,
+  },
+  {
+    kind: 'platform',
+    blockId: BlockId.WOOD_PLATFORM,
+    suffix: 'platform',
+    oakLegacyId: 'wood_platform',
+    titleSuffix: 'Platform',
+    category: 'furniture',
+    recipeCategory: 'building',
+    woodCost: 32,
+    resultCount: 8,
+    requiresWorkbench: false,
+    maxStack: 999,
+    description: (w) =>
+      `Auto-connecting ${w} one-way scaffolding with flush angled end braces and auto-generated support beams.`,
+  },
+  {
+    kind: 'door',
+    blockId: BlockId.DOOR,
+    suffix: 'door',
+    titleSuffix: 'Door',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 96,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Full-height 1×3 ${w} doorway. Press E or right-click to swing open or latch closed.`,
+  },
+  {
+    kind: 'bed',
+    blockId: BlockId.BED,
+    suffix: 'bed',
+    titleSuffix: 'Bed',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 128,
+    extraIngredient: { itemId: 'foliage_pixels', count: 32 },
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Full-scale 3×2 ${w} bed sized for your character. Press E or right-click to set your home spawn point and rest until dawn.`,
+  },
+  {
+    kind: 'chest',
+    blockId: BlockId.CHEST,
+    suffix: 'chest',
+    titleSuffix: 'Chest',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 128,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Large 2×2 banded ${w} storage chest holding 12 persistent inventory slots. Press E or right-click to open.`,
+  },
+  {
+    kind: 'barrel',
+    blockId: BlockId.BARREL,
+    suffix: 'barrel',
+    titleSuffix: 'Barrel',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 96,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Large 2×2 hooped ${w} storage barrel holding 12 persistent inventory slots. Press E or right-click to open.`,
+  },
+  {
+    kind: 'crate',
+    blockId: BlockId.CRATE,
+    suffix: 'crate',
+    titleSuffix: 'Crate',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 96,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Large 2×2 reinforced ${w} cargo crate holding 12 persistent inventory slots. Press E or right-click to open.`,
+  },
+  {
+    kind: 'table',
+    blockId: BlockId.TABLE,
+    suffix: 'table',
+    titleSuffix: 'Table',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 96,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Full-scale 2×2 ${w} dining & drafting table with a flat standable tabletop.`,
+  },
+  {
+    kind: 'chair',
+    blockId: BlockId.CHAIR,
+    suffix: 'chair',
+    titleSuffix: 'Chair',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 64,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `High-backed 1×2 ${w} wooden chair scaled to fit tables and character seating.`,
+  },
+  {
+    kind: 'bench',
+    blockId: BlockId.BENCH,
+    suffix: 'bench',
+    titleSuffix: 'Bench',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 80,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Wide 2×2 ${w} timber bench crafted to match tables and cabin halls.`,
+  },
+  {
+    kind: 'bookshelf',
+    blockId: BlockId.BOOKSHELF,
+    suffix: 'bookshelf',
+    titleSuffix: 'Bookshelf',
+    category: 'furniture',
+    recipeCategory: 'furniture',
+    woodCost: 128,
+    resultCount: 1,
+    requiresWorkbench: true,
+    maxStack: 99,
+    description: (w) =>
+      `Tall 2×3 ${w} library bookcase stocked with leatherbound tomes.`,
+  },
+];
+
+function buildFurnitureItemsAndRecipes(): {
+  items: Record<string, ItemDefinition>;
+  recipes: CraftingRecipe[];
+} {
+  const items: Record<string, ItemDefinition> = {};
+  const recipes: CraftingRecipe[] = [];
+
+  for (const wood of WOOD_STYLES) {
+    for (const bp of PROP_BLUEPRINTS) {
+      const itemId =
+        wood.key === 'oak' && bp.oakLegacyId
+          ? bp.oakLegacyId
+          : `${wood.key}_${bp.suffix}`;
+
+      items[itemId] = {
+        id: itemId,
+        name: `${wood.label} ${bp.titleSuffix}`,
+        category: bp.category,
+        description: bp.description(wood.label),
+        maxStack: bp.maxStack,
+        placesBlockId: bp.blockId,
+        pixelsPerPlacement: 1,
+        useTimeMs: bp.kind === 'platform' ? 85 : 130,
+        reachTiles: bp.kind === 'platform' ? 7 : 6.5,
+        iconColor: wood.iconColor,
+        iconAccent: wood.iconAccent,
+        spriteUrl: getFurnitureItemSpriteUrl(wood.key, bp.kind),
+        woodSpecies: woodKeyToSpecies(wood.key),
+        furnitureKind: bp.kind,
+        tier: 0,
+      };
+
+      const ingredients = [{ itemId: wood.woodPixelId, count: bp.woodCost }];
+      if (bp.extraIngredient) {
+        ingredients.push({ ...bp.extraIngredient });
+      }
+
+      recipes.push({
+        id: `craft_${itemId}`,
+        resultItemId: itemId,
+        resultCount: bp.resultCount,
+        ingredients,
+        requiredStation: bp.requiresWorkbench ? BlockId.WORKBENCH : undefined,
+        category: bp.recipeCategory,
+        woodVariant: wood.key,
+      });
+    }
+  }
+
+  return { items, recipes };
+}
+
+const BUILT = buildFurnitureItemsAndRecipes();
+
+export const FURNITURE_ITEM_REGISTRY: Record<string, ItemDefinition> = BUILT.items;
+export const FURNITURE_CRAFTING_RECIPES: CraftingRecipe[] = BUILT.recipes;

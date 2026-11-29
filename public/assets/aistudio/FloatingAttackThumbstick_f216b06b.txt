@@ -1,0 +1,65 @@
+import React from 'react';
+
+export interface FloatingAttackThumbstickState {
+  active: boolean;
+  anchorX: number;
+  anchorY: number;
+  knobX: number;
+  knobY: number;
+  aimAngle: number;
+  hasPulled: boolean;
+}
+
+interface FloatingAttackThumbstickProps {
+  stick: FloatingAttackThumbstickState | null;
+}
+
+export const FloatingAttackThumbstick: React.FC<FloatingAttackThumbstickProps> = ({
+  stick,
+}) => {
+  if (!stick || !stick.active) return null;
+
+  const RING_RADIUS = 56;
+  const pipRadius = RING_RADIUS - 6;
+  const pipX = Math.cos(stick.aimAngle) * pipRadius;
+  const pipY = Math.sin(stick.aimAngle) * pipRadius;
+
+  return (
+    <div
+      style={{
+        left: `${stick.anchorX}px`,
+        top: `${stick.anchorY}px`,
+        transform: 'translate3d(-50%, -50%, 0)',
+      }}
+      className="fixed z-20 pointer-events-none select-none"
+      aria-hidden="true"
+    >
+      <div className="relative w-28 h-28 rounded-full flex items-center justify-center bg-[#E6D5B8]/80 border-2 border-[#B52B36] shadow-[inset_1.5px_1.5px_0_#F7EEDB,0_8px_20px_rgba(36,23,15,0.35)]">
+        {/* Inner crosshair & ring guides */}
+        <div className="absolute inset-4 rounded-full border border-[#593B25]/35 pointer-events-none" />
+        <div className="absolute w-full h-px bg-[#593B25]/30 pointer-events-none" />
+        <div className="absolute h-full w-px bg-[#593B25]/30 pointer-events-none" />
+
+        {/* Subtle rim directional aim pip while pulled */}
+        {stick.hasPulled && (
+          <div
+            style={{
+              transform: `translate3d(${pipX}px, ${pipY}px, 0)`,
+            }}
+            className="absolute w-2.5 h-2.5 rounded-full bg-[#F7EEDB] border border-[#B52B36] shadow-[0_0_6px_rgba(181,43,54,0.45)] pointer-events-none"
+          />
+        )}
+
+        {/* Crimson thumb knob */}
+        <div
+          style={{
+            transform: `translate3d(${stick.knobX}px, ${stick.knobY}px, 0)`,
+          }}
+          className="w-12 h-12 rounded-full flex items-center justify-center pointer-events-none border-[1.5px] border-[#593B25] bg-[#B52B36] text-[#F7EEDB] shadow-[inset_1px_1px_0_#F7EEDB,0_3px_8px_rgba(36,23,15,0.28)]"
+        >
+          <div className="w-3.5 h-3.5 rounded-full bg-current opacity-85" />
+        </div>
+      </div>
+    </div>
+  );
+};

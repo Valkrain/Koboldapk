@@ -38,8 +38,12 @@ import com.terraforge.excavation.engine.WorldEngine
 import com.terraforge.excavation.model.*
 import com.terraforge.excavation.ui.theme.JetBrainsMonoFamily
 import com.terraforge.excavation.ui.theme.TerraForgeColors
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import com.terraforge.excavation.viewmodel.GameViewModel
 import com.terraforge.excavation.viewmodel.TerraForgeUiState
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 @Composable
@@ -141,7 +145,7 @@ fun GameDrawerModal(
                 when (activeTab) {
                     DrawerTab.INVENTORY -> InventoryAndCraftingTab(uiState, viewModel)
                     DrawerTab.REFORGE -> ReforgeGearTab(uiState, viewModel)
-                    DrawerTab.BOSS_FRAMEWORK -> BossFrameworkTab(viewModel)
+                    DrawerTab.BOSS_FRAMEWORK -> BossFrameworkTab(uiState, viewModel)
                     DrawerTab.BIOMES -> BiomesAndWeatherTab(uiState, viewModel)
                     DrawerTab.WORLD -> WorldSettingsTab(uiState, viewModel)
                 }
@@ -194,13 +198,28 @@ private fun InventoryAndCraftingTab(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Live Character Preview
+                // Live Animated Paper Doll with Flip Facing & Active Tool Preview
+                var dollFacing by remember { mutableIntStateOf(1) }
+                var dollFrame by remember { mutableIntStateOf(0) }
+                LaunchedEffect(Unit) {
+                    while (true) {
+                        delay(150L)
+                        dollFrame = (dollFrame + 1) % CharacterAnimationState.IDLE.frames
+                    }
+                }
+                val heldSlot = uiState.inventory.getOrNull(uiState.selectedHotbarIdx)
+                val heldItemDef = heldSlot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
+                val heldToolBmp = remember(heldItemDef?.id) {
+                    heldItemDef?.spriteAssetPath?.let { AssetSpriteManager.loadImageBitmap(context, it) }
+                }
                 Box(
                     modifier = Modifier
-                        .size(width = 56.dp, height = 76.dp)
+                        .size(width = 64.dp, height = 84.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color(0xFF1A110B))
-                        .border(1.5.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(8.dp)),
+                        .border(1.5.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(8.dp))
+                        .clickable { dollFacing = -dollFacing }
+                        .testTag("paper_doll_flip_button"),
                     contentAlignment = Alignment.Center
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
@@ -208,15 +227,39 @@ private fun InventoryAndCraftingTab(
                             drawCharacterFrame(
                                 sheet = characterSheet,
                                 animState = CharacterAnimationState.IDLE,
-                                frameIndex = 0,
-                                footCenterX = size.width * 0.5f,
-                                footBottomY = size.height * 0.92f,
-                                drawWidthPx = size.height * 0.45f,
-                                drawHeightPx = size.height * 0.9f,
-                                facing = 1
+                                frameIndex = dollFrame,
+                                footCenterX = size.width * 0.48f,
+                                footBottomY = size.height * 0.90f,
+                                drawWidthPx = size.height * 0.44f,
+                                drawHeightPx = size.height * 0.86f,
+                                facing = dollFacing
+                            )
+                        }
+                        if (heldToolBmp != null) {
+                            val tSz = (size.width * 0.34f).roundToInt().coerceAtLeast(12)
+                            val tx = (size.width * 0.48f + dollFacing * (size.width * 0.14f) - tSz * 0.5f).roundToInt()
+                            val ty = (size.height * 0.48f - tSz * 0.5f).roundToInt()
+                            drawImage(
+                                image = heldToolBmp,
+                                srcOffset = IntOffset.Zero,
+                                srcSize = IntSize(heldToolBmp.width, heldToolBmp.height),
+                                dstOffset = IntOffset(tx, ty),
+                                dstSize = IntSize(tSz, tSz),
+                                filterQuality = FilterQuality.None
                             )
                         }
                     }
+                    Text(
+                        text = if (dollFacing >= 0) "FLIP ▸" else "◂ FLIP",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TerraForgeColors.CreamCard,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .background(Color(0xAA24170F), RoundedCornerShape(bottomStart = 4.dp))
+                            .padding(horizontal = 3.dp, vertical = 1.dp)
+                    )
                 }
 
                 // 3 Armor Slots
@@ -750,7 +793,10 @@ private fun StatBadgeCard(label: String, value: String, modifier: Modifier = Mod
 }
 
 @Composable
-private fun BossFrameworkTab(viewModel: GameViewModel) {
+private fun BossFrameworkTab(
+    uiState: TerraForgeUiState,
+    viewModel: GameViewModel
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -758,19 +804,24 @@ private fun BossFrameworkTab(viewModel: GameViewModel) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
-            text = "EXTENSIBLE TIERED BOSS FRAMEWORK • ACTIVE ENEMIES: ${viewModel.enemies.size}",
+            text = "EXTENSIBLE TIERED BOSS FRAMEWORK • WORLD TIER ${uiState.unlockedWorldTier} • ACTIVE ENEMIES: ${viewModel.enemies.size}",
             style = MaterialTheme.typography.labelSmall,
             color = TerraForgeColors.InkTitle,
             fontWeight = FontWeight.Black
         )
         for (boss in GameRegistry.DEFAULT_BOSS_BLUEPRINTS) {
             val biomeName = GameRegistry.BIOME_REGISTRY[boss.targetBiome]?.name ?: boss.targetBiome.name
+            val isDefeated = boss.id in uiState.defeatedBossIds
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(TerraForgeColors.CreamCard)
-                    .border(1.5.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(10.dp))
+                    .border(
+                        width = 1.5.dp,
+                        color = if (isDefeated) TerraForgeColors.EmeraldSuccess else TerraForgeColors.LeatherBorder,
+                        shape = RoundedCornerShape(10.dp)
+                    )
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -780,9 +831,9 @@ private fun BossFrameworkTab(viewModel: GameViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Tier ${boss.tier} • ${boss.name}",
+                        text = "Tier ${boss.tier} • ${boss.name} ${if (isDefeated) "• DEFEATED" else "• LOCKED"}",
                         style = MaterialTheme.typography.titleMedium,
-                        color = TerraForgeColors.WaxRuby,
+                        color = if (isDefeated) TerraForgeColors.EmeraldSuccess else TerraForgeColors.WaxRuby,
                         fontSize = 14.sp
                     )
                     Text(
@@ -802,6 +853,56 @@ private fun BossFrameworkTab(viewModel: GameViewModel) {
                     style = MaterialTheme.typography.bodySmall,
                     color = TerraForgeColors.InkMuted,
                     fontSize = 11.sp
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "ACTIVE BIOME & DEPTH ENEMY ROSTER (${GameRegistry.ENEMY_ARCHETYPES.size} SPECIES)",
+            style = MaterialTheme.typography.labelSmall,
+            color = TerraForgeColors.InkTitle,
+            fontWeight = FontWeight.Black
+        )
+        for (archetype in GameRegistry.ENEMY_ARCHETYPES.values) {
+            val schedule = when {
+                archetype.diurnalOnly -> "Day Only"
+                archetype.nocturnalOnly -> "Night Only"
+                else -> "All Hours"
+            }
+            val biomeList = archetype.biomes.joinToString(", ") { b ->
+                GameRegistry.BIOME_REGISTRY[b]?.name ?: b.name
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(TerraForgeColors.CreamCard)
+                    .border(1.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${archetype.name} (${archetype.style.name.lowercase().replaceFirstChar { it.uppercase() }})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TerraForgeColors.InkTitle,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        text = "$biomeList • $schedule",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TerraForgeColors.InkMuted,
+                        fontSize = 10.sp
+                    )
+                }
+                Text(
+                    text = "${archetype.maxHp} HP · ${archetype.contactDamage} DMG · ${archetype.defense} DEF",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TerraForgeColors.WaxRuby
                 )
             }
         }
@@ -860,6 +961,7 @@ private fun BiomesAndWeatherTab(
         )
         for (biome in GameRegistry.BIOME_REGISTRY.values) {
             val isCurrent = uiState.currentBiome == biome.id
+            val isDormant = biome.id == BiomeId.FROSTPEAK_TUNDRA
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -872,12 +974,31 @@ private fun BiomesAndWeatherTab(
                     )
                     .padding(8.dp)
             ) {
-                Text(
-                    text = "${biome.name} (${biome.stratum}) ${if (isCurrent) "• CURRENT LOCATION" else ""}",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (isCurrent) TerraForgeColors.WaxRuby else TerraForgeColors.InkTitle,
-                    fontSize = 12.sp
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${biome.name} (${biome.stratum}) ${if (isCurrent) "• CURRENT LOCATION" else ""}",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (isCurrent) TerraForgeColors.WaxRuby else TerraForgeColors.InkTitle,
+                        fontSize = 12.sp
+                    )
+                    if (isDormant) {
+                        Text(
+                            text = "DORMANT · RESERVED",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF0369A1),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0xFFE0F2FE))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "${biome.description} • Hazard: ${biome.hazardNote}",
                     style = MaterialTheme.typography.bodySmall,
@@ -910,27 +1031,25 @@ private fun WorldSettingsTab(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "${uiState.worldName} • Seed #${uiState.worldSeed}",
                     style = MaterialTheme.typography.titleMedium,
                     color = TerraForgeColors.InkTitle
                 )
                 Text(
-                    text = "Local JSON Snapshot Persistence Enabled",
+                    text = "Local Compressed Archive (GZIP v2) • App-Private Device Storage",
                     style = MaterialTheme.typography.bodySmall,
                     color = TerraForgeColors.InkMuted
                 )
             }
-            Button(
-                onClick = { viewModel.toggleMute() },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = TerraForgeColors.LeatherBorder,
-                    contentColor = TerraForgeColors.CreamCard
-                )
-            ) {
-                Text(if (uiState.isMuted) "Audio: Muted" else "Audio: Active")
-            }
+            Text(
+                text = if (uiState.hasSavedWorld) "ARCHIVE SAVED" else "UNSAVED",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (uiState.hasSavedWorld) TerraForgeColors.EmeraldSuccess else TerraForgeColors.InkMuted
+            )
         }
 
         // UI Scale Slider
@@ -970,6 +1089,7 @@ private fun WorldSettingsTab(
                 ),
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 48.dp)
                     .testTag("save_world_now_button")
             ) {
                 Text("Save World Now", fontWeight = FontWeight.Bold)
@@ -982,19 +1102,43 @@ private fun WorldSettingsTab(
                 ),
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 48.dp)
                     .testTag("save_and_exit_button")
             ) {
-                Text("Save & Exit to Title", fontWeight = FontWeight.Bold)
+                Text("Save & Quit to Title", fontWeight = FontWeight.Bold)
             }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Button(
                 onClick = { viewModel.quitWithoutSavingToTitle() },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = TerraForgeColors.LeatherBorder,
                     contentColor = TerraForgeColors.CreamCard
                 ),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("quit_without_saving_button")
             ) {
-                Text("Exit Without Saving")
+                Text("Quit Without Saving")
+            }
+            Button(
+                onClick = { viewModel.deleteSavedWorld() },
+                enabled = uiState.hasSavedWorld,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF7F1D1D),
+                    contentColor = TerraForgeColors.CreamCard
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("delete_saved_world_button")
+            ) {
+                Text("Delete Saved World")
             }
         }
     }

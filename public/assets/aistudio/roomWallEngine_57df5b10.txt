@@ -1,0 +1,487 @@
+import { BLOCK_REGISTRY } from '../constants/registry';
+import { BlockId, WallId } from '../types/game';
+import { getBiomeAtTile, WorldBuffers } from './worldGen';
+
+const MAX_ROOM_INTERIOR_TILES = 1800;
+
+/**
+ * Returns true if `wallId` is a dynamically placed player room background wall
+ * (as opposed to `WallId.NONE` or natural subterranean strata walls `1..7`).
+ */
+export function isDynamicRoomWall(wallId: number): boolean {
+  return wallId >= WallId.WOOD_HOUSE_WALL;
+}
+
+/**
+ * Computes the natural world-generated background wall at `(tx, ty)` when a tile
+ * is not enclosed inside any player-built room with a door.
+ */
+export function getNaturalBackgroundWallAt(
+  world: WorldBuffers,
+  tx: number,
+  ty: number
+): WallId {
+  const { width, height, seed, blocks, surfaceHeights } = world;
+  if (tx <= 0 || tx >= width - 1 || ty <= 0 || ty >= height - 1) {
+    return WallId.NONE;
+  }
+
+  const surfY = surfaceHeights[tx];
+  if (ty <= surfY) {
+    return WallId.NONE;
+  }
+
+  const depth = ty - surfY;
+  const idx = ty * width + tx;
+  const bId = blocks[idx] as BlockId;
+  const biome = getBiomeAtTile(tx, ty, width, height, seed);
+
+  if (biome === 'scorched_dunes') {
+    return depth > 2 ? WallId.SANDSTONE_WALL : WallId.NONE;
+  }
+  if (biome === 'frostpeak_tundra') {
+    return depth > 1 ? WallId.ICE_WALL : WallId.NONE;
+  }
+  if (biome === 'grasslands' || biome === 'verdant_frontier') {
+    if (bId === BlockId.AIR && depth <= 2) return WallId.NONE;
+    if (depth < 9) {
+      return bId === BlockId.AIR ? WallId.STONE_WALL : WallId.DIRT_WALL;
+    }
+    return WallId.STONE_WALL;
+  }
+  if (biome === 'crystal_grottos') return WallId.CRYSTAL_WALL;
+  if (biome === 'mycelial_abyss') return WallId.FUNGAL_WALL;
+  if (biome === 'obsidian_underworld') return WallId.BASALT_WALL;
+  return WallId.NONE;
+}
+
+/**
+ * Returns true if the tile at `tileIdx` acts as a structural room outline block
+ * (any solid block OR a Door). Non-solid interior props (platforms, tables, chairs,
+ * beds, chests, stations, torches, saplings, flora) return false and count as room interior.
+ */
+export function isRoomBoundaryTile(world: WorldBuffers, tileIdx: number): boolean {
+  const bId = world.blocks[tileIdx] as BlockId;
+  if (bId === BlockId.AIR) return false;
+  if (bId === BlockId.DOOR) return true;
+  return Boolean(BLOCK_REGISTRY[bId]?.solid);
+}
+
+/**
+ * Maps an outline block (including Doors and species-specific Oak/Birch/Ironwood timber)
+ * to the dynamic background `WallId` it votes for.
+ */
+export function getDynamicWallIdForOutlineTile(
+  world: WorldBuffers,
+  tileIdx: number
+): WallId {
+  const bId = world.blocks[tileIdx] as BlockId;
+  const meta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+  const species = meta & 0x03;
+
+  switch (bId) {
+    case BlockId.WOOD:
+    case BlockId.WOOD_PLANK:
+    case BlockId.DOOR:
+      if (species === 1) return WallId.DYNAMIC_BIRCH_WALL;
+      if (species === 2) return WallId.DYNAMIC_IRONWOOD_WALL;
+      return WallId.DYNAMIC_OAK_WALL;
+
+    case BlockId.STONE:
+    case BlockId.STONE_BRICK:
+    case BlockId.COPPER_ORE:
+    case BlockId.IRON_ORE:
+    case BlockId.COBALT_ORE:
+    case BlockId.GLASS:
+      return WallId.DYNAMIC_STONE_WALL;
+
+    case BlockId.DIRT:
+    case BlockId.GRASS:
+      return WallId.DYNAMIC_DIRT_WALL;
+
+    case BlockId.SAND:
+    case BlockId.SANDSTONE:
+      return WallId.DYNAMIC_SANDSTONE_WALL;
+
+    case BlockId.SNOW:
+    case BlockId.PERMAFROST:
+    case BlockId.CRYO_ORE:
+      return WallId.DYNAMIC_ICE_WALL;
+
+    case BlockId.QUARTZ_CRYSTAL:
+    case BlockId.MYTHRIL_ORE:
+      return WallId.DYNAMIC_CRYSTAL_WALL;
+
+    case BlockId.FUNGAL_SOIL:
+    case BlockId.SPORE_CAP:
+      return WallId.DYNAMIC_FUNGAL_WALL;
+
+    case BlockId.BASALT:
+    case BlockId.OBSIDIAN:
+    case BlockId.INFERNAL_ORE:
+    case BlockId.BEDROCK:
+      return WallId.DYNAMIC_BASALT_WALL;
+
+    default:
+      return WallId.DYNAMIC_OAK_WALL;
+  }
+}
+
+interface CavityRecord {
+  id: number;
+  tiles: number[];
+  leaked: boolean;
+  validRoom: boolean;
+  wallId: WallId;
+  perimeterTiles: number[];
+}
+
+/**
+ * Evaluates all connected interior cavities in a generous window around `(centerTx, centerTy)`
+ * whenever blocks or doors are placed or broken:
+ * - Any cavity enclosed by a connected outline of blocks with at least one Door (`BlockId.DOOR`)
+ *   automatically receives the background wall matching the majority block of its outline (door included).
+ * - If a door or block is broken inside a larger surrounding player-made enclosure with a door,
+ *   the newly opened cavity merges with or falls back to the surrounding enclosure and automatically
+ *   adopts the surrounding enclosure's background wall instead of being removed.
+ * - If an exterior outline or exterior door is broken so the cavity is no longer inside any valid
+ *   door-equipped enclosure, its dynamic background wall clears (or reverts to its natural underground wall).
+ */
+export function updateDynamicRoomWallsAround(
+  world: WorldBuffers,
+  centerTx: number,
+  centerTy: number,
+  searchRadiusX: number = 64,
+  searchRadiusY: number = 48
+): {
+  changedCount: number;
+  minTx: number;
+  maxTx: number;
+  minTy: number;
+  maxTy: number;
+} {
+  const { width, height, blocks, walls } = world;
+  const minX = Math.max(1, centerTx - searchRadiusX);
+  const maxX = Math.min(width - 2, centerTx + searchRadiusX);
+  const minY = Math.max(1, centerTy - searchRadiusY);
+  const maxY = Math.min(height - 2, centerTy + searchRadiusY);
+
+  const winW = maxX - minX + 1;
+  const winH = maxY - minY + 1;
+  const cavityMap = new Int32Array(winW * winH); // 0 = unvisited or boundary, >0 = cavityId
+
+  const toLocalIdx = (tx: number, ty: number) => (ty - minY) * winW + (tx - minX);
+  const cavities: CavityRecord[] = [];
+
+  // 1. Flood-fill 4-neighbor connected interior cavities of non-boundary tiles
+  const queue: number[] = [];
+  for (let ty = minY; ty <= maxY; ty++) {
+    const rowBase = ty * width;
+    for (let tx = minX; tx <= maxX; tx++) {
+      const worldIdx = rowBase + tx;
+      if (isRoomBoundaryTile(world, worldIdx)) continue;
+
+      const localIdx = toLocalIdx(tx, ty);
+      if (cavityMap[localIdx] !== 0) continue;
+
+      const cavityId = cavities.length + 1;
+      const tiles: number[] = [];
+      let leaked = false;
+
+      cavityMap[localIdx] = cavityId;
+      queue.length = 0;
+      queue.push(worldIdx);
+
+      let head = 0;
+      while (head < queue.length) {
+        const currIdx = queue[head++];
+        tiles.push(currIdx);
+
+        const cx = currIdx % width;
+        const cy = Math.floor(currIdx / width);
+
+        if (
+          cx <= minX ||
+          cx >= maxX ||
+          cy <= minY ||
+          cy >= maxY ||
+          tiles.length > MAX_ROOM_INTERIOR_TILES
+        ) {
+          leaked = true;
+        }
+
+        // Expand 4 cardinal neighbors within window
+        const neighbors = [
+          [cx - 1, cy],
+          [cx + 1, cy],
+          [cx, cy - 1],
+          [cx, cy + 1],
+        ];
+        for (let n = 0; n < 4; n++) {
+          const nx = neighbors[n][0];
+          const ny = neighbors[n][1];
+          if (nx < minX || nx > maxX || ny < minY || ny > maxY) {
+            leaked = true;
+            continue;
+          }
+          const nWorldIdx = ny * width + nx;
+          if (isRoomBoundaryTile(world, nWorldIdx)) continue;
+
+          const nLocalIdx = toLocalIdx(nx, ny);
+          if (cavityMap[nLocalIdx] === 0) {
+            cavityMap[nLocalIdx] = cavityId;
+            queue.push(nWorldIdx);
+          }
+        }
+      }
+
+      cavities.push({
+        id: cavityId,
+        tiles,
+        leaked,
+        validRoom: false,
+        wallId: WallId.NONE,
+        perimeterTiles: [],
+      });
+    }
+  }
+
+  const getCavityIdAt = (tx: number, ty: number): number => {
+    if (tx < minX || tx > maxX || ty < minY || ty > maxY) return -1;
+    return cavityMap[toLocalIdx(tx, ty)];
+  };
+
+  // 2. Evaluate bounded cavities for connected outline + Door presence + majority outline block
+  for (const cav of cavities) {
+    if (cav.leaked || cav.tiles.length < 2) continue;
+
+    // Collect all unique boundary tiles in the 8-neighborhood of this cavity
+    const candidateBoundarySet = new Set<number>();
+    for (let i = 0; i < cav.tiles.length; i++) {
+      const tIdx = cav.tiles[i];
+      const cx = tIdx % width;
+      const cy = Math.floor(tIdx / width);
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = cy + dy;
+        if (ny < 1 || ny >= height - 1) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          if (nx < 1 || nx >= width - 1) continue;
+          const nIdx = ny * width + nx;
+          if (isRoomBoundaryTile(world, nIdx)) {
+            candidateBoundarySet.add(nIdx);
+          }
+        }
+      }
+    }
+
+    // Filter out internal partition / pillar blocks that have THIS SAME cavity on two opposite cardinal sides
+    const outlineSet = new Set<number>();
+    candidateBoundarySet.forEach((bIdx) => {
+      const bx = bIdx % width;
+      const by = Math.floor(bIdx / width);
+      const leftCav = getCavityIdAt(bx - 1, by);
+      const rightCav = getCavityIdAt(bx + 1, by);
+      const topCav = getCavityIdAt(bx, by - 1);
+      const bottomCav = getCavityIdAt(bx, by + 1);
+
+      const isInternalPartition =
+        (leftCav === cav.id && rightCav === cav.id) ||
+        (topCav === cav.id && bottomCav === cav.id);
+
+      if (!isInternalPartition) {
+        outlineSet.add(bIdx);
+      }
+    });
+
+    // If any tile of a 3-tile vertical Door is on the true outline, include all 3 tiles of that Door
+    const doorColumnsToExpand: number[] = [];
+    outlineSet.forEach((bIdx) => {
+      if ((blocks[bIdx] as BlockId) === BlockId.DOOR) {
+        doorColumnsToExpand.push(bIdx);
+      }
+    });
+
+    for (const dIdx of doorColumnsToExpand) {
+      const dx = dIdx % width;
+      const dy = Math.floor(dIdx / width);
+      for (let step = -2; step <= 2; step++) {
+        const sy = dy + step;
+        if (sy < 1 || sy >= height - 1) continue;
+        const sIdx = sy * width + dx;
+        if ((blocks[sIdx] as BlockId) === BlockId.DOOR) {
+          outlineSet.add(sIdx);
+        }
+      }
+    }
+
+    let hasDoor = false;
+    const wallVotes = new Map<WallId, number>();
+
+    outlineSet.forEach((bIdx) => {
+      const bId = blocks[bIdx] as BlockId;
+      if (bId === BlockId.DOOR) {
+        hasDoor = true;
+      }
+      const voteWall = getDynamicWallIdForOutlineTile(world, bIdx);
+      wallVotes.set(voteWall, (wallVotes.get(voteWall) || 0) + 1);
+    });
+
+    cav.perimeterTiles = Array.from(outlineSet);
+
+    if (hasDoor && wallVotes.size > 0) {
+      let bestWallId = WallId.DYNAMIC_OAK_WALL;
+      let bestCount = -1;
+      wallVotes.forEach((count, wId) => {
+        if (count > bestCount) {
+          bestCount = count;
+          bestWallId = wId;
+        }
+      });
+      cav.validRoom = true;
+      cav.wallId = bestWallId;
+    }
+  }
+
+  // 3. Nested Fallback Pass:
+  // If a bounded sub-cavity without its own door is completely surrounded by a valid enclosing room
+  // (e.g., an inner alcove or broken inner frame inside a larger player-made house with a door),
+  // it inherits the surrounding enclosing room's background wall instead of being cleared.
+  for (const cav of cavities) {
+    if (cav.leaked || cav.validRoom || cav.perimeterTiles.length === 0) continue;
+
+    const surroundingRoomVotes = new Map<WallId, number>();
+    let touchesOutsideLeaked = false;
+
+    for (const bIdx of cav.perimeterTiles) {
+      const bx = bIdx % width;
+      const by = Math.floor(bIdx / width);
+      const cardinals = [
+        [bx - 1, by],
+        [bx + 1, by],
+        [bx, by - 1],
+        [bx, by + 1],
+      ];
+      for (let c = 0; c < 4; c++) {
+        const nCavId = getCavityIdAt(cardinals[c][0], cardinals[c][1]);
+        if (nCavId <= 0 || nCavId === cav.id) continue;
+        const neighborCav = cavities[nCavId - 1];
+        if (!neighborCav) continue;
+        if (neighborCav.validRoom) {
+          surroundingRoomVotes.set(
+            neighborCav.wallId,
+            (surroundingRoomVotes.get(neighborCav.wallId) || 0) + 1
+          );
+        } else if (neighborCav.leaked) {
+          touchesOutsideLeaked = true;
+        }
+      }
+    }
+
+    if (!touchesOutsideLeaked && surroundingRoomVotes.size > 0) {
+      let bestSurroundWall = WallId.NONE;
+      let bestCount = -1;
+      surroundingRoomVotes.forEach((count, wId) => {
+        if (count > bestCount) {
+          bestCount = count;
+          bestSurroundWall = wId;
+        }
+      });
+      if (bestSurroundWall !== WallId.NONE) {
+        cav.validRoom = true;
+        cav.wallId = bestSurroundWall;
+      }
+    }
+  }
+
+  // 4. Commit dynamic background walls to enclosed rooms & revert breached unenclosed tiles
+  let changedCount = 0;
+  let dirtyMinTx = width;
+  let dirtyMaxTx = 0;
+  let dirtyMinTy = height;
+  let dirtyMaxTy = 0;
+
+  const setTileWallIfChanged = (tileIdx: number, nextWallId: WallId) => {
+    if (walls[tileIdx] === nextWallId) return;
+    walls[tileIdx] = nextWallId;
+    changedCount++;
+    const tx = tileIdx % width;
+    const ty = Math.floor(tileIdx / width);
+    if (tx < dirtyMinTx) dirtyMinTx = tx;
+    if (tx > dirtyMaxTx) dirtyMaxTx = tx;
+    if (ty < dirtyMinTy) dirtyMinTy = ty;
+    if (ty > dirtyMaxTy) dirtyMaxTy = ty;
+  };
+
+  const validPerimeterWallMap = new Map<number, WallId>();
+
+  for (const cav of cavities) {
+    if (cav.validRoom && cav.wallId !== WallId.NONE) {
+      for (let i = 0; i < cav.tiles.length; i++) {
+        setTileWallIfChanged(cav.tiles[i], cav.wallId);
+      }
+      for (let i = 0; i < cav.perimeterTiles.length; i++) {
+        const pIdx = cav.perimeterTiles[i];
+        if (!validPerimeterWallMap.has(pIdx)) {
+          validPerimeterWallMap.set(pIdx, cav.wallId);
+        }
+      }
+    } else {
+      // Unenclosed / breached cavity: clear any dynamic room wall back to its natural wall
+      for (let i = 0; i < cav.tiles.length; i++) {
+        const tIdx = cav.tiles[i];
+        if (isDynamicRoomWall(walls[tIdx])) {
+          const tx = tIdx % width;
+          const ty = Math.floor(tIdx / width);
+          setTileWallIfChanged(tIdx, getNaturalBackgroundWallAt(world, tx, ty));
+        }
+      }
+    }
+  }
+
+  // Ensure doors, glass windows, and outline blocks touching valid rooms have seamless backing walls,
+  // while breached outline blocks not touching any valid room revert to natural walls
+  for (let ty = minY; ty <= maxY; ty++) {
+    const rowBase = ty * width;
+    for (let tx = minX; tx <= maxX; tx++) {
+      const idx = rowBase + tx;
+      if (!isRoomBoundaryTile(world, idx)) continue;
+
+      const assignedWall = validPerimeterWallMap.get(idx);
+      if (assignedWall !== undefined) {
+        setTileWallIfChanged(idx, assignedWall);
+      } else {
+        // Check if this boundary tile is an internal block completely inside a valid room
+        let adjacentValidWall = WallId.NONE;
+        const cardinals = [
+          [tx - 1, ty],
+          [tx + 1, ty],
+          [tx, ty - 1],
+          [tx, ty + 1],
+        ];
+        for (let c = 0; c < 4; c++) {
+          const cId = getCavityIdAt(cardinals[c][0], cardinals[c][1]);
+          if (cId > 0 && cavities[cId - 1]?.validRoom) {
+            adjacentValidWall = cavities[cId - 1].wallId;
+            break;
+          }
+        }
+        if (adjacentValidWall !== WallId.NONE) {
+          setTileWallIfChanged(idx, adjacentValidWall);
+        } else if (isDynamicRoomWall(walls[idx])) {
+          setTileWallIfChanged(idx, getNaturalBackgroundWallAt(world, tx, ty));
+        }
+      }
+    }
+  }
+
+  return {
+    changedCount,
+    minTx: dirtyMinTx,
+    maxTx: dirtyMaxTx,
+    minTy: dirtyMinTy,
+    maxTy: dirtyMaxTy,
+  };
+}

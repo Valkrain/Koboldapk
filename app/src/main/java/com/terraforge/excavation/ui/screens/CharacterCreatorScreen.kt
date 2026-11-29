@@ -34,12 +34,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.terraforge.excavation.R
+import com.terraforge.excavation.data.CharacterCatalog
 import com.terraforge.excavation.data.GameRegistry
 import com.terraforge.excavation.engine.AssetSpriteManager
 import com.terraforge.excavation.engine.AssetSpriteManager.drawCharacterFrame
 import com.terraforge.excavation.model.*
+import com.terraforge.excavation.ui.theme.JetBrainsMonoFamily
 import com.terraforge.excavation.ui.theme.TerraForgeColors
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 private data class ArmorPreviewKit(
     val id: String,
@@ -164,7 +167,7 @@ fun CharacterCreatorScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
-                            onClick = { draft = GameRegistry.randomizeCharacterCustomization() },
+                            onClick = { draft = CharacterCatalog.randomizeCharacterCustomization() },
                             modifier = Modifier
                                 .heightIn(min = 42.dp)
                                 .testTag("creator_randomize_button"),
@@ -537,7 +540,7 @@ private fun CharacterPartsAndColorsPanel(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(GameRegistry.CHARACTER_PART_SLOTS, key = { it.slot.key }) { slotSpec ->
+                items(CharacterCatalog.CHARACTER_PART_SLOTS, key = { it.slot.key }) { slotSpec ->
                     val currentVariantId = draft.parts[slotSpec.slot.key] ?: slotSpec.variants.first().id
                     val currentVariant = slotSpec.variants.find { it.id == currentVariantId }
                     Surface(
@@ -616,33 +619,53 @@ private fun CharacterPartsAndColorsPanel(
                 item {
                     PalettePickerCard(
                         title = "Fur & Scale Tone",
-                        presets = GameRegistry.FUR_PALETTES,
+                        presets = CharacterCatalog.FUR_PALETTES,
                         selectedId = draft.furPaletteId,
-                        onSelectPreset = { onUpdateDraft(draft.copy(furPaletteId = it)) }
+                        customHex = draft.customFurHex ?: "#C28452",
+                        isFx = false,
+                        onSelectPreset = { onUpdateDraft(draft.copy(furPaletteId = it)) },
+                        onSelectCustomHex = { hex ->
+                            onUpdateDraft(draft.copy(furPaletteId = "custom", customFurHex = hex))
+                        }
                     )
                 }
                 item {
                     PalettePickerCard(
                         title = "Cloth & Cloak",
-                        presets = GameRegistry.CLOTH_PALETTES,
+                        presets = CharacterCatalog.CLOTH_PALETTES,
                         selectedId = draft.clothPaletteId,
-                        onSelectPreset = { onUpdateDraft(draft.copy(clothPaletteId = it)) }
+                        customHex = draft.customClothHex ?: "#8B323C",
+                        isFx = false,
+                        onSelectPreset = { onUpdateDraft(draft.copy(clothPaletteId = it)) },
+                        onSelectCustomHex = { hex ->
+                            onUpdateDraft(draft.copy(clothPaletteId = "custom", customClothHex = hex))
+                        }
                     )
                 }
                 item {
                     PalettePickerCard(
                         title = "Armor Metal",
-                        presets = GameRegistry.ARMOR_PALETTES,
+                        presets = CharacterCatalog.ARMOR_PALETTES,
                         selectedId = draft.armorPaletteId,
-                        onSelectPreset = { onUpdateDraft(draft.copy(armorPaletteId = it)) }
+                        customHex = draft.customArmorHex ?: "#7B8794",
+                        isFx = false,
+                        onSelectPreset = { onUpdateDraft(draft.copy(armorPaletteId = it)) },
+                        onSelectCustomHex = { hex ->
+                            onUpdateDraft(draft.copy(armorPaletteId = "custom", customArmorHex = hex))
+                        }
                     )
                 }
                 item {
                     PalettePickerCard(
                         title = "Aura & Weapon FX",
-                        presets = GameRegistry.FX_PALETTES,
+                        presets = CharacterCatalog.FX_PALETTES,
                         selectedId = draft.fxPaletteId,
-                        onSelectPreset = { onUpdateDraft(draft.copy(fxPaletteId = it)) }
+                        customHex = draft.customFxHex ?: "#38BDF8",
+                        isFx = true,
+                        onSelectPreset = { onUpdateDraft(draft.copy(fxPaletteId = it)) },
+                        onSelectCustomHex = { hex ->
+                            onUpdateDraft(draft.copy(fxPaletteId = "custom", customFxHex = hex))
+                        }
                     )
                 }
             }
@@ -650,14 +673,44 @@ private fun CharacterPartsAndColorsPanel(
     }
 }
 
+private fun parseRgbFromHex(hex: String): Triple<Int, Int, Int> {
+    val clean = hex.trim().removePrefix("#")
+    val parsed = clean.toLongOrNull(16) ?: 0xC28452L
+    val r = ((parsed shr 16) and 0xFF).toInt()
+    val g = ((parsed shr 8) and 0xFF).toInt()
+    val b = (parsed and 0xFF).toInt()
+    return Triple(r, g, b)
+}
+
+private fun formatRgbToHex(r: Int, g: Int, b: Int): String {
+    return "#%02X%02X%02X".format(r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
+}
+
+private val CURATED_CUSTOM_SWATCHES = listOf(
+    "#D97706", "#DC2626", "#DB2777", "#7C3AED",
+    "#2563EB", "#0891B2", "#059669", "#65A30D",
+    "#E2E8F0", "#334155"
+)
+
 @Composable
 private fun PalettePickerCard(
     title: String,
     presets: List<NamedPalettePreset>,
     selectedId: String,
-    onSelectPreset: (String) -> Unit
+    customHex: String,
+    isFx: Boolean,
+    onSelectPreset: (String) -> Unit,
+    onSelectCustomHex: (String) -> Unit
 ) {
-    val active = presets.find { it.id == selectedId } ?: presets.first()
+    val isCustom = selectedId == "custom"
+    val activePreset = presets.find { it.id == selectedId } ?: presets.first()
+    var showCustomEditor by remember { mutableStateOf(isCustom) }
+    val derivedCustomRamp = remember(customHex, isFx) {
+        if (isFx) CharacterCatalog.deriveFxRampFromBaseHex(customHex)
+        else CharacterCatalog.deriveRampFromBaseHex(customHex)
+    }
+    val (rVal, gVal, bVal) = remember(customHex) { parseRgbFromHex(customHex) }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -670,18 +723,45 @@ private fun PalettePickerCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
                     color = TerraForgeColors.InkPrimary
                 )
-                Text(
-                    text = active.name,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = TerraForgeColors.InkSecondary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (isCustom) "Custom $customHex" else activePreset.name,
+                        fontFamily = if (isCustom) JetBrainsMonoFamily else null,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (isCustom) TerraForgeColors.WaxRuby else TerraForgeColors.InkSecondary
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                showCustomEditor = !showCustomEditor
+                                if (showCustomEditor && !isCustom) {
+                                    onSelectCustomHex(customHex)
+                                }
+                            },
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (showCustomEditor || isCustom) TerraForgeColors.WaxRuby else TerraForgeColors.ParchmentSurface,
+                        border = BorderStroke(1.dp, TerraForgeColors.LeatherBorder)
+                    ) {
+                        Text(
+                            text = if (showCustomEditor) "Hide Hex" else "Custom Hex",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (showCustomEditor || isCustom) TerraForgeColors.CreamHighlight else TerraForgeColors.InkPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
             Row(
@@ -691,7 +771,7 @@ private fun PalettePickerCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 presets.forEach { preset ->
-                    val isSelected = preset.id == selectedId
+                    val isSelected = !isCustom && preset.id == selectedId
                     Row(
                         modifier = Modifier
                             .size(width = 48.dp, height = 40.dp)
@@ -709,7 +789,116 @@ private fun PalettePickerCard(
                         Box(modifier = Modifier.weight(1f).fillMaxHeight().background(Color(preset.ramp.lightHex)))
                     }
                 }
+
+                // Custom derived 4-stop swatch chip
+                Row(
+                    modifier = Modifier
+                        .size(width = 56.dp, height = 40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(
+                            width = if (isCustom) 2.5.dp else 1.2.dp,
+                            color = if (isCustom) TerraForgeColors.WaxRuby else TerraForgeColors.LeatherBorder,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable {
+                            showCustomEditor = true
+                            onSelectCustomHex(customHex)
+                        }
+                ) {
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight().background(Color(derivedCustomRamp.outlineHex)))
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight().background(Color(derivedCustomRamp.darkHex)))
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight().background(Color(derivedCustomRamp.midHex)))
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight().background(Color(derivedCustomRamp.lightHex)))
+                }
+            }
+
+            if (showCustomEditor) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(TerraForgeColors.ParchmentSurface)
+                        .border(1.dp, TerraForgeColors.LeatherBorder.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    // Quick hex swatches
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        CURATED_CUSTOM_SWATCHES.forEach { swatchHex ->
+                            val (sr, sg, sb) = parseRgbFromHex(swatchHex)
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(sr, sg, sb))
+                                    .border(
+                                        width = if (customHex.equals(swatchHex, ignoreCase = true)) 2.dp else 1.dp,
+                                        color = if (customHex.equals(swatchHex, ignoreCase = true)) TerraForgeColors.WaxRuby else TerraForgeColors.LeatherBorder,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { onSelectCustomHex(swatchHex) }
+                            )
+                        }
+                    }
+
+                    // RGB Sliders driving automatic 4-stop ramp derivation
+                    RgbSliderRow("R", rVal, Color(0xFFDC2626)) { newR ->
+                        onSelectCustomHex(formatRgbToHex(newR, gVal, bVal))
+                    }
+                    RgbSliderRow("G", gVal, Color(0xFF16A34A)) { newG ->
+                        onSelectCustomHex(formatRgbToHex(rVal, newG, bVal))
+                    }
+                    RgbSliderRow("B", bVal, Color(0xFF2563EB)) { newB ->
+                        onSelectCustomHex(formatRgbToHex(rVal, gVal, newB))
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun RgbSliderRow(
+    channel: String,
+    value: Int,
+    accent: Color,
+    onChange: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = channel,
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.Black,
+            color = accent,
+            modifier = Modifier.width(14.dp)
+        )
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onChange(it.roundToInt()) },
+            valueRange = 0f..255f,
+            colors = SliderDefaults.colors(
+                thumbColor = accent,
+                activeTrackColor = accent
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .height(24.dp)
+        )
+        Text(
+            text = value.toString().padStart(3, ' '),
+            fontFamily = JetBrainsMonoFamily,
+            style = MaterialTheme.typography.labelSmall,
+            color = TerraForgeColors.InkPrimary,
+            modifier = Modifier.width(28.dp)
+        )
     }
 }

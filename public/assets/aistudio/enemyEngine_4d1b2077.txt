@@ -1,0 +1,2371 @@
+import {
+  ITEM_REGISTRY,
+  resolveBlockCollisionMode,
+} from '../constants/registry';
+import {
+  BiomeId,
+  BlockId,
+  DroppedPixelEntity,
+  EnemyArchetypeDefinition,
+  EnemyArchetypeId,
+  EnemyEntity,
+  FloatingTextEntity,
+  FluidType,
+  ParticleEntity,
+  PIXELS_PER_BLOCK_SIDE,
+  PlayerState,
+  WallId,
+} from '../types/game';
+import { isDynamicRoomWall } from './roomWallEngine';
+import {
+  getBiomeAtTile,
+  TILE_SIZE,
+  WorldBuffers,
+} from './worldGen';
+
+export const MAX_ACTIVE_ENEMIES = 5;
+export const ENEMY_SPAWN_INTERVAL_MS = 12000;
+export const SAFE_SPAWN_BED_RADIUS_TILES = 18;
+export const MIN_SPAWN_DIST_TILES = 16;
+export const MAX_SPAWN_DIST_TILES = 32;
+export const DESPAWN_DIST_TILES = 48;
+
+const SUB_PIXEL_SIZE = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+
+function getBlockAt(world: WorldBuffers, tx: number, ty: number): BlockId {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return BlockId.BEDROCK;
+  return world.blocks[ty * world.width + tx] as BlockId;
+}
+
+function getWallAt(world: WorldBuffers, tx: number, ty: number): WallId {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return WallId.NONE;
+  return world.walls[ty * world.width + tx] as WallId;
+}
+
+function getTileMetaAt(world: WorldBuffers, tx: number, ty: number): number {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height || !world.floraMeta) return 0;
+  return world.floraMeta[ty * world.width + tx];
+}
+
+function getFluidAt(world: WorldBuffers, tx: number, ty: number): FluidType {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return FluidType.NONE;
+  const idx = ty * world.width + tx;
+  if ((world.fluids[idx] ?? 0) <= 0.08) return FluidType.NONE;
+  return (world.fluidTypes[idx] as FluidType) ?? FluidType.NONE;
+}
+
+function getSurfaceBiomeAtColumn(world: WorldBuffers, tx: number): BiomeId {
+  const clampedTx = Math.max(0, Math.min(world.width - 1, tx));
+  const surfaceTy = world.surfaceHeights[clampedTx] ?? 54;
+  return getBiomeAtTile(clampedTx, surfaceTy, world.width, world.height, world.seed);
+}
+
+export const ENEMY_ARCHETYPES: Record<EnemyArchetypeId, EnemyArchetypeDefinition> = {
+  meadow_slime: {
+    id: 'meadow_slime',
+    name: 'Meadow Slime',
+    stratumLabel: 'Grasslands · Day',
+    maxHp: 32,
+    contactDamage: 7,
+    defense: 1,
+    speed: 1.15,
+    jumpVy: -5.4,
+    knockbackResistance: 0.1,
+    width: 18,
+    height: 14,
+    moveStyle: 'hopper',
+    dropItemId: 'gelatinous_core',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#14532D',
+    secondaryColor: '#16A34A',
+    primaryColor: '#22C55E',
+    accentColor: '#86EFAC',
+  },
+  night_wraith: {
+    id: 'night_wraith',
+    name: 'Night Wraith',
+    stratumLabel: 'Surface · Night',
+    maxHp: 46,
+    contactDamage: 12,
+    defense: 2,
+    speed: 1.45,
+    jumpVy: 0,
+    knockbackResistance: 0.2,
+    width: 20,
+    height: 26,
+    moveStyle: 'flyer',
+    dropItemId: 'shadow_essence',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#2E1065',
+    secondaryColor: '#4C1D95',
+    primaryColor: '#7E22CE',
+    accentColor: '#E9D5FF',
+    glowColor: 'rgba(168, 85, 247, 0.28)',
+  },
+  briar_beetle: {
+    id: 'briar_beetle',
+    name: 'Briar Beetle',
+    stratumLabel: 'Verdant Frontier · Day',
+    maxHp: 44,
+    contactDamage: 10,
+    defense: 4,
+    speed: 1.25,
+    jumpVy: -4.6,
+    knockbackResistance: 0.3,
+    width: 20,
+    height: 14,
+    moveStyle: 'walker',
+    dropItemId: 'chitin_husk',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#1A2E05',
+    secondaryColor: '#365314',
+    primaryColor: '#4D7C0F',
+    accentColor: '#BEF264',
+  },
+  timber_fang: {
+    id: 'timber_fang',
+    name: 'Timber Fang',
+    stratumLabel: 'Verdant Frontier · Night',
+    maxHp: 58,
+    contactDamage: 14,
+    defense: 3,
+    speed: 1.75,
+    jumpVy: -5.8,
+    knockbackResistance: 0.25,
+    width: 26,
+    height: 18,
+    moveStyle: 'walker',
+    dropItemId: 'chitin_husk',
+    dropMin: 1,
+    dropMax: 3,
+    darkColor: '#291306',
+    secondaryColor: '#542A10',
+    primaryColor: '#854D0E',
+    accentColor: '#FBBF24',
+  },
+  dune_scorpion: {
+    id: 'dune_scorpion',
+    name: 'Dune Scorpion',
+    stratumLabel: 'Scorched Dunes',
+    maxHp: 54,
+    contactDamage: 13,
+    defense: 4,
+    speed: 1.4,
+    jumpVy: -4.8,
+    knockbackResistance: 0.3,
+    width: 24,
+    height: 16,
+    moveStyle: 'walker',
+    dropItemId: 'venom_stinger',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#451A03',
+    secondaryColor: '#92400E',
+    primaryColor: '#D97706',
+    accentColor: '#A3E635',
+  },
+  scarab_flyer: {
+    id: 'scarab_flyer',
+    name: 'Scarab Flyer',
+    stratumLabel: 'Scorched Dunes · Night',
+    maxHp: 48,
+    contactDamage: 12,
+    defense: 3,
+    speed: 1.6,
+    jumpVy: 0,
+    knockbackResistance: 0.15,
+    width: 18,
+    height: 15,
+    moveStyle: 'flyer',
+    dropItemId: 'venom_stinger',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#451A03',
+    secondaryColor: '#78350F',
+    primaryColor: '#CA8A04',
+    accentColor: '#FEF08A',
+  },
+  cavern_bat: {
+    id: 'cavern_bat',
+    name: 'Cavern Bat',
+    stratumLabel: 'Shallow Underground',
+    maxHp: 38,
+    contactDamage: 10,
+    defense: 2,
+    speed: 1.65,
+    jumpVy: 0,
+    knockbackResistance: 0.1,
+    width: 18,
+    height: 14,
+    moveStyle: 'flyer',
+    dropItemId: 'echo_wing',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#1E293B',
+    secondaryColor: '#334155',
+    primaryColor: '#64748B',
+    accentColor: '#FB7185',
+  },
+  granite_crawler: {
+    id: 'granite_crawler',
+    name: 'Granite Crawler',
+    stratumLabel: 'Shallow Underground',
+    maxHp: 56,
+    contactDamage: 12,
+    defense: 5,
+    speed: 1.15,
+    jumpVy: -5.0,
+    knockbackResistance: 0.4,
+    width: 20,
+    height: 15,
+    moveStyle: 'walker',
+    dropItemId: 'chitin_husk',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#1E293B',
+    secondaryColor: '#334155',
+    primaryColor: '#64748B',
+    accentColor: '#38BDF8',
+    glowColor: 'rgba(56, 189, 248, 0.2)',
+  },
+  quartz_sentinel: {
+    id: 'quartz_sentinel',
+    name: 'Quartz Sentinel',
+    stratumLabel: 'Crystal Grottos',
+    maxHp: 82,
+    contactDamage: 17,
+    defense: 7,
+    speed: 1.35,
+    jumpVy: 0,
+    knockbackResistance: 0.45,
+    width: 22,
+    height: 28,
+    moveStyle: 'flyer',
+    dropItemId: 'resonant_geode',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#3B0764',
+    secondaryColor: '#6B21A8',
+    primaryColor: '#A855F7',
+    accentColor: '#F3E8FF',
+    glowColor: 'rgba(192, 132, 252, 0.32)',
+  },
+  spore_stalker: {
+    id: 'spore_stalker',
+    name: 'Spore Stalker',
+    stratumLabel: 'Mycelial Abyss',
+    maxHp: 96,
+    contactDamage: 19,
+    defense: 6,
+    speed: 1.4,
+    jumpVy: -5.8,
+    knockbackResistance: 0.35,
+    width: 20,
+    height: 22,
+    moveStyle: 'hopper',
+    dropItemId: 'bioluminescent_gland',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#064E3B',
+    secondaryColor: '#047857',
+    primaryColor: '#10B981',
+    accentColor: '#A7F3D0',
+    glowColor: 'rgba(16, 185, 129, 0.28)',
+  },
+  abyssal_floater: {
+    id: 'abyssal_floater',
+    name: 'Abyssal Floater',
+    stratumLabel: 'Mycelial Abyss',
+    maxHp: 88,
+    contactDamage: 18,
+    defense: 5,
+    speed: 1.3,
+    jumpVy: 0,
+    knockbackResistance: 0.25,
+    width: 20,
+    height: 24,
+    moveStyle: 'flyer',
+    dropItemId: 'bioluminescent_gland',
+    dropMin: 1,
+    dropMax: 3,
+    darkColor: '#1E1B4B',
+    secondaryColor: '#312E81',
+    primaryColor: '#4F46E5',
+    accentColor: '#34D399',
+    glowColor: 'rgba(52, 211, 153, 0.3)',
+  },
+  magma_imp: {
+    id: 'magma_imp',
+    name: 'Magma Imp',
+    stratumLabel: 'Obsidian Underworld',
+    maxHp: 115,
+    contactDamage: 23,
+    defense: 8,
+    speed: 1.65,
+    jumpVy: 0,
+    knockbackResistance: 0.35,
+    width: 20,
+    height: 22,
+    moveStyle: 'flyer',
+    dropItemId: 'infernal_cinder_heart',
+    dropMin: 1,
+    dropMax: 2,
+    darkColor: '#450A0A',
+    secondaryColor: '#991B1B',
+    primaryColor: '#EF4444',
+    accentColor: '#FDE047',
+    glowColor: 'rgba(249, 115, 22, 0.34)',
+  },
+  basalt_brute: {
+    id: 'basalt_brute',
+    name: 'Basalt Brute',
+    stratumLabel: 'Obsidian Underworld',
+    maxHp: 145,
+    contactDamage: 26,
+    defense: 11,
+    speed: 1.15,
+    jumpVy: -5.2,
+    knockbackResistance: 0.6,
+    width: 28,
+    height: 28,
+    moveStyle: 'walker',
+    dropItemId: 'infernal_cinder_heart',
+    dropMin: 1,
+    dropMax: 3,
+    darkColor: '#18181B',
+    secondaryColor: '#27272A',
+    primaryColor: '#52525B',
+    accentColor: '#F97316',
+    glowColor: 'rgba(239, 68, 68, 0.3)',
+  },
+};
+
+function isShelterInteriorWall(wallId: WallId): boolean {
+  return (
+    isDynamicRoomWall(wallId) ||
+    wallId === WallId.WOOD_HOUSE_WALL ||
+    wallId === WallId.BRICK_HOUSE_WALL
+  );
+}
+
+function isNearPlacedBed(world: WorldBuffers, tx: number, ty: number, radiusTiles: number): boolean {
+  const minTx = Math.max(0, tx - radiusTiles);
+  const maxTx = Math.min(world.width - 1, tx + radiusTiles);
+  const minTy = Math.max(0, ty - radiusTiles);
+  const maxTy = Math.min(world.height - 1, ty + radiusTiles);
+  const rSq = radiusTiles * radiusTiles;
+
+  for (let y = minTy; y <= maxTy; y++) {
+    for (let x = minTx; x <= maxTx; x++) {
+      if (getBlockAt(world, x, y) === BlockId.BED) {
+        const dx = x - tx;
+        const dy = y - ty;
+        if (dx * dx + dy * dy <= rSq) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function pickEnemyArchetypeForTile(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  sunBrightness: number
+): EnemyArchetypeId {
+  const surfaceTy = world.surfaceHeights[Math.max(0, Math.min(world.width - 1, tx))] ?? 54;
+  const isDaytime = sunBrightness >= 0.42;
+
+  // Surface stratum
+  if (ty <= surfaceTy + 4) {
+    const surfaceBiome = getSurfaceBiomeAtColumn(world, tx);
+    if (surfaceBiome === 'scorched_dunes') {
+      if (isDaytime) return 'dune_scorpion';
+      return Math.random() < 0.55 ? 'scarab_flyer' : 'dune_scorpion';
+    }
+    if (surfaceBiome === 'verdant_frontier' || surfaceBiome === 'frostpeak_tundra') {
+      if (isDaytime) return 'briar_beetle';
+      return Math.random() < 0.65 ? 'timber_fang' : 'night_wraith';
+    }
+    // Sunlit Grasslands
+    return isDaytime ? 'meadow_slime' : 'night_wraith';
+  }
+
+  // Subterranean strata by depth and biome
+  const depthRatio = ty / world.height;
+  const tileBiome = getBiomeAtTile(tx, ty, world.width, world.height, world.seed);
+
+  if (tileBiome === 'obsidian_underworld' || depthRatio >= 0.78) {
+    return Math.random() < 0.52 ? 'magma_imp' : 'basalt_brute';
+  }
+  if (tileBiome === 'mycelial_abyss' || depthRatio >= 0.54) {
+    return Math.random() < 0.52 ? 'spore_stalker' : 'abyssal_floater';
+  }
+  if (tileBiome === 'crystal_grottos' || depthRatio >= 0.31) {
+    return Math.random() < 0.62 ? 'quartz_sentinel' : 'cavern_bat';
+  }
+
+  // Shallow underground caverns
+  return Math.random() < 0.52 ? 'cavern_bat' : 'granite_crawler';
+}
+
+function isTilePassableForSpawn(world: WorldBuffers, tx: number, ty: number): boolean {
+  if (tx < 2 || tx >= world.width - 2 || ty < 2 || ty >= world.height - 2) return false;
+  const blockId = getBlockAt(world, tx, ty);
+  const meta = getTileMetaAt(world, tx, ty);
+  if (resolveBlockCollisionMode(blockId, meta) !== 'none') return false;
+  if (blockId === BlockId.CACTUS || blockId === BlockId.TORCH) return false;
+  const fluid = getFluidAt(world, tx, ty);
+  if (fluid === FluidType.MAGMA || fluid === FluidType.ACID) return false;
+  return true;
+}
+
+function hasSolidFootingAt(world: WorldBuffers, tx: number, ty: number): boolean {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return false;
+  const blockId = getBlockAt(world, tx, ty);
+  const meta = getTileMetaAt(world, tx, ty);
+  const mode = resolveBlockCollisionMode(blockId, meta);
+  return mode === 'solid' || mode === 'platform_walkthrough';
+}
+
+export function trySpawnEnemyTick(
+  world: WorldBuffers,
+  enemies: EnemyEntity[],
+  player: PlayerState,
+  cameraX: number,
+  cameraY: number,
+  viewWorldW: number,
+  viewWorldH: number,
+  sunBrightness: number
+): void {
+  if (enemies.length >= MAX_ACTIVE_ENEMIES) return;
+
+  const playerCenterTx = Math.floor((player.x + player.width * 0.5) / TILE_SIZE);
+  const playerCenterTy = Math.floor((player.y + player.height * 0.5) / TILE_SIZE);
+  const playerSurfaceTy =
+    world.surfaceHeights[Math.max(0, Math.min(world.width - 1, playerCenterTx))] ?? 54;
+  const isDaytime = sunBrightness >= 0.42;
+  const playerOnSurface = playerCenterTy <= playerSurfaceTy + 6;
+  const playerSurfaceBiome = getSurfaceBiomeAtColumn(world, playerCenterTx);
+
+  // Calmer daytime surface limit: max 2 active enemies while player is on peaceful daytime Grasslands
+  if (
+    isDaytime &&
+    playerOnSurface &&
+    playerSurfaceBiome === 'grasslands' &&
+    enemies.length >= 2
+  ) {
+    return;
+  }
+
+  const spawnBedTx = Math.floor(player.spawnX / TILE_SIZE);
+  const spawnBedTy = Math.floor(player.spawnY / TILE_SIZE);
+
+  for (let attempt = 0; attempt < 26; attempt++) {
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    const distX =
+      MIN_SPAWN_DIST_TILES +
+      Math.floor(Math.random() * (MAX_SPAWN_DIST_TILES - MIN_SPAWN_DIST_TILES + 1));
+    const tx = playerCenterTx + dir * distX;
+
+    let ty: number;
+    if (playerOnSurface && Math.random() < 0.78) {
+      const colSurfaceTy =
+        world.surfaceHeights[Math.max(0, Math.min(world.width - 1, tx))] ?? playerSurfaceTy;
+      ty = colSurfaceTy - 1;
+    } else {
+      const offsetY = Math.floor((Math.random() - 0.45) * 24);
+      ty = playerCenterTy + offsetY;
+    }
+
+    if (tx < 4 || tx >= world.width - 4 || ty < 4 || ty >= world.height - 4) continue;
+
+    // Ensure candidate tile is outside the active camera viewport (with a 2-tile margin)
+    const worldX = tx * TILE_SIZE;
+    const worldY = ty * TILE_SIZE;
+    if (
+      worldX >= cameraX - TILE_SIZE * 2 &&
+      worldX <= cameraX + viewWorldW + TILE_SIZE * 2 &&
+      worldY >= cameraY - TILE_SIZE * 2 &&
+      worldY <= cameraY + viewWorldH + TILE_SIZE * 2
+    ) {
+      continue;
+    }
+
+    // Safe-zone check 1: never spawn inside enclosed rooms / player shelter walls
+    const wallHere = getWallAt(world, tx, ty);
+    const wallAbove = getWallAt(world, tx, ty - 1);
+    if (isShelterInteriorWall(wallHere) || isShelterInteriorWall(wallAbove)) {
+      continue;
+    }
+
+    // Safe-zone check 2: never spawn within 18 tiles of player's active spawn point or any placed Bed
+    const distToSpawnSq =
+      (tx - spawnBedTx) * (tx - spawnBedTx) + (ty - spawnBedTy) * (ty - spawnBedTy);
+    if (distToSpawnSq <= SAFE_SPAWN_BED_RADIUS_TILES * SAFE_SPAWN_BED_RADIUS_TILES) {
+      continue;
+    }
+    if (isNearPlacedBed(world, tx, ty, SAFE_SPAWN_BED_RADIUS_TILES)) {
+      continue;
+    }
+
+    const archetypeId = pickEnemyArchetypeForTile(world, tx, ty, sunBrightness);
+    const def = ENEMY_ARCHETYPES[archetypeId];
+
+    // Check clearance for the enemy's tile footprint (including 2-tile-wide brutes/wolves)
+    const needsTwoTileWidth = def.width > TILE_SIZE + 4;
+    if (
+      !isTilePassableForSpawn(world, tx, ty) ||
+      !isTilePassableForSpawn(world, tx, ty - 1) ||
+      (needsTwoTileWidth &&
+        (!isTilePassableForSpawn(world, tx + 1, ty) ||
+          !isTilePassableForSpawn(world, tx + 1, ty - 1)))
+    ) {
+      continue;
+    }
+
+    if (def.moveStyle !== 'flyer') {
+      // Ground hoppers and walkers require solid footing directly below
+      let foundFloorTy = -1;
+      for (let scanTy = ty; scanTy <= Math.min(world.height - 3, ty + 6); scanTy++) {
+        if (
+          isTilePassableForSpawn(world, tx, scanTy) &&
+          isTilePassableForSpawn(world, tx, scanTy - 1) &&
+          hasSolidFootingAt(world, tx, scanTy + 1) &&
+          !isShelterInteriorWall(getWallAt(world, tx, scanTy))
+        ) {
+          foundFloorTy = scanTy;
+          break;
+        }
+      }
+      if (foundFloorTy === -1) continue;
+      ty = foundFloorTy;
+    }
+
+    const spawnX = tx * TILE_SIZE + (TILE_SIZE - def.width) * 0.5;
+    const spawnY = (ty + 1) * TILE_SIZE - def.height - 0.01;
+
+    enemies.push({
+      id: `enemy-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      archetypeId,
+      x: spawnX,
+      y: spawnY,
+      vx: 0,
+      vy: 0,
+      width: def.width,
+      height: def.height,
+      hp: def.maxHp,
+      maxHp: def.maxHp,
+      facing: player.x >= spawnX ? 1 : -1,
+      onGround: false,
+      wasOnGround: false,
+      movePhase: 'idle',
+      phaseTimerMs: 900 + Math.random() * 450,
+      phaseDurationMs: 1100,
+      hopCycleIndex: 0,
+      animPhase: Math.random() * Math.PI * 2,
+      aiTimerMs: 650 + Math.random() * 600,
+      hitFlashTimerMs: 0,
+      invulnerableTimerMs: 0,
+      despawnTimerMs: 0,
+    });
+    return;
+  }
+}
+
+export type PerPixelMoverFn = (
+  world: WorldBuffers,
+  entity: {
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    width: number;
+    height: number;
+    onGround: boolean;
+  },
+  dropThroughPlatforms: boolean,
+  maxStepUpSubPixels: number,
+  dtFactor: number
+) => { collidedX: boolean; collidedY: boolean; landedOnGround: boolean };
+
+function emitEnemyMoveParticles(
+  particles: ParticleEntity[],
+  originX: number,
+  originY: number,
+  spreadW: number,
+  count: number,
+  colorA: string,
+  colorB: string,
+  upwardSpeed: number,
+  spreadVx: number,
+  gravity = 0.12
+): void {
+  if (particles.length > 140) return;
+  for (let i = 0; i < count; i++) {
+    const ttl = 14 + Math.floor(Math.random() * 10);
+    particles.push({
+      x: originX + (Math.random() - 0.5) * spreadW,
+      y: originY + (Math.random() - 0.5) * 3,
+      vx: (Math.random() - 0.5) * spreadVx,
+      vy: -upwardSpeed * (0.55 + Math.random() * 0.75),
+      size: 2.0 + Math.random() * 1.1,
+      color: i % 2 === 0 ? colorA : colorB,
+      alpha: 0.92,
+      ttl,
+      maxTtl: ttl,
+      gravity,
+    });
+  }
+}
+
+export function stepEnemiesAIAndPhysics(
+  world: WorldBuffers,
+  enemies: EnemyEntity[],
+  player: PlayerState,
+  dtMs: number,
+  dtFactor: number,
+  sunBrightness: number,
+  moveEntityWithPerPixelCollisions: PerPixelMoverFn,
+  particles: ParticleEntity[],
+  onPlayerDamaged: (damage: number, knockbackDir: 1 | -1, sourceName: string) => void
+): void {
+  const playerCenterX = player.x + player.width * 0.5;
+  const playerCenterY = player.y + player.height * 0.5;
+  const isDaytime = sunBrightness >= 0.42;
+
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const enemy = enemies[i];
+    const def = ENEMY_ARCHETYPES[enemy.archetypeId];
+    enemy.animPhase += dtMs * 0.0085;
+    enemy.hitFlashTimerMs = Math.max(0, enemy.hitFlashTimerMs - dtMs);
+    enemy.invulnerableTimerMs = Math.max(0, enemy.invulnerableTimerMs - dtMs);
+    enemy.aiTimerMs -= dtMs;
+    enemy.phaseTimerMs = Math.max(0, enemy.phaseTimerMs - dtMs);
+
+    const enemyCenterX = enemy.x + enemy.width * 0.5;
+    const enemyCenterY = enemy.y + enemy.height * 0.5;
+    const enemyFootY = enemy.y + enemy.height;
+    const dx = playerCenterX - enemyCenterX;
+    const dy = playerCenterY - enemyCenterY;
+    const distTiles = Math.hypot(dx, dy) / TILE_SIZE;
+
+    // Despawn enemies that fall far behind (> 48 tiles away for > 6 seconds)
+    if (distTiles > DESPAWN_DIST_TILES) {
+      enemy.despawnTimerMs += dtMs;
+      if (enemy.despawnTimerMs >= 6000 || distTiles > DESPAWN_DIST_TILES + 14) {
+        enemies.splice(i, 1);
+        continue;
+      }
+    } else {
+      enemy.despawnTimerMs = Math.max(0, enemy.despawnTimerMs - dtMs * 0.5);
+    }
+
+    // Nocturnal Night Wraiths dissolve into mist if caught in bright daytime sunlight off-screen
+    if (enemy.archetypeId === 'night_wraith' && isDaytime && distTiles > 18) {
+      enemies.splice(i, 1);
+      continue;
+    }
+
+    const dirToPlayer: 1 | -1 = dx >= 0 ? 1 : -1;
+    // Update facing except when committed to an active leap/pounce or locked in windup
+    if (
+      Math.abs(dx) > 4 &&
+      enemy.movePhase !== 'active' &&
+      !(def.moveStyle === 'hopper' && !enemy.onGround)
+    ) {
+      enemy.facing = dirToPlayer;
+    }
+
+    const isKnockedBack = enemy.invulnerableTimerMs > 0;
+
+    if (def.moveStyle === 'hopper') {
+      // 1. GELATINOUS & FUNGAL HOPPERS (meadow_slime, spore_stalker):
+      // Stationary ground pause between jumps -> windup jiggle -> alternating (Low/Long vs High/Steep) ballistic jump -> landing squash
+      enemy.vy = Math.min(9.2, enemy.vy + 0.34 * dtFactor);
+      const isHighVaultJump = (enemy.hopCycleIndex & 1) === 1;
+
+      if (enemy.onGround) {
+        if (!isKnockedBack) {
+          enemy.vx = 0;
+        } else {
+          enemy.vx *= Math.pow(0.75, dtFactor);
+        }
+
+        if (!enemy.wasOnGround || enemy.movePhase === 'active') {
+          // Just touched down from a jump: enter landing squash recovery & burst droplets/spores
+          const recoverDur = isHighVaultJump ? 320 : 230;
+          enemy.movePhase = 'recover';
+          enemy.phaseDurationMs = recoverDur;
+          enemy.phaseTimerMs = recoverDur;
+          if (!isKnockedBack) enemy.vx = 0;
+          emitEnemyMoveParticles(
+            particles,
+            enemyCenterX,
+            enemyFootY - 1,
+            enemy.width * (isHighVaultJump ? 0.95 : 0.78),
+            isHighVaultJump ? 7 : 4,
+            def.accentColor,
+            def.primaryColor,
+            isHighVaultJump ? 2.05 : 1.45,
+            isHighVaultJump ? 3.4 : 2.5
+          );
+        } else if (enemy.movePhase === 'recover') {
+          if (enemy.phaseTimerMs <= 0) {
+            // Advance to the next alternating jump profile and pause stationary before the next windup
+            enemy.hopCycleIndex = (enemy.hopCycleIndex + 1) % 2;
+            enemy.movePhase = 'idle';
+            const pauseDur =
+              enemy.archetypeId === 'meadow_slime'
+                ? 1150 + Math.random() * 380
+                : 980 + Math.random() * 320;
+            enemy.phaseDurationMs = pauseDur;
+            enemy.phaseTimerMs = pauseDur;
+          }
+        } else if (enemy.movePhase === 'idle') {
+          // Stationary pause between jumps — rests in place until pause timer expires
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.facing = dirToPlayer;
+            const windupDur = isHighVaultJump ? 580 : 380;
+            enemy.movePhase = 'windup';
+            enemy.phaseDurationMs = windupDur;
+            enemy.phaseTimerMs = windupDur;
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyFootY - 2,
+              enemy.width * 0.6,
+              isHighVaultJump ? 3 : 2,
+              def.accentColor,
+              def.secondaryColor,
+              isHighVaultJump ? 1.3 : 1.0,
+              isHighVaultJump ? 1.9 : 1.4
+            );
+          }
+        } else if (enemy.movePhase === 'windup') {
+          // Shed occasional tiny jiggle droplet midway through the shake windup
+          if (
+            enemy.phaseTimerMs > 160 &&
+            enemy.phaseTimerMs < 260 &&
+            Math.random() < (isHighVaultJump ? 0.35 : 0.22) * dtFactor
+          ) {
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyCenterY,
+              enemy.width * 0.7,
+              1,
+              def.accentColor,
+              def.primaryColor,
+              1.15,
+              2.1
+            );
+          }
+          if (enemy.phaseTimerMs <= 0) {
+            // Launch into alternating ballistic jump arc:
+            // Even jump (0): Low height (0.72x jumpVy) & Long forward skim arc (2.28x speed)
+            // Odd jump  (1): High vaulting height (1.28x jumpVy) & Steep narrow arc (1.28x speed)
+            const heightMult = isHighVaultJump ? 1.28 : 0.72;
+            const arcSpeedMult = isHighVaultJump
+              ? 1.24 + Math.random() * 0.12
+              : 2.22 + Math.random() * 0.16;
+
+            enemy.movePhase = 'active';
+            enemy.phaseDurationMs = isHighVaultJump ? 820 : 560;
+            enemy.phaseTimerMs = enemy.phaseDurationMs;
+            enemy.vy = def.jumpVy * heightMult;
+            enemy.vx = enemy.facing * (def.speed * arcSpeedMult);
+            enemy.onGround = false;
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyFootY - 1,
+              enemy.width * 0.8,
+              isHighVaultJump ? 7 : 5,
+              def.primaryColor,
+              def.accentColor,
+              isHighVaultJump ? 2.35 : 1.75,
+              isHighVaultJump ? 3.5 : 2.9
+            );
+          }
+        }
+      } else {
+        // Airborne ballistic trajectory
+        if (enemy.movePhase !== 'active') {
+          enemy.movePhase = 'active';
+          enemy.phaseDurationMs = isHighVaultJump ? 820 : 560;
+          enemy.phaseTimerMs = enemy.phaseDurationMs;
+        }
+      }
+
+      const prevOnGround = enemy.onGround;
+      moveEntityWithPerPixelCollisions(world, enemy, false, 3, dtFactor);
+      enemy.wasOnGround = prevOnGround;
+    } else if (enemy.archetypeId === 'timber_fang') {
+      // 2. POUNCING LUPINE PREDATOR (timber_fang):
+      // Stalking prowl (idle) -> low crouch shake telegraph (windup) -> ferocious leap pounce (active) -> landing skid (recover)
+      enemy.vy = Math.min(9.5, enemy.vy + 0.35 * dtFactor);
+
+      if (enemy.movePhase === 'idle') {
+        const targetVx = dirToPlayer * (def.speed * 0.85);
+        enemy.vx += (targetVx - enemy.vx) * Math.min(1, 0.18 * dtFactor);
+        if (
+          enemy.onGround &&
+          enemy.phaseTimerMs <= 0 &&
+          distTiles >= 2.0 &&
+          distTiles <= 10.5
+        ) {
+          enemy.facing = dirToPlayer;
+          enemy.movePhase = 'windup';
+          enemy.phaseDurationMs = 380;
+          enemy.phaseTimerMs = 380;
+          if (!isKnockedBack) enemy.vx = 0;
+          emitEnemyMoveParticles(
+            particles,
+            enemyCenterX - enemy.facing * 5,
+            enemyFootY - 1,
+            10,
+            3,
+            '#D6C5A3',
+            def.secondaryColor,
+            1.2,
+            2.2
+          );
+        }
+      } else if (enemy.movePhase === 'windup') {
+        if (!isKnockedBack) enemy.vx = 0;
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'active';
+          enemy.phaseDurationMs = 540;
+          enemy.phaseTimerMs = 540;
+          enemy.vx = enemy.facing * (def.speed * 2.15);
+          enemy.vy = -4.3;
+          enemy.onGround = false;
+          emitEnemyMoveParticles(
+            particles,
+            enemyCenterX,
+            enemyFootY - 1,
+            enemy.width * 0.7,
+            6,
+            '#D6C5A3',
+            def.primaryColor,
+            1.8,
+            3.1
+          );
+        }
+      } else if (enemy.movePhase === 'active') {
+        if ((enemy.onGround && !enemy.wasOnGround) || enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'recover';
+          enemy.phaseDurationMs = 260;
+          enemy.phaseTimerMs = 260;
+          if (!isKnockedBack) enemy.vx *= 0.25;
+          emitEnemyMoveParticles(
+            particles,
+            enemyCenterX,
+            enemyFootY - 1,
+            enemy.width * 0.7,
+            4,
+            '#D6C5A3',
+            def.darkColor,
+            1.3,
+            2.4
+          );
+        }
+      } else if (enemy.movePhase === 'recover') {
+        if (!isKnockedBack) enemy.vx *= Math.pow(0.65, dtFactor);
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'idle';
+          const prowlDur = 1050 + Math.random() * 500;
+          enemy.phaseDurationMs = prowlDur;
+          enemy.phaseTimerMs = prowlDur;
+        }
+      }
+
+      const prevOnGround = enemy.onGround;
+      const res = moveEntityWithPerPixelCollisions(world, enemy, false, 4, dtFactor);
+      enemy.wasOnGround = prevOnGround;
+      if (res.collidedX && enemy.onGround && enemy.movePhase === 'idle') {
+        enemy.vy = def.jumpVy;
+        enemy.onGround = false;
+      }
+    } else if (enemy.archetypeId === 'basalt_brute') {
+      // 3. HEAVY TECTONIC GOLEM (basalt_brute):
+      // Deliberate rhythmic stomp: planted stance (idle) -> shoulder heave (windup) -> heavy stride surge (active) -> seismic stomp impact (recover)
+      enemy.vy = Math.min(9.6, enemy.vy + 0.36 * dtFactor);
+
+      if (enemy.movePhase === 'idle') {
+        if (!isKnockedBack) enemy.vx = 0;
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.facing = dirToPlayer;
+          enemy.movePhase = 'windup';
+          enemy.phaseDurationMs = 260;
+          enemy.phaseTimerMs = 260;
+        }
+      } else if (enemy.movePhase === 'windup') {
+        if (!isKnockedBack) enemy.vx = 0;
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'active';
+          enemy.phaseDurationMs = 380;
+          enemy.phaseTimerMs = 380;
+          enemy.vx = enemy.facing * (def.speed * 1.6);
+        }
+      } else if (enemy.movePhase === 'active') {
+        const targetVx = enemy.facing * (def.speed * 1.55);
+        enemy.vx += (targetVx - enemy.vx) * Math.min(1, 0.25 * dtFactor);
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'recover';
+          enemy.phaseDurationMs = 300;
+          enemy.phaseTimerMs = 300;
+          if (!isKnockedBack) enemy.vx = 0;
+          if (enemy.onGround) {
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyFootY - 1,
+              enemy.width * 0.9,
+              6,
+              def.accentColor,
+              def.primaryColor,
+              1.75,
+              3.2
+            );
+          }
+        }
+      } else if (enemy.movePhase === 'recover') {
+        if (!isKnockedBack) enemy.vx = 0;
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'idle';
+          enemy.phaseDurationMs = 320;
+          enemy.phaseTimerMs = 320;
+        }
+      }
+
+      const prevOnGround = enemy.onGround;
+      const res = moveEntityWithPerPixelCollisions(world, enemy, false, 4, dtFactor);
+      enemy.wasOnGround = prevOnGround;
+      if (res.collidedX && enemy.onGround) {
+        enemy.vy = def.jumpVy;
+        enemy.onGround = false;
+      }
+    } else if (def.moveStyle === 'walker') {
+      // 4. CHITIN & CARAPACE SKITTERERS (briar_beetle, dune_scorpion, granite_crawler):
+      // Stop-and-go insectoid cadence: stationary alert pause (idle) -> optional strike coil (windup) -> rapid multi-legged skitter burst (active)
+      enemy.vy = Math.min(9.5, enemy.vy + 0.35 * dtFactor);
+
+      if (enemy.movePhase === 'idle') {
+        if (!isKnockedBack) enemy.vx = 0;
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.facing = dirToPlayer;
+          if (distTiles <= 4.8) {
+            enemy.movePhase = 'windup';
+            enemy.phaseDurationMs = 220;
+            enemy.phaseTimerMs = 220;
+          } else {
+            enemy.movePhase = 'active';
+            const burstDur = 520 + Math.random() * 200;
+            enemy.phaseDurationMs = burstDur;
+            enemy.phaseTimerMs = burstDur;
+            if (enemy.onGround) {
+              emitEnemyMoveParticles(
+                particles,
+                enemyCenterX,
+                enemyFootY - 1,
+                enemy.width * 0.65,
+                2,
+                def.secondaryColor,
+                def.accentColor,
+                1.1,
+                2.0
+              );
+            }
+          }
+        }
+      } else if (enemy.movePhase === 'windup') {
+        if (!isKnockedBack) enemy.vx = 0;
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'active';
+          enemy.phaseDurationMs = 460;
+          enemy.phaseTimerMs = 460;
+          enemy.vx = enemy.facing * (def.speed * 1.65);
+          if (enemy.onGround) {
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyFootY - 1,
+              enemy.width * 0.75,
+              4,
+              def.accentColor,
+              def.primaryColor,
+              1.4,
+              2.6
+            );
+          }
+        }
+      } else {
+        // 'active' skitter burst
+        const burstMult = enemy.phaseDurationMs <= 470 ? 1.65 : 1.42;
+        const targetVx = enemy.facing * (def.speed * burstMult);
+        enemy.vx += (targetVx - enemy.vx) * Math.min(1, 0.28 * dtFactor);
+        if (enemy.phaseTimerMs <= 0) {
+          enemy.movePhase = 'idle';
+          const pauseDur = 280 + Math.random() * 170;
+          enemy.phaseDurationMs = pauseDur;
+          enemy.phaseTimerMs = pauseDur;
+          if (!isKnockedBack) enemy.vx = 0;
+        }
+      }
+
+      const prevOnGround = enemy.onGround;
+      const res = moveEntityWithPerPixelCollisions(world, enemy, false, 4, dtFactor);
+      enemy.wasOnGround = prevOnGround;
+      if (res.collidedX && enemy.onGround && enemy.movePhase === 'active') {
+        enemy.vy = def.jumpVy;
+        enemy.onGround = false;
+      }
+    } else {
+      // 5. DISTINCT FLYER FAMILIES:
+      const distPx = Math.max(12, Math.hypot(dx, dy));
+
+      if (enemy.archetypeId === 'abyssal_floater') {
+        // 5a. Medusa Jet-Propulsion Pulse (abyssal_floater):
+        // Bell contraction drift (windup) -> strong rhythmic propulsion jet burst (active) -> coast (idle)
+        if (enemy.movePhase === 'idle') {
+          enemy.vx *= Math.pow(0.92, dtFactor);
+          enemy.vy = enemy.vy * Math.pow(0.92, dtFactor) + 0.04 * dtFactor;
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'windup';
+            enemy.phaseDurationMs = 460;
+            enemy.phaseTimerMs = 460;
+          }
+        } else if (enemy.movePhase === 'windup') {
+          enemy.vx *= Math.pow(0.88, dtFactor);
+          enemy.vy = enemy.vy * Math.pow(0.88, dtFactor) + 0.05 * dtFactor;
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'active';
+            enemy.phaseDurationMs = 540;
+            enemy.phaseTimerMs = 540;
+            enemy.vx = (dx / distPx) * (def.speed * 1.75);
+            enemy.vy = (dy / distPx) * (def.speed * 1.55) - 0.65;
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyFootY - 2,
+              enemy.width * 0.6,
+              4,
+              def.accentColor,
+              def.primaryColor,
+              0.6,
+              1.8,
+              0.03
+            );
+          }
+        } else {
+          // 'active' jet glide
+          enemy.vx *= Math.pow(0.96, dtFactor);
+          enemy.vy *= Math.pow(0.96, dtFactor);
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'idle';
+            enemy.phaseDurationMs = 420;
+            enemy.phaseTimerMs = 420;
+          }
+        }
+      } else if (
+        enemy.archetypeId === 'cavern_bat' ||
+        enemy.archetypeId === 'scarab_flyer'
+      ) {
+        // 5b. Erratic Flutter & Diagonal Swoop Dive (cavern_bat, scarab_flyer):
+        if (enemy.movePhase === 'idle') {
+          const hoverTargetY = playerCenterY - 28;
+          const hoverDy = hoverTargetY - enemyCenterY;
+          const desiredVx = Math.abs(dx) > 6 ? (dx / distPx) * (def.speed * 0.88) : 0;
+          const flutterBob = Math.sin(enemy.animPhase * 2.6) * 0.95;
+          const desiredVy = (hoverDy / Math.max(16, Math.abs(hoverDy))) * (def.speed * 0.7) + flutterBob;
+          enemy.vx += (desiredVx - enemy.vx) * Math.min(1, 0.14 * dtFactor);
+          enemy.vy += (desiredVy - enemy.vy) * Math.min(1, 0.14 * dtFactor);
+
+          if (enemy.phaseTimerMs <= 0 && distTiles <= 9.5) {
+            enemy.facing = dirToPlayer;
+            enemy.movePhase = 'windup';
+            enemy.phaseDurationMs = 260;
+            enemy.phaseTimerMs = 260;
+          }
+        } else if (enemy.movePhase === 'windup') {
+          enemy.vx *= Math.pow(0.75, dtFactor);
+          enemy.vy = -0.35;
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'active';
+            enemy.phaseDurationMs = 460;
+            enemy.phaseTimerMs = 460;
+            enemy.vx = (dx / distPx) * (def.speed * 1.75);
+            enemy.vy = (dy / distPx) * (def.speed * 1.65);
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyCenterY,
+              enemy.width * 0.6,
+              3,
+              def.accentColor,
+              def.secondaryColor,
+              0.8,
+              2.2,
+              0.04
+            );
+          }
+        } else if (enemy.movePhase === 'active') {
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'recover';
+            enemy.phaseDurationMs = 320;
+            enemy.phaseTimerMs = 320;
+          }
+        } else {
+          // 'recover' pull-up climb
+          enemy.vx *= Math.pow(0.9, dtFactor);
+          enemy.vy += (-1.1 - enemy.vy) * Math.min(1, 0.16 * dtFactor);
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'idle';
+            const flutterDur = 850 + Math.random() * 400;
+            enemy.phaseDurationMs = flutterDur;
+            enemy.phaseTimerMs = flutterDur;
+          }
+        }
+      } else {
+        // 5c. Spectral / Crystalline / Fiery Phase-Glide & Dart (night_wraith, quartz_sentinel, magma_imp):
+        if (enemy.movePhase === 'idle') {
+          const desiredVx = Math.abs(dx) > 6 ? (dx / distPx) * (def.speed * 0.85) : 0;
+          const bobOffset = Math.sin(enemy.animPhase * 1.35) * 0.55;
+          const desiredVy = (dy / distPx) * (def.speed * 0.8) + bobOffset;
+          enemy.vx += (desiredVx - enemy.vx) * Math.min(1, 0.12 * dtFactor);
+          enemy.vy += (desiredVy - enemy.vy) * Math.min(1, 0.12 * dtFactor);
+
+          if (enemy.phaseTimerMs <= 0 && distTiles <= 11.0) {
+            enemy.facing = dirToPlayer;
+            enemy.movePhase = 'windup';
+            enemy.phaseDurationMs = 360;
+            enemy.phaseTimerMs = 360;
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyCenterY,
+              enemy.width * 0.7,
+              3,
+              def.accentColor,
+              def.primaryColor,
+              0.9,
+              1.9,
+              0.02
+            );
+          }
+        } else if (enemy.movePhase === 'windup') {
+          enemy.vx *= Math.pow(0.7, dtFactor);
+          enemy.vy *= Math.pow(0.7, dtFactor);
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'active';
+            enemy.phaseDurationMs = 420;
+            enemy.phaseTimerMs = 420;
+            enemy.vx = (dx / distPx) * (def.speed * 1.85);
+            enemy.vy = (dy / distPx) * (def.speed * 1.75);
+            emitEnemyMoveParticles(
+              particles,
+              enemyCenterX,
+              enemyCenterY,
+              enemy.width * 0.75,
+              5,
+              def.accentColor,
+              def.primaryColor,
+              1.2,
+              2.6,
+              0.03
+            );
+          }
+        } else {
+          // 'active' linear dart
+          if (enemy.phaseTimerMs <= 0) {
+            enemy.movePhase = 'idle';
+            const glideDur = 950 + Math.random() * 450;
+            enemy.phaseDurationMs = glideDur;
+            enemy.phaseTimerMs = glideDur;
+          }
+        }
+      }
+
+      const nextX = enemy.x + enemy.vx * dtFactor;
+      const nextY = enemy.y + enemy.vy * dtFactor;
+      const checkTx = Math.floor((nextX + enemy.width * 0.5) / TILE_SIZE);
+      const checkTy = Math.floor((nextY + enemy.height * 0.5) / TILE_SIZE);
+
+      const blockAtNext = getBlockAt(world, checkTx, checkTy);
+      const metaAtNext = getTileMetaAt(world, checkTx, checkTy);
+      if (resolveBlockCollisionMode(blockAtNext, metaAtNext) === 'solid') {
+        enemy.vx *= -0.45;
+        enemy.vy = -1.1;
+      } else {
+        enemy.x = Math.max(
+          TILE_SIZE,
+          Math.min(world.width * TILE_SIZE - enemy.width - TILE_SIZE, nextX)
+        );
+        enemy.y = Math.max(
+          TILE_SIZE,
+          Math.min(world.height * TILE_SIZE - enemy.height - TILE_SIZE, nextY)
+        );
+      }
+    }
+
+    // Player contact damage check
+    if (player.invulnerableTimer <= 0) {
+      const overlapsPlayer =
+        enemy.x < player.x + player.width - 2 &&
+        enemy.x + enemy.width > player.x + 2 &&
+        enemy.y < player.y + player.height - 2 &&
+        enemy.y + enemy.height > player.y + 2;
+
+      if (overlapsPlayer) {
+        const kbDir: 1 | -1 = playerCenterX >= enemyCenterX ? 1 : -1;
+        onPlayerDamaged(def.contactDamage, kbDir, def.name);
+      }
+    }
+  }
+}
+
+function normalizeAngleDelta(a: number, b: number): number {
+  let diff = a - b;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return Math.abs(diff);
+}
+
+export function applyPlayerSwingToEnemies(
+  enemies: EnemyEntity[],
+  swingCenterX: number,
+  swingCenterY: number,
+  aimAngle: number,
+  arcHalfRadians: number,
+  outerRadiusPx: number,
+  weaponDamage: number,
+  knockbackMult: number,
+  droppedItems: DroppedPixelEntity[],
+  particles: ParticleEntity[],
+  floatingTexts: FloatingTextEntity[]
+): number {
+  let hitCount = 0;
+
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const enemy = enemies[i];
+    if (enemy.invulnerableTimerMs > 0) continue;
+
+    // Sample closest point on enemy AABB to player swing origin
+    const closestX = Math.max(enemy.x, Math.min(swingCenterX, enemy.x + enemy.width));
+    const closestY = Math.max(enemy.y, Math.min(swingCenterY, enemy.y + enemy.height));
+    const dx = closestX - swingCenterX;
+    const dy = closestY - swingCenterY;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist > outerRadiusPx + 6) continue;
+
+    const enemyCenterX = enemy.x + enemy.width * 0.5;
+    const enemyCenterY = enemy.y + enemy.height * 0.5;
+    const angleToCenter = Math.atan2(enemyCenterY - swingCenterY, enemyCenterX - swingCenterX);
+    const angularSlack = dist < 14 ? 0.65 : 0.28;
+
+    if (normalizeAngleDelta(angleToCenter, aimAngle) > arcHalfRadians + angularSlack) {
+      continue;
+    }
+
+    const def = ENEMY_ARCHETYPES[enemy.archetypeId];
+    const mitigatedDamage = Math.max(
+      2,
+      Math.round(weaponDamage - def.defense * 0.45 + (Math.random() * 2 - 1))
+    );
+
+    enemy.hp -= mitigatedDamage;
+    enemy.hitFlashTimerMs = 150;
+    enemy.invulnerableTimerMs = 130;
+    hitCount++;
+
+    const kbDir = enemyCenterX >= swingCenterX ? 1 : -1;
+    const kbStrength = Math.max(0.25, 1 - def.knockbackResistance) * 4.4 * knockbackMult;
+    enemy.vx = kbDir * kbStrength;
+    enemy.vy = Math.min(enemy.vy, -2.6 * Math.max(0.35, 1 - def.knockbackResistance));
+    enemy.onGround = false;
+
+    // Hit spark particles (frame-based TTL matching App.tsx particle loop)
+    for (let p = 0; p < 7; p++) {
+      const pTtl = 18 + Math.floor(Math.random() * 10);
+      particles.push({
+        x: enemyCenterX + (Math.random() - 0.5) * enemy.width * 0.6,
+        y: enemyCenterY + (Math.random() - 0.5) * enemy.height * 0.6,
+        vx: kbDir * (1.1 + Math.random() * 2.2) + (Math.random() - 0.5),
+        vy: -1.2 - Math.random() * 2.0,
+        size: 2.5 + Math.random() * 1.2,
+        color: p % 2 === 0 ? def.accentColor : def.primaryColor,
+        alpha: 1,
+        ttl: pTtl,
+        maxTtl: pTtl,
+        gravity: 0.14,
+      });
+    }
+
+    floatingTexts.push({
+      id: `enemy-dmg-${Date.now()}-${Math.random()}`,
+      x: enemyCenterX,
+      y: enemy.y - 6,
+      vy: -1.05,
+      text: `-${mitigatedDamage} HP`,
+      color: '#FCA5A5',
+      ttl: 30,
+      maxTtl: 30,
+    });
+
+    if (enemy.hp <= 0) {
+      // Spawn enemy-distinct crafting material drop
+      const dropCount =
+        def.dropMin + Math.floor(Math.random() * (def.dropMax - def.dropMin + 1));
+      const dropDef = ITEM_REGISTRY[def.dropItemId];
+
+      for (let d = 0; d < dropCount; d++) {
+        droppedItems.push({
+          id: `enemy-drop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${d}`,
+          pixelItemId: def.dropItemId,
+          pixelCount: 1,
+          x: enemyCenterX + (Math.random() - 0.5) * 8,
+          y: enemyCenterY - 3,
+          vx: (Math.random() - 0.5) * 2.6,
+          vy: -2.2 - Math.random() * 1.4,
+          color: dropDef?.iconColor ?? def.primaryColor,
+          accentColor: dropDef?.iconAccent ?? def.accentColor,
+          createdAt: performance.now(),
+        });
+      }
+
+      if (dropDef) {
+        floatingTexts.push({
+          id: `enemy-loot-${Date.now()}-${Math.random()}`,
+          x: enemyCenterX,
+          y: enemy.y - 16,
+          vy: -1.15,
+          text: `+${dropCount} ${dropDef.name}`,
+          color: dropDef.iconAccent,
+          ttl: 42,
+          maxTtl: 42,
+        });
+      }
+
+      for (let p = 0; p < 12; p++) {
+        const pTtl = 22 + Math.floor(Math.random() * 12);
+        particles.push({
+          x: enemyCenterX + (Math.random() - 0.5) * enemy.width,
+          y: enemyCenterY + (Math.random() - 0.5) * enemy.height,
+          vx: (Math.random() - 0.5) * 3.8,
+          vy: -1.5 - Math.random() * 2.6,
+          size: 2.8 + Math.random() * 1.6,
+          color: p % 3 === 0 ? '#FFFDF7' : p % 2 === 0 ? def.accentColor : def.primaryColor,
+          alpha: 1,
+          ttl: pTtl,
+          maxTtl: pTtl,
+          gravity: 0.12,
+        });
+      }
+
+      enemies.splice(i, 1);
+    }
+  }
+
+  return hitCount;
+}
+
+// ============================================================================
+// DETAILED 1PX PIXEL-ART SPRITE RENDERING, CONTACT SHADOWS & CAVERN GLOWS
+// ============================================================================
+
+const OUTLINE = '#14181F';
+const CREAM = '#FEF3C7';
+const SPECULAR = '#FFFDF7';
+
+interface EnemyPalette4 {
+  outline: string;
+  dark: string;
+  mid: string;
+  light: string;
+  accent: string;
+  cream: string;
+  specular: string;
+}
+
+/**
+ * Projects a downward ray in 2px sub-pixel increments beneath the enemy to find
+ * the nearest intact terrain or platform surface for grounded contact shadow rendering.
+ */
+function findEnemyGroundShadowY(world: WorldBuffers, enemy: EnemyEntity): number {
+  const footCenterX = enemy.x + enemy.width * 0.5;
+  const footBottomY = enemy.y + enemy.height;
+  const gx = Math.floor(footCenterX / SUB_PIXEL_SIZE);
+  const startGy = Math.floor((footBottomY - 1) / SUB_PIXEL_SIZE);
+  const maxSteps = Math.floor((TILE_SIZE * 3.5) / SUB_PIXEL_SIZE);
+  const maxTx = world.width - 1;
+  const maxTy = world.height - 1;
+
+  const tx = Math.floor(gx / PIXELS_PER_BLOCK_SIDE);
+  if (tx < 0 || tx > maxTx) return -1;
+  const localPx = gx & 7;
+  const bit = 1 << localPx;
+
+  for (let step = 0; step <= maxSteps; step++) {
+    const gy = startGy + step;
+    const ty = Math.floor(gy / PIXELS_PER_BLOCK_SIDE);
+    if (ty < 0 || ty > maxTy) break;
+    const idx = ty * world.width + tx;
+
+    if (world.sandOverlayCounts && world.sandOverlayCounts[idx] > 0) {
+      const localPy = gy & 7;
+      if ((world.sandOverlayRows[idx * PIXELS_PER_BLOCK_SIDE + localPy] & bit) === 0) {
+        return gy * SUB_PIXEL_SIZE;
+      }
+    }
+
+    const blockId = world.blocks[idx] as BlockId;
+    if (blockId === BlockId.AIR) continue;
+    const tileMeta = world.floraMeta ? world.floraMeta[idx] : 0;
+    const mode = resolveBlockCollisionMode(blockId, tileMeta);
+    if (mode === 'none') continue;
+
+    const localPy = gy & 7;
+    if ((world.pixelRows[idx * PIXELS_PER_BLOCK_SIDE + localPy] & bit) === 0) {
+      return gy * SUB_PIXEL_SIZE;
+    }
+  }
+  return -1;
+}
+
+function drawMeadowSlimeSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 18x14 translucent emerald jelly dome with suspended nucleus & squash/stretch hop
+  const isWindup = enemy.movePhase === 'windup';
+  const isRecover = enemy.movePhase === 'recover';
+  const squash =
+    isWindup || isRecover
+      ? 1
+      : enemy.onGround
+      ? Math.sin(enemy.animPhase * 2.2) > 0.25
+        ? 1
+        : 0
+      : -1;
+  const yOff = Math.max(0, squash);
+  const coreBob = isWindup
+    ? Math.sin(enemy.phaseTimerMs * 0.14) >= 0
+      ? 1
+      : 0
+    : Math.sin(enemy.animPhase * 2.6) > 0
+    ? 1
+    : 0;
+  const coreJiggleX = isWindup ? (Math.sin(enemy.phaseTimerMs * 0.18) >= 0 ? 1 : -1) : 0;
+
+  // 1px dark outer dome silhouette
+  p(5, 1 + yOff, 8, 1, pal.outline);
+  p(3, 2 + yOff, 12, 1, pal.outline);
+  p(2, 3 + yOff, 14, 2, pal.outline);
+  p(1, 5 + yOff, 16, 7 - yOff, pal.outline);
+  p(2, 12, 14, 1, pal.outline);
+  p(3, 13, 12, 1, pal.outline);
+
+  // Deep shadow lower rim & back contour
+  p(3, 10, 12, 3, pal.dark);
+  p(2, 7 + yOff, 2, 5 - yOff, pal.dark);
+
+  // Mid emerald gelatinous body
+  p(3, 3 + yOff, 12, 8 - yOff, pal.mid);
+  p(2, 5 + yOff, 14, 6 - yOff, pal.mid);
+
+  // Upper highlight crest & translucent inner jelly
+  p(5, 2 + yOff, 8, 2, pal.light);
+  p(4, 3 + yOff, 10, 2, pal.light);
+
+  // Suspended floating dark-green nucleus core inside the slime (trembles during windup)
+  p(6 + coreJiggleX, 6 + coreBob, 5, 4, pal.dark);
+  p(7 + coreJiggleX, 7 + coreBob, 3, 2, pal.accent);
+  p(7 + coreJiggleX, 7 + coreBob, 1, 1, pal.specular);
+
+  // Specular jelly sheen & oxygen bubbles
+  p(5, 3 + yOff, 3, 1, pal.specular);
+  p(4, 4 + yOff, 1, 2, pal.specular);
+  p(4, 9, 1, 1, pal.accent);
+
+  // Expressive pixel eyes facing player (focused squint during windup)
+  const eyeH = isWindup ? 2 : 3;
+  const eyeY = 6 + yOff + (isWindup ? 1 : 0);
+  p(11, eyeY, 2, eyeH, pal.outline);
+  p(14, eyeY, 2, eyeH, pal.outline);
+  p(12, eyeY, 1, 1, pal.specular);
+  p(15, eyeY, 1, 1, pal.specular);
+}
+
+function drawNightWraithSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 20x26 hooded twilight spectre with rippling tattered hem & floating shadow motes
+  const sway = Math.round(Math.sin(enemy.animPhase * 1.8));
+  const wispY = Math.sin(enemy.animPhase * 2.7) >= 0 ? -1 : 1;
+
+  // Orbiting nocturnal shadow motes
+  p(1, 7 + wispY, 2, 2, pal.outline);
+  p(1, 7 + wispY, 1, 1, pal.accent);
+  p(17, 12 - wispY, 2, 2, pal.outline);
+  p(17, 12 - wispY, 1, 1, pal.accent);
+
+  // Pointed cowl hood & shoulders outline
+  p(6, 1, 7, 1, pal.outline);
+  p(5, 2, 9, 2, pal.outline);
+  p(4, 4, 12, 4, pal.outline);
+  p(3, 8, 14, 9, pal.outline);
+  p(4 + sway, 17, 12, 4, pal.outline);
+
+  // Tattered spectral tail ribbons
+  p(4 + sway, 21, 3, 3, pal.outline);
+  p(8 + sway, 21, 3, 4, pal.outline);
+  p(13 + sway, 21, 2, 3, pal.outline);
+
+  // Outer cloak dark folds
+  p(5, 3, 9, 14, pal.dark);
+  p(4, 8, 12, 9, pal.dark);
+  p(5 + sway, 17, 10, 4, pal.dark);
+  p(5 + sway, 21, 2, 2, pal.dark);
+  p(9 + sway, 21, 2, 3, pal.dark);
+  p(13 + sway, 21, 1, 2, pal.dark);
+
+  // Mid spectral robe drape & hood highlight
+  p(6, 2, 7, 3, pal.mid);
+  p(6, 5, 8, 11, pal.mid);
+  p(7, 2, 5, 1, pal.light);
+  p(5, 9, 2, 6, pal.light);
+
+  // Void face cavity under hood
+  p(8, 5, 7, 5, pal.outline);
+
+  // Piercing glowing eyes & spectral claw hand
+  p(10, 7, 2, 2, pal.accent);
+  p(13, 7, 2, 2, pal.accent);
+  p(11, 7, 1, 1, pal.specular);
+  p(14, 7, 1, 1, pal.specular);
+
+  // Extended spectral claw
+  p(15, 11 + wispY, 4, 3, pal.outline);
+  p(16, 12 + wispY, 2, 1, pal.accent);
+}
+
+function drawBriarBeetleSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 20x14 domed mossy carapace with dorsal plates, 6 scuttle legs & cream horn mandibles
+  const isSkittering = enemy.movePhase === 'active';
+  const step = isSkittering ? (Math.sin(enemy.animPhase * 6.5) >= 0 ? 1 : 0) : 0;
+  const hornLift = enemy.movePhase === 'windup' ? -1 : 0;
+
+  // 6 alternating jointed chitin legs
+  p(3, 11 + step, 2, 3 - step, pal.outline);
+  p(8, 11 + (isSkittering ? 1 - step : 0), 2, 3 - (isSkittering ? 1 - step : 0), pal.outline);
+  p(13, 11 + step, 2, 3 - step, pal.outline);
+
+  // Domed shell & head outline
+  p(4, 2, 10, 1, pal.outline);
+  p(2, 3, 14, 2, pal.outline);
+  p(1, 5, 16, 6, pal.outline);
+
+  // Forward rhinoceros horn & cream pincer mandibles
+  p(16, 3 + hornLift, 3, 3, pal.outline);
+  p(17, 2 + hornLift, 2, 2, pal.outline);
+  p(17, 3 + hornLift, 1, 2, pal.cream);
+  p(18, 2 + hornLift, 1, 1, pal.specular);
+  p(16, 8, 3, 2, pal.outline);
+  p(17, 8, 2, 1, pal.cream);
+
+  // Carapace 4-stop shading & segmented plates
+  p(2, 8, 13, 2, pal.dark);
+  p(2, 4, 12, 5, pal.mid);
+  p(4, 3, 9, 2, pal.light);
+  p(5, 3, 6, 1, pal.accent);
+
+  // Vertical elytra plate seams & thorny dorsal buds
+  p(6, 3, 1, 6, pal.dark);
+  p(10, 3, 1, 6, pal.dark);
+  p(5, 1, 2, 2, pal.outline);
+  p(5, 1, 1, 1, pal.accent);
+  p(9, 1, 2, 2, pal.outline);
+  p(9, 1, 1, 1, pal.accent);
+
+  // Glowing compound eye
+  p(14, 6, 2, 2, pal.accent);
+  p(15, 6, 1, 1, pal.specular);
+}
+
+function drawTimberFangSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 26x18 quadruped nocturnal forest wolf with bristled mane, lupine snout, cream fangs & 4 legs
+  const isWindup = enemy.movePhase === 'windup';
+  const isActive = enemy.movePhase === 'active';
+  const stride = isWindup
+    ? -1
+    : isActive
+    ? 2
+    : Math.round(Math.sin(enemy.animPhase * 3.0) * 1.5);
+  const oppStride = isWindup ? 1 : -stride;
+
+  // Bushy tail
+  p(0, 5, 5, 4, pal.outline);
+  p(1, 6, 4, 2, pal.dark);
+  p(1, 5, 3, 1, pal.mid);
+
+  // 4 galloping legs with cream claws
+  const leg1X = 5 + Math.max(-1, Math.min(1, stride));
+  const leg2X = 9 + Math.max(-1, Math.min(1, oppStride));
+  const leg3X = 15 + Math.max(-1, Math.min(1, oppStride));
+  const leg4X = 19 + Math.max(-1, Math.min(1, stride));
+
+  p(leg2X, 13, 3, 5, pal.outline);
+  p(leg2X + 1, 13, 1, 4, pal.dark);
+  p(leg3X, 13, 3, 5, pal.outline);
+  p(leg3X + 1, 13, 1, 4, pal.dark);
+
+  p(leg1X, 12, 3, 6, pal.outline);
+  p(leg1X + 1, 12, 1, 5, pal.mid);
+  p(leg1X + 2, 17, 1, 1, pal.cream);
+
+  p(leg4X, 12, 3, 6, pal.outline);
+  p(leg4X + 1, 12, 1, 5, pal.mid);
+  p(leg4X + 2, 17, 1, 1, pal.cream);
+
+  // Muscular torso & bristled shoulder mane outline
+  p(4, 5, 16, 8, pal.outline);
+  p(11, 3, 8, 3, pal.outline);
+  p(5, 9, 14, 3, pal.dark);
+  p(5, 6, 14, 4, pal.mid);
+  p(12, 4, 6, 4, pal.light);
+  p(7, 5, 5, 1, pal.light);
+
+  // Pointed ears, lupine head & snarling snout
+  p(17, 1, 3, 3, pal.outline);
+  p(18, 2, 1, 2, pal.light);
+  p(17, 3, 8, 7, pal.outline);
+  p(22, 5, 4, 5, pal.outline);
+  p(18, 4, 6, 4, pal.mid);
+  p(18, 4, 4, 2, pal.light);
+  p(22, 6, 3, 2, pal.dark);
+
+  // Bared cream fangs
+  p(22, 9, 1, 2, pal.cream);
+  p(24, 9, 1, 2, pal.cream);
+
+  // Piercing amber predator eye
+  p(20, 5, 2, 2, pal.accent);
+  p(21, 5, 1, 1, pal.specular);
+}
+
+function drawDuneScorpionSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 24x16 desert arachnid with arching segmented stinger tail, forward pincer claws & 8 legs
+  const isSkittering = enemy.movePhase === 'active';
+  const step = isSkittering ? (Math.sin(enemy.animPhase * 6.5) >= 0 ? 1 : 0) : 0;
+  const tailBob =
+    enemy.movePhase === 'windup'
+      ? 0
+      : Math.sin(enemy.animPhase * 2.4) >= 0
+      ? 0
+      : 1;
+  const tailStrikeX = enemy.movePhase === 'active' || enemy.movePhase === 'windup' ? 1 : 0;
+
+  // 4 visible foreground articulated legs
+  p(5, 12 + step, 2, 4 - step, pal.outline);
+  p(8, 12 + (isSkittering ? 1 - step : 0), 2, 4 - (isSkittering ? 1 - step : 0), pal.outline);
+  p(11, 12 + step, 2, 4 - step, pal.outline);
+  p(14, 12 + (isSkittering ? 1 - step : 0), 2, 4 - (isSkittering ? 1 - step : 0), pal.outline);
+
+  // Overarching segmented scorpion tail & venom bulb
+  p(2, 6 + tailBob, 4, 5, pal.outline);
+  p(1, 2 + tailBob, 4, 5, pal.outline);
+  p(3 + tailStrikeX, 0 + tailBob, 6, 4, pal.outline);
+  p(8 + tailStrikeX, 0 + tailBob, 5, 4, pal.outline);
+  p(3, 7 + tailBob, 2, 3, pal.dark);
+  p(2, 3 + tailBob, 2, 3, pal.mid);
+  p(4 + tailStrikeX, 1 + tailBob, 4, 2, pal.light);
+  // Glowing lime-gold venom stinger tip
+  p(9 + tailStrikeX, 1 + tailBob, 3, 2, pal.accent);
+  p(11 + tailStrikeX, 2 + tailBob, 2, 2, pal.cream);
+
+  // Segmented armored cephalothorax body
+  p(4, 7, 14, 6, pal.outline);
+  p(5, 10, 12, 2, pal.dark);
+  p(5, 8, 12, 3, pal.mid);
+  p(6, 7, 10, 1, pal.light);
+  // Ribbed chitin segment seams
+  p(8, 8, 1, 4, pal.dark);
+  p(11, 8, 1, 4, pal.dark);
+  p(14, 8, 1, 4, pal.dark);
+
+  // Heavy forward snapped pincer claw
+  p(17, 6, 7, 6, pal.outline);
+  p(18, 7, 5, 2, pal.light);
+  p(18, 10, 5, 1, pal.mid);
+  p(21, 9, 3, 1, pal.outline); // open claw gap
+  p(22, 7, 1, 1, pal.cream);
+  p(22, 10, 1, 1, pal.cream);
+
+  // Glowing arachnid eye cluster
+  p(15, 8, 2, 2, pal.accent);
+  p(16, 8, 1, 1, pal.specular);
+}
+
+function drawScarabFlyerSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 18x15 golden-amber desert beetle with raised wing casings & buzzing translucent wings
+  const buzz = Math.sin(enemy.animPhase * 4.5) >= 0 ? -1 : 1;
+
+  // Translucent buzzing hindwings
+  p(1, 2 + buzz, 7, 4, pal.outline);
+  p(2, 3 + buzz, 5, 2, '#E0F2FE');
+  p(3, 3 + buzz, 3, 1, pal.specular);
+
+  // Raised golden wing casing (elytra)
+  p(3, 1, 7, 4, pal.outline);
+  p(4, 2, 5, 2, pal.light);
+  p(5, 2, 3, 1, pal.accent);
+
+  // Jewel-like scarab thorax & abdomen
+  p(3, 5, 12, 7, pal.outline);
+  p(4, 9, 10, 2, pal.dark);
+  p(4, 6, 10, 4, pal.mid);
+  p(6, 5, 7, 2, pal.light);
+  p(8, 6, 3, 1, pal.accent);
+
+  // Tucked flight legs
+  p(5, 12, 2, 2, pal.outline);
+  p(9, 12, 2, 2, pal.outline);
+  p(13, 12, 2, 2, pal.outline);
+
+  // Golden antennae & ruby eye
+  p(15, 3, 2, 3, pal.outline);
+  p(16, 3, 1, 2, pal.accent);
+  p(13, 7, 2, 2, '#E11D48');
+  p(14, 7, 1, 1, pal.specular);
+}
+
+function drawCavernBatSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 18x14 fanged subterranean bat with pointed ears, clawed wing thumbs & membrane wings
+  const flap = Math.sin(enemy.animPhase * 3.8);
+  const wingY =
+    enemy.movePhase === 'windup'
+      ? 1
+      : enemy.movePhase === 'active'
+      ? 2
+      : flap > 0.25
+      ? 1
+      : flap < -0.25
+      ? 6
+      : 3;
+
+  // Articulated leathery wing membranes (left & right of body)
+  p(0, wingY, 6, 6, pal.outline);
+  p(1, wingY + 1, 4, 4, pal.dark);
+  p(1, wingY + 1, 4, 1, pal.mid);
+  p(2, wingY, 1, 1, pal.cream); // wing thumb claw
+
+  p(12, wingY, 6, 6, pal.outline);
+  p(13, wingY + 1, 4, 4, pal.dark);
+  p(13, wingY + 1, 4, 1, pal.mid);
+  p(15, wingY, 1, 1, pal.cream);
+
+  // Pointed bat ears
+  p(6, 1, 2, 3, pal.outline);
+  p(10, 1, 2, 3, pal.outline);
+  p(7, 2, 1, 1, pal.accent);
+  p(10, 2, 1, 1, pal.accent);
+
+  // Furry torso & head
+  p(5, 3, 8, 8, pal.outline);
+  p(6, 7, 6, 3, pal.dark);
+  p(6, 4, 6, 4, pal.mid);
+  p(7, 4, 4, 2, pal.light);
+
+  // Glowing crimson eyes & tiny white fangs
+  p(7, 5, 2, 2, pal.accent);
+  p(10, 5, 2, 2, pal.accent);
+  p(8, 5, 1, 1, pal.specular);
+  p(11, 5, 1, 1, pal.specular);
+  p(7, 8, 1, 2, pal.cream);
+  p(10, 8, 1, 2, pal.cream);
+}
+
+function drawGraniteCrawlerSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 20x15 subterranean geode stone-crab with glowing cyan crystal spires on its shell
+  const isSkittering = enemy.movePhase === 'active';
+  const step = isSkittering ? (Math.sin(enemy.animPhase * 6.2) >= 0 ? 1 : 0) : 0;
+
+  // Crystal spires erupting from dorsal shell
+  p(4, 1, 3, 4, pal.outline);
+  p(5, 2, 1, 3, pal.accent);
+  p(5, 1, 1, 1, pal.specular);
+
+  p(8, 0, 4, 5, pal.outline);
+  p(9, 1, 2, 4, pal.accent);
+  p(9, 1, 1, 2, pal.specular);
+
+  p(13, 2, 3, 3, pal.outline);
+  p(14, 2, 1, 3, pal.accent);
+
+  // 4 stone crab legs
+  p(3, 12 + step, 2, 3 - step, pal.outline);
+  p(7, 12 + (isSkittering ? 1 - step : 0), 2, 3 - (isSkittering ? 1 - step : 0), pal.outline);
+  p(11, 12 + step, 2, 3 - step, pal.outline);
+  p(15, 12 + (isSkittering ? 1 - step : 0), 2, 3 - (isSkittering ? 1 - step : 0), pal.outline);
+
+  // Jagged granite shell body
+  p(2, 4, 16, 8, pal.outline);
+  p(3, 9, 14, 2, pal.dark);
+  p(3, 5, 14, 5, pal.mid);
+  p(4, 5, 11, 2, pal.light);
+  p(7, 7, 1, 4, pal.dark);
+  p(12, 7, 1, 4, pal.dark);
+
+  // Glowing cyan eyes & heavy stone pincer
+  p(14, 7, 2, 2, pal.accent);
+  p(15, 7, 1, 1, pal.specular);
+  p(16, 8, 4, 4, pal.outline);
+  p(17, 9, 2, 2, pal.light);
+}
+
+function drawQuartzSentinelSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 22x28 levitating prismatic obelisk flanked by 2 orbiting crystal shard satellites
+  const orbitY =
+    enemy.movePhase === 'windup'
+      ? 0
+      : Math.round(Math.sin(enemy.animPhase * 2.2) * 2);
+  const pullIn = enemy.movePhase === 'windup' ? 1 : 0;
+
+  // Left & Right orbiting crystal shard pauldrons (pull tightly inward when charging windup)
+  p(0 + pullIn, 7 + orbitY, 5, 11, pal.outline);
+  p(1 + pullIn, 8 + orbitY, 3, 9, pal.dark);
+  p(1 + pullIn, 8 + orbitY, 2, 6, pal.mid);
+  p(1 + pullIn, 8 + orbitY, 1, 3, pal.accent);
+
+  p(17 - pullIn, 7 - orbitY, 5, 11, pal.outline);
+  p(18 - pullIn, 8 - orbitY, 3, 9, pal.dark);
+  p(18 - pullIn, 8 - orbitY, 2, 6, pal.mid);
+  p(19 - pullIn, 8 - orbitY, 1, 3, pal.accent);
+
+  // Floating upper crown shard
+  p(8, 0, 6, 4, pal.outline);
+  p(9, 1, 4, 2, pal.accent);
+  p(10, 1, 2, 1, pal.specular);
+
+  // Central faceted obelisk monolith (x: 5..16, y: 4..25)
+  p(8, 4, 6, 2, pal.outline);
+  p(6, 6, 10, 15, pal.outline);
+  p(8, 21, 6, 4, pal.outline);
+  p(9, 25, 4, 2, pal.outline);
+
+  // 4-stop faceted crystal shading
+  p(7, 7, 8, 13, pal.dark);
+  p(7, 6, 6, 13, pal.mid);
+  p(8, 5, 4, 11, pal.light);
+  p(9, 21, 4, 3, pal.dark);
+
+  // Central glowing runic eye core
+  p(8, 10, 6, 6, pal.outline);
+  p(9, 11, 4, 4, pal.accent);
+  p(10, 12, 2, 2, pal.specular);
+}
+
+function drawSporeStalkerSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 20x22 bipedal fungal creature crowned with a wide spotted bioluminescent mushroom cap
+  const isWindup = enemy.movePhase === 'windup';
+  const isRecover = enemy.movePhase === 'recover';
+  const squash =
+    isWindup || isRecover
+      ? 1
+      : enemy.onGround
+      ? Math.sin(enemy.animPhase * 2.2) > 0.25
+        ? 1
+        : 0
+      : -1;
+  const yOff = Math.max(0, squash);
+
+  // Root-like bipedal legs
+  p(5, 17, 4, 5, pal.outline);
+  p(6, 17, 2, 4, pal.cream);
+  p(11, 17, 4, 5, pal.outline);
+  p(12, 17, 2, 4, pal.cream);
+
+  // Fibrous mycelial stalk torso
+  p(5, 10 + yOff, 10, 8 - yOff, pal.outline);
+  p(6, 11 + yOff, 8, 6 - yOff, '#312E81');
+  p(7, 11 + yOff, 5, 5 - yOff, '#4F46E5');
+
+  // Wide bioluminescent mushroom cap (x: 1..18, y: 1..10)
+  p(6, 1 + yOff, 8, 1, pal.outline);
+  p(3, 2 + yOff, 14, 2, pal.outline);
+  p(1, 4 + yOff, 18, 5, pal.outline);
+  p(2, 9 + yOff, 16, 2, pal.outline);
+
+  // Cap shading & under-gills
+  p(3, 9 + yOff, 14, 1, pal.dark);
+  p(2, 5 + yOff, 16, 4, pal.mid);
+  p(4, 2 + yOff, 12, 3, pal.light);
+
+  // Glowing spore spots on cap
+  p(4, 5 + yOff, 3, 2, pal.accent);
+  p(5, 5 + yOff, 1, 1, pal.specular);
+  p(9, 3 + yOff, 3, 2, pal.accent);
+  p(10, 3 + yOff, 1, 1, pal.specular);
+  p(14, 6 + yOff, 2, 2, pal.accent);
+
+  // Glowing fungal eyes on stalk
+  p(10, 12 + yOff, 2, 2, pal.accent);
+  p(13, 12 + yOff, 2, 2, pal.accent);
+  p(11, 12 + yOff, 1, 1, pal.specular);
+  p(14, 12 + yOff, 1, 1, pal.specular);
+}
+
+function drawAbyssalFloaterSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 20x24 deep-cavern bioluminescent medusa bell with glowing internal spore sac & 4 waving tentacles
+  const sway = Math.round(Math.sin(enemy.animPhase * 2.4));
+
+  // 4 trailing bioluminescent tentacles
+  for (let t = 0; t < 4; t++) {
+    const tx = 4 + t * 3 + (t % 2 === 0 ? sway : -sway);
+    p(tx, 14, 3, 9, pal.outline);
+    p(tx + 1, 14, 1, 8, t % 2 === 0 ? pal.accent : pal.light);
+  }
+
+  // Translucent ribbed medusa umbrella bell
+  p(5, 1, 10, 1, pal.outline);
+  p(3, 2, 14, 2, pal.outline);
+  p(2, 4, 16, 8, pal.outline);
+  p(1, 12, 18, 3, pal.outline);
+
+  p(3, 11, 14, 3, pal.dark);
+  p(3, 4, 14, 7, pal.mid);
+  p(5, 2, 10, 3, pal.light);
+
+  // Internal glowing emerald spore organ & eyes
+  p(6, 6, 8, 5, pal.dark);
+  p(7, 7, 6, 3, pal.accent);
+  p(8, 7, 2, 2, pal.specular);
+
+  p(10, 10, 2, 2, pal.specular);
+  p(14, 10, 2, 2, pal.specular);
+}
+
+function drawMagmaImpSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 20x22 horned volcanic fiend with obsidian horns, flame-tipped wings & ember chest
+  const flap = Math.sin(enemy.animPhase * 3.8) >= 0 ? -2 : 2;
+
+  // Flame-tipped bat wings
+  p(0, 6 + flap, 6, 7, pal.outline);
+  p(1, 7 + flap, 4, 5, pal.dark);
+  p(1, 7 + flap, 4, 2, pal.accent);
+
+  p(14, 6 + flap, 6, 7, pal.outline);
+  p(15, 7 + flap, 4, 5, pal.dark);
+  p(15, 7 + flap, 4, 2, pal.accent);
+
+  // Curved obsidian horns
+  p(5, 1, 3, 4, pal.outline);
+  p(6, 1, 1, 3, pal.cream);
+  p(12, 1, 3, 4, pal.outline);
+  p(13, 1, 1, 3, pal.cream);
+
+  // Fiend head, ember-veined torso & clawed legs
+  p(5, 4, 10, 13, pal.outline);
+  p(5, 17, 3, 4, pal.outline);
+  p(12, 17, 3, 4, pal.outline);
+  p(2, 14, 4, 3, pal.outline); // barbed tail
+
+  p(6, 5, 8, 11, pal.dark);
+  p(6, 5, 7, 9, pal.mid);
+  p(7, 5, 5, 3, pal.light);
+
+  // Glowing molten core ribs & blazing yellow eyes
+  p(8, 11, 4, 3, pal.accent);
+  p(9, 12, 2, 1, pal.specular);
+
+  p(9, 6, 2, 2, pal.accent);
+  p(12, 6, 2, 2, pal.accent);
+  p(10, 6, 1, 1, pal.specular);
+  p(13, 6, 1, 1, pal.specular);
+}
+
+function drawBasaltBruteSprite(
+  ctx: CanvasRenderingContext2D,
+  p: (x: number, y: number, w: number, h: number, color: string) => void,
+  pal: EnemyPalette4,
+  enemy: EnemyEntity
+): void {
+  // 28x28 towering volcanic basalt golem with heavy shoulder pauldrons & glowing magma fissures
+  const isMoving = enemy.movePhase === 'active';
+  const isWindup = enemy.movePhase === 'windup';
+  const stride = isMoving
+    ? Math.round(Math.sin(enemy.animPhase * 4.5) * 1.5)
+    : isWindup
+    ? 1
+    : 0;
+  const armSwing = isWindup ? -1 : stride > 0 ? 1 : stride < 0 ? -1 : 0;
+
+  // Heavy pillar legs
+  p(6, 21 + (stride > 0 ? -1 : 0), 6, 7, pal.outline);
+  p(7, 22 + (stride > 0 ? -1 : 0), 4, 5, pal.dark);
+  p(8, 23 + (stride > 0 ? -1 : 0), 2, 1, pal.accent);
+
+  p(16, 21 + (stride < 0 ? -1 : 0), 6, 7, pal.outline);
+  p(17, 22 + (stride < 0 ? -1 : 0), 4, 5, pal.dark);
+  p(18, 23 + (stride < 0 ? -1 : 0), 2, 1, pal.accent);
+
+  // Massive armored torso & head crown
+  p(5, 5, 18, 17, pal.outline);
+  p(8, 1, 12, 5, pal.outline);
+
+  // Left & Right volcanic shoulder pauldrons & fists
+  p(0, 6 - armSwing, 6, 13, pal.outline);
+  p(1, 7 - armSwing, 4, 11, pal.dark);
+  p(1, 7 - armSwing, 3, 4, pal.mid);
+  p(2, 12 - armSwing, 2, 2, pal.accent);
+
+  p(22, 6 + armSwing, 6, 13, pal.outline);
+  p(23, 7 + armSwing, 4, 11, pal.dark);
+  p(23, 7 + armSwing, 3, 4, pal.mid);
+  p(24, 12 + armSwing, 2, 2, pal.accent);
+
+  // Basalt stone armor plates (4-stop shading)
+  p(6, 6, 16, 15, pal.dark);
+  p(7, 6, 14, 12, pal.mid);
+  p(8, 6, 11, 3, pal.light);
+  p(9, 2, 10, 4, pal.mid);
+  p(10, 2, 8, 1, pal.light);
+
+  // Glowing molten magma furnace cracks in chest & furnace visor
+  p(9, 10, 10, 7, pal.outline);
+  p(10, 11, 8, 2, pal.accent);
+  p(12, 13, 4, 3, pal.accent);
+  p(11, 11, 4, 1, '#FDE047');
+  p(13, 14, 2, 1, pal.specular);
+
+  // Glowing visor slit eyes
+  p(11, 4, 7, 2, pal.outline);
+  p(12, 4, 2, 2, '#FDE047');
+  p(16, 4, 2, 2, '#FDE047');
+  p(13, 4, 1, 1, pal.specular);
+  p(17, 4, 1, 1, pal.specular);
+}
+
+export function renderEnemiesOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  world: WorldBuffers,
+  enemies: EnemyEntity[],
+  viewLeftWorldX: number,
+  viewTopWorldY: number,
+  viewWorldW: number,
+  viewWorldH: number
+): void {
+  for (let i = 0; i < enemies.length; i++) {
+    const enemy = enemies[i];
+    if (
+      enemy.x + enemy.width < viewLeftWorldX - 32 ||
+      enemy.x > viewLeftWorldX + viewWorldW + 32 ||
+      enemy.y + enemy.height < viewTopWorldY - 32 ||
+      enemy.y > viewTopWorldY + viewWorldH + 32
+    ) {
+      continue;
+    }
+
+    const def = ENEMY_ARCHETYPES[enemy.archetypeId];
+    const sx = Math.round(enemy.x);
+    const sy = Math.round(enemy.y);
+    const w = enemy.width;
+    const h = enemy.height;
+    const centerX = sx + w * 0.5;
+    const centerY = sy + h * 0.5;
+
+    ctx.save();
+
+    // 1. Grounded Contact Shadow projected onto nearest solid/platform sub-pixel below
+    const shadowGroundY = findEnemyGroundShadowY(world, enemy);
+    if (shadowGroundY >= 0) {
+      const distAboveGround = Math.max(0, shadowGroundY - (sy + h));
+      const shadowFactor = Math.max(0, 1 - distAboveGround / (TILE_SIZE * 3.5));
+      if (shadowFactor > 0.08) {
+        const shadowW = Math.max(8, Math.round(w * (0.55 + 0.4 * shadowFactor)));
+        const shadowInnerW = Math.max(4, Math.round(shadowW * 0.6));
+        ctx.fillStyle = `rgba(18, 11, 8, ${(0.34 * shadowFactor).toFixed(3)})`;
+        ctx.fillRect(
+          Math.round(centerX - shadowW * 0.5),
+          Math.round(shadowGroundY) - 1,
+          shadowW,
+          2
+        );
+        ctx.fillStyle = `rgba(18, 11, 8, ${(0.22 * shadowFactor).toFixed(3)})`;
+        ctx.fillRect(
+          Math.round(centerX - shadowInnerW * 0.5),
+          Math.round(shadowGroundY) - 2,
+          shadowInnerW,
+          2
+        );
+      }
+    }
+
+    // 2. Subtle Radial Emissive Cavern / Nocturnal Glow Halo
+    if (def.glowColor) {
+      const glowRadius = Math.max(w, h) * 1.15;
+      const grad = ctx.createRadialGradient(
+        centerX,
+        centerY,
+        2,
+        centerX,
+        centerY,
+        glowRadius
+      );
+      grad.addColorStop(0, def.glowColor);
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, glowRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3. Build 4-Stop Pixel-Art Palette (with crisp hit-flash override)
+    const isFlashing = enemy.hitFlashTimerMs > 0;
+    const pal: EnemyPalette4 = isFlashing
+      ? {
+          outline: OUTLINE,
+          dark: '#F59E0B',
+          mid: '#FDE68A',
+          light: '#FFFDF7',
+          accent: '#FFFFFF',
+          cream: '#FFFFFF',
+          specular: '#FFFFFF',
+        }
+      : {
+          outline: OUTLINE,
+          dark: def.darkColor,
+          mid: def.secondaryColor,
+          light: def.primaryColor,
+          accent: def.accentColor,
+          cream: CREAM,
+          specular: SPECULAR,
+        };
+
+    // 3b. Compute Movement Phase Telegraph Jiggle-Shake & Foot-Anchored Squash-and-Stretch
+    const phaseDur = Math.max(1, enemy.phaseDurationMs);
+    const windupRatio =
+      enemy.movePhase === 'windup'
+        ? Math.max(0, Math.min(1, 1 - enemy.phaseTimerMs / phaseDur))
+        : 0;
+    const recoverRatio =
+      enemy.movePhase === 'recover'
+        ? Math.max(0, Math.min(1, enemy.phaseTimerMs / phaseDur))
+        : 0;
+
+    let shakeOffsetX = 0;
+    let scaleX = 1;
+    let scaleY = 1;
+
+    if (def.moveStyle === 'hopper') {
+      // Slimes & Spore Stalkers: scale windup compression, mid-air stretch, and landing squash to match alternating Low/Long vs High/Steep jumps
+      const isHighVaultJump = (enemy.hopCycleIndex & 1) === 1;
+      if (enemy.movePhase === 'windup') {
+        const jiggleWave = Math.sin(enemy.phaseTimerMs * (isHighVaultJump ? 0.16 : 0.13));
+        shakeOffsetX = Math.round(jiggleWave * (isHighVaultJump ? 2.0 : 1.35));
+        const ripple = Math.sin(enemy.phaseTimerMs * 0.09) * 0.06;
+        const maxCompressX = isHighVaultJump ? 0.31 : 0.19;
+        const maxCompressY = isHighVaultJump ? 0.29 : 0.18;
+        scaleX = 1 + maxCompressX * windupRatio + ripple;
+        scaleY = 1 - maxCompressY * windupRatio - ripple;
+      } else if (!enemy.onGround) {
+        if (enemy.vy < -0.9) {
+          // Ascending leap stretch (taller & narrower on high vaulting jumps)
+          scaleX = isHighVaultJump ? 0.76 : 0.87;
+          scaleY = isHighVaultJump ? 1.27 : 1.14;
+        } else if (enemy.vy > 1.2) {
+          // Descending stretch
+          scaleX = isHighVaultJump ? 0.84 : 0.91;
+          scaleY = isHighVaultJump ? 1.16 : 1.09;
+        }
+      } else if (enemy.movePhase === 'recover') {
+        // Landing impact squash
+        const maxLandingSquashX = isHighVaultJump ? 0.32 : 0.21;
+        const maxLandingSquashY = isHighVaultJump ? 0.28 : 0.19;
+        scaleX = 1 + maxLandingSquashX * recoverRatio;
+        scaleY = 1 - maxLandingSquashY * recoverRatio;
+      }
+    } else if (enemy.archetypeId === 'timber_fang') {
+      if (enemy.movePhase === 'windup') {
+        shakeOffsetX = Math.round(Math.sin(enemy.phaseTimerMs * 0.13) * 1.0);
+        scaleX = 1 + 0.14 * windupRatio;
+        scaleY = 1 - 0.18 * windupRatio;
+      } else if (enemy.movePhase === 'active') {
+        scaleX = 1.14;
+        scaleY = 0.91;
+      } else if (enemy.movePhase === 'recover') {
+        scaleX = 1 + 0.1 * recoverRatio;
+        scaleY = 1 - 0.1 * recoverRatio;
+      }
+    } else if (enemy.archetypeId === 'basalt_brute') {
+      if (enemy.movePhase === 'windup') {
+        scaleX = 0.96;
+        scaleY = 1 + 0.07 * windupRatio;
+      } else if (enemy.movePhase === 'recover') {
+        scaleX = 1 + 0.09 * recoverRatio;
+        scaleY = 1 - 0.08 * recoverRatio;
+      }
+    } else if (def.moveStyle === 'walker') {
+      if (enemy.movePhase === 'windup') {
+        shakeOffsetX = Math.round(Math.sin(enemy.phaseTimerMs * 0.15) * 1.0);
+        scaleX = 1 + 0.09 * windupRatio;
+        scaleY = 1 - 0.1 * windupRatio;
+      }
+    } else if (enemy.archetypeId === 'abyssal_floater') {
+      if (enemy.movePhase === 'windup') {
+        scaleX = 1 - 0.13 * windupRatio;
+        scaleY = 1 + 0.13 * windupRatio;
+      } else if (enemy.movePhase === 'active') {
+        scaleX = 1.13;
+        scaleY = 0.89;
+      }
+    } else {
+      // Flyers during windup vibration or active swoop/dart
+      if (enemy.movePhase === 'windup') {
+        shakeOffsetX = Math.round(Math.sin(enemy.phaseTimerMs * 0.16) * 1.1);
+      } else if (enemy.movePhase === 'active') {
+        scaleX = 1.08;
+        scaleY = 0.93;
+      }
+    }
+
+    ctx.save();
+    const footPivotX = sx + w * 0.5 + shakeOffsetX;
+    const footPivotY = sy + h;
+    ctx.translate(footPivotX, footPivotY);
+    ctx.scale(scaleX, scaleY);
+    ctx.translate(-(sx + w * 0.5), -footPivotY);
+
+    // Helper that draws a pixel-aligned rectangle in local [0..w, 0..h] coordinates,
+    // automatically mirroring horizontally when enemy.facing === -1 (local x=0 is back, x=w-1 is front)
+    const p = (lx: number, ly: number, pw: number, ph: number, color: string) => {
+      ctx.fillStyle = color;
+      const drawX = enemy.facing === 1 ? sx + lx : sx + w - lx - pw;
+      ctx.fillRect(Math.round(drawX), Math.round(sy + ly), Math.round(pw), Math.round(ph));
+    };
+
+    switch (enemy.archetypeId) {
+      case 'meadow_slime':
+        drawMeadowSlimeSprite(ctx, p, pal, enemy);
+        break;
+      case 'night_wraith':
+        drawNightWraithSprite(ctx, p, pal, enemy);
+        break;
+      case 'briar_beetle':
+        drawBriarBeetleSprite(ctx, p, pal, enemy);
+        break;
+      case 'timber_fang':
+        drawTimberFangSprite(ctx, p, pal, enemy);
+        break;
+      case 'dune_scorpion':
+        drawDuneScorpionSprite(ctx, p, pal, enemy);
+        break;
+      case 'scarab_flyer':
+        drawScarabFlyerSprite(ctx, p, pal, enemy);
+        break;
+      case 'cavern_bat':
+        drawCavernBatSprite(ctx, p, pal, enemy);
+        break;
+      case 'granite_crawler':
+        drawGraniteCrawlerSprite(ctx, p, pal, enemy);
+        break;
+      case 'quartz_sentinel':
+        drawQuartzSentinelSprite(ctx, p, pal, enemy);
+        break;
+      case 'spore_stalker':
+        drawSporeStalkerSprite(ctx, p, pal, enemy);
+        break;
+      case 'abyssal_floater':
+        drawAbyssalFloaterSprite(ctx, p, pal, enemy);
+        break;
+      case 'magma_imp':
+        drawMagmaImpSprite(ctx, p, pal, enemy);
+        break;
+      case 'basalt_brute':
+        drawBasaltBruteSprite(ctx, p, pal, enemy);
+        break;
+    }
+
+    ctx.restore();
+
+    // 4. Compact #14181F-bordered health bar above damaged enemies
+    if (enemy.hp < enemy.maxHp) {
+      const barW = Math.max(18, w);
+      const barX = sx + Math.floor((w - barW) * 0.5);
+      const barY = sy - 7;
+      const ratio = Math.max(0, Math.min(1, enemy.hp / enemy.maxHp));
+
+      ctx.fillStyle = OUTLINE;
+      ctx.fillRect(barX - 1, barY - 1, barW + 2, 5);
+      ctx.fillStyle = '#3B1219';
+      ctx.fillRect(barX, barY, barW, 3);
+      ctx.fillStyle = ratio > 0.5 ? '#22C55E' : ratio > 0.25 ? '#F59E0B' : '#EF4444';
+      ctx.fillRect(barX, barY, Math.max(1, Math.round(barW * ratio)), 3);
+    }
+
+    ctx.restore();
+  }
+}

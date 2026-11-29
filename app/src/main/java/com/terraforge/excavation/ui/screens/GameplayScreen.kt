@@ -6,8 +6,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,11 +22,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,18 +40,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.terraforge.excavation.data.GameRegistry
+import com.terraforge.excavation.data.ToolFramework
+import com.terraforge.excavation.engine.AmbientWildlifeEngine
 import com.terraforge.excavation.engine.AssetSpriteManager
 import com.terraforge.excavation.engine.AssetSpriteManager.drawCharacterFrame
-import com.terraforge.excavation.engine.ItemIconComposable
-import com.terraforge.excavation.engine.WorldEngine
 import com.terraforge.excavation.engine.ChunkRenderer.drawBibleEnemy
 import com.terraforge.excavation.engine.ChunkRenderer.drawEntityContactShadow
+import com.terraforge.excavation.engine.ChunkRenderer.drawViewportLightmapPass
 import com.terraforge.excavation.engine.ChunkRenderer.drawVisibleChunks
+import com.terraforge.excavation.engine.ChunkRenderer.drawWholeBlockDamageOverlays
+import com.terraforge.excavation.engine.ItemIconComposable
+import com.terraforge.excavation.engine.ParallaxBackgroundEngine
+import com.terraforge.excavation.engine.WeatherAmbientEngine
+import com.terraforge.excavation.engine.WorldEngine
 import com.terraforge.excavation.model.*
 import com.terraforge.excavation.ui.theme.JetBrainsMonoFamily
 import com.terraforge.excavation.ui.theme.TerraForgeColors
 import com.terraforge.excavation.viewmodel.GameViewModel
 import com.terraforge.excavation.viewmodel.TerraForgeUiState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.*
 
 @Composable
@@ -60,12 +69,14 @@ fun GameplayScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
     val world = viewModel.worldBuffers
     val zoom = uiState.cameraZoom
     // Decoupled 60 FPS canvas clock (read only inside the Canvas DrawScope)
     val frameTickState = viewModel.frameTick.collectAsStateWithLifecycle()
 
-    // Tinted 18-slot indexed LUT character sprite sheet
+    // Tinted 10-layer indexed LUT character sprite sheet
     val characterSheet = remember(uiState.characterCustomization, uiState.player.equippedArmor) {
         AssetSpriteManager.getTintedCharacterSheet(
             context = context,
@@ -74,66 +85,45 @@ fun GameplayScreen(
         )
     }
 
-    // Parallax backgrounds by biome & time of day
-    val isDaytime = WorldEngine.computeSunBrightness(uiState.worldTime) >= 0.52f
-    val parallaxPrefix = when (uiState.currentBiome) {
-        BiomeId.SCORCHED_DUNES -> if (isDaytime) "desert_day" else "desert_twilight"
-        BiomeId.FROSTPEAK_TUNDRA -> if (isDaytime) "snow_day" else "snow_twilight"
-        else -> if (isDaytime) "forest_day" else "forest_twilight"
-    }
-    val skyBmp = remember(parallaxPrefix) {
-        val path = when (parallaxPrefix) {
-            "desert_day" -> "aistudio/01_desert_day_sky_640x360_cc50496c.png"
-            "desert_twilight" -> "aistudio/01_desert_twilight_sky_640x360_d657a067.png"
-            "snow_day" -> "aistudio/01_snow_day_sky_640x360_854e2147.png"
-            "snow_twilight" -> "aistudio/01_snow_twilight_sky_640x360_cb2ce7f6.png"
-            "forest_twilight" -> "aistudio/01_forest_twilight_sky_640x360_4012a2bf.png"
-            else -> "aistudio/01_forest_day_sky_640x360_5b1fbdee.png"
-        }
-        AssetSpriteManager.loadImageBitmap(context, path)
-    }
-    val farBmp = remember(parallaxPrefix) {
-        val path = when (parallaxPrefix) {
-            "desert_day" -> "aistudio/02_desert_day_far_640x360_d4cc890c.png"
-            "desert_twilight" -> "aistudio/02_desert_twilight_far_640x360_340774da.png"
-            "snow_day" -> "aistudio/02_snow_day_far_640x360_527a3282.png"
-            "snow_twilight" -> "aistudio/02_snow_twilight_far_640x360_dce22104.png"
-            "forest_twilight" -> "aistudio/02_forest_twilight_far_640x360_c53f74f9.png"
-            else -> "aistudio/02_forest_day_far_640x360_c75957cc.png"
-        }
-        AssetSpriteManager.loadImageBitmap(context, path)
-    }
-    val midBmp = remember(parallaxPrefix) {
-        val path = when (parallaxPrefix) {
-            "desert_day" -> "aistudio/03_desert_day_mid_640x360_9d4272c0.png"
-            "desert_twilight" -> "aistudio/03_desert_twilight_mid_640x360_f8edfd49.png"
-            "snow_day" -> "aistudio/03_snow_day_mid_640x360_71925acc.png"
-            "snow_twilight" -> "aistudio/03_snow_twilight_mid_640x360_739cf5b4.png"
-            "forest_twilight" -> "aistudio/03_forest_twilight_mid_640x360_f4f57db3.png"
-            else -> "aistudio/03_forest_day_mid_640x360_0f7be0c1.png"
-        }
-        AssetSpriteManager.loadImageBitmap(context, path)
-    }
-
     val activeSlot = uiState.inventory.getOrNull(uiState.selectedHotbarIdx)
     val activeItem = activeSlot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
     val heldSprite = remember(activeItem?.id) {
         activeItem?.spriteAssetPath?.let { AssetSpriteManager.loadImageBitmap(context, it) }
     }
     val isChiselEquipped = activeItem?.utilityKind == UtilityToolKind.CHISEL
+    val swingStats = remember(activeSlot, uiState.player.equippedArmor, uiState.activeWeather) {
+        WorldEngine.resolveActiveSwingStats(activeSlot, uiState.player, uiState.activeWeather)
+    }
+
+    // Dynamic Floating Attack Thumbstick state (spawns at pointer-down on hold/drag)
+    var floatingStickActive by remember { mutableStateOf(false) }
+    var floatingStickAnchor by remember { mutableStateOf(Offset.Zero) }
+    var floatingStickKnob by remember { mutableStateOf(Offset.Zero) }
+    var floatingStickAimAngle by remember { mutableFloatStateOf(0f) }
+    var floatingStickPullMag by remember { mutableFloatStateOf(0f) }
+
+    // Frame dt tracker for smooth ParallaxBackgroundEngine cross-fades
+    val lastDrawMsRef = remember { longArrayOf(System.currentTimeMillis()) }
+    val globalSurfaceTileY = remember(uiState.worldRevision, world.seed) {
+        ParallaxBackgroundEngine.computeGlobalAverageSurfaceTileY(world)
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF0A0604))
     ) {
-        // 1. Primary 2D World Sandbox Canvas (60 FPS Chunk-Cached Rendering)
+        // 1. Primary 2D World Sandbox Canvas (60 FPS Chunk-Cached Rendering + Tap/Floating-Stick Arbiter)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("world_sandbox_canvas")
-                .pointerInput(uiState.cameraZoom) {
-                    detectTapGestures { tapOffset ->
+                .pointerInput(uiState.cameraZoom, swingStats.reachTiles) {
+                    val dragThresholdPx = with(density) { 10.dp.toPx() }
+                    val maxRadiusPx = with(density) { 46.dp.toPx() }
+                    val holdThresholdMs = 220L
+
+                    fun screenToWorld(pos: Offset): Pair<Float, Float> {
                         val liveP = viewModel.livePlayer
                         val pCenterX = liveP.x + liveP.width * 0.5f
                         val pCenterY = liveP.y + liveP.height * 0.5f
@@ -142,60 +132,120 @@ fun GameplayScreen(
                         val viewWorldH = size.height / scale
                         val camX = (pCenterX - viewWorldW * 0.5f).coerceIn(0f, (world.width * TILE_SIZE - viewWorldW).coerceAtLeast(0f))
                         val camY = (pCenterY - viewWorldH * 0.5f).coerceIn(0f, (world.height * TILE_SIZE - viewWorldH).coerceAtLeast(0f))
-                        val worldX = camX + tapOffset.x / scale
-                        val worldY = camY + tapOffset.y / scale
-                        val tx = floor(worldX / TILE_SIZE).toInt()
-                        val ty = floor(worldY / TILE_SIZE).toInt()
+                        return Pair(camX + pos.x / scale, camY + pos.y / scale)
+                    }
 
-                        if (!viewModel.interactWithWorldTile(tx, ty)) {
-                            val angle = atan2(worldY - pCenterY, worldX - pCenterX)
-                            viewModel.updateAttackInput(true, angle, worldX, worldY)
+                    fun dispatchFloatingStick(anchor: Offset, current: Offset) {
+                        val delta = current - anchor
+                        val dist = delta.getDistance()
+                        val clamped = if (dist > maxRadiusPx && dist > 0.001f) {
+                            delta * (maxRadiusPx / dist)
+                        } else {
+                            delta
+                        }
+                        floatingStickKnob = clamped
+                        val mag = if (maxRadiusPx > 0f) (dist / maxRadiusPx).coerceIn(0f, 1f) else 0f
+                        floatingStickPullMag = mag
+
+                        val liveP = viewModel.livePlayer
+                        val pCenterX = liveP.x + liveP.width * 0.5f
+                        val pCenterY = liveP.y + liveP.height * 0.5f
+                        val reachPx = swingStats.reachTiles * TILE_SIZE * 0.85f
+
+                        if (dist > 4f) {
+                            val angle = atan2(delta.y, delta.x)
+                            floatingStickAimAngle = angle
+                            val targetX = pCenterX + cos(angle) * reachPx
+                            val targetY = pCenterY + sin(angle) * reachPx
+                            viewModel.updateAttackInput(true, angle, targetX, targetY)
+                        } else {
+                            val (wx, wy) = screenToWorld(anchor)
+                            val angle = atan2(wy - pCenterY, wx - pCenterX)
+                            floatingStickAimAngle = angle
+                            viewModel.updateAttackInput(true, angle, wx, wy)
                         }
                     }
-                }
-                .pointerInput(uiState.cameraZoom) {
-                    detectDragGestures(
-                        onDragStart = { startOffset ->
-                            val liveP = viewModel.livePlayer
-                            val pCenterX = liveP.x + liveP.width * 0.5f
-                            val pCenterY = liveP.y + liveP.height * 0.5f
-                            val scale = uiState.cameraZoom * 2.2f
-                            val viewWorldW = size.width / scale
-                            val viewWorldH = size.height / scale
-                            val camX = (pCenterX - viewWorldW * 0.5f).coerceIn(0f, (world.width * TILE_SIZE - viewWorldW).coerceAtLeast(0f))
-                            val camY = (pCenterY - viewWorldH * 0.5f).coerceIn(0f, (world.height * TILE_SIZE - viewWorldH).coerceAtLeast(0f))
-                            val worldX = camX + startOffset.x / scale
-                            val worldY = camY + startOffset.y / scale
-                            val angle = atan2(worldY - pCenterY, worldX - pCenterX)
-                            viewModel.updateAttackInput(true, angle, worldX, worldY)
-                        },
-                        onDrag = { change, _ ->
-                            change.consume()
-                            val liveP = viewModel.livePlayer
-                            val pCenterX = liveP.x + liveP.width * 0.5f
-                            val pCenterY = liveP.y + liveP.height * 0.5f
-                            val scale = uiState.cameraZoom * 2.2f
-                            val viewWorldW = size.width / scale
-                            val viewWorldH = size.height / scale
-                            val camX = (pCenterX - viewWorldW * 0.5f).coerceIn(0f, (world.width * TILE_SIZE - viewWorldW).coerceAtLeast(0f))
-                            val camY = (pCenterY - viewWorldH * 0.5f).coerceIn(0f, (world.height * TILE_SIZE - viewWorldH).coerceAtLeast(0f))
-                            val worldX = camX + change.position.x / scale
-                            val worldY = camY + change.position.y / scale
-                            val angle = atan2(worldY - pCenterY, worldX - pCenterX)
-                            viewModel.updateAttackInput(true, angle, worldX, worldY)
-                        },
-                        onDragEnd = {
-                            viewModel.updateAttackInput(false, 0f, 0f, 0f)
-                        },
-                        onDragCancel = {
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = down.position
+                        val downTime = System.currentTimeMillis()
+                        var engagedStick = false
+                        var released = false
+
+                        // Wait phase: discriminate quick tap (<220ms & <10dp drag) vs hold/drag floating stick
+                        while (!engagedStick && !released) {
+                            val remainingMs = (holdThresholdMs - (System.currentTimeMillis() - downTime)).coerceAtLeast(1L)
+                            val event = withTimeoutOrNull(remainingMs) { awaitPointerEvent() }
+                            if (event == null) {
+                                // Hold duration exceeded -> engage floating stick right at anchor
+                                engagedStick = true
+                                floatingStickActive = true
+                                floatingStickAnchor = downPos
+                                dispatchFloatingStick(downPos, downPos)
+                                break
+                            }
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (change == null || !change.pressed) {
+                                released = true
+                                break
+                            }
+                            val movedDist = (change.position - downPos).getDistance()
+                            if (movedDist >= dragThresholdPx) {
+                                change.consume()
+                                engagedStick = true
+                                floatingStickActive = true
+                                floatingStickAnchor = downPos
+                                dispatchFloatingStick(downPos, change.position)
+                                break
+                            }
+                        }
+
+                        if (!engagedStick) {
+                            // Quick tap -> world interaction first (door, chest, bed, berry bush), else single strike/build
+                            val (worldX, worldY) = screenToWorld(downPos)
+                            val tx = floor(worldX / TILE_SIZE).toInt()
+                            val ty = floor(worldY / TILE_SIZE).toInt()
+                            if (!viewModel.interactWithWorldTile(tx, ty)) {
+                                val liveP = viewModel.livePlayer
+                                val pCenterX = liveP.x + liveP.width * 0.5f
+                                val pCenterY = liveP.y + liveP.height * 0.5f
+                                val angle = atan2(worldY - pCenterY, worldX - pCenterX)
+                                viewModel.updateAttackInput(true, angle, worldX, worldY)
+                                coroutineScope.launch {
+                                    delay(95L)
+                                    if (!floatingStickActive) {
+                                        viewModel.updateAttackInput(false, 0f, 0f, 0f)
+                                    }
+                                }
+                            }
+                        } else {
+                            // Continuous floating-thumbstick drag loop
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) {
+                                    change?.consume()
+                                    break
+                                }
+                                change.consume()
+                                dispatchFloatingStick(downPos, change.position)
+                            }
+                            floatingStickActive = false
+                            floatingStickKnob = Offset.Zero
+                            floatingStickPullMag = 0f
                             viewModel.updateAttackInput(false, 0f, 0f, 0f)
                         }
-                    )
+                    }
                 }
         ) {
             // Read frameTick inside the draw phase so ONLY the Canvas redraws at 60 FPS
             val tick = frameTickState.value
             if (tick < 0L) return@Canvas
+
+            val nowMs = System.currentTimeMillis()
+            val dtMs = (nowMs - lastDrawMsRef[0]).coerceIn(1L, 64L).toFloat()
+            lastDrawMsRef[0] = nowMs
 
             val livePlayer = viewModel.livePlayer
             val screenW = size.width
@@ -206,73 +256,29 @@ fun GameplayScreen(
 
             val viewWorldW = screenW / scale
             val viewWorldH = screenH / scale
+            viewModel.updateViewportWorldBounds(viewWorldW, viewWorldH)
+
             val camX = (pCenterX - viewWorldW * 0.5f).coerceIn(0f, (world.width * TILE_SIZE - viewWorldW).coerceAtLeast(0f))
             val camY = (pCenterY - viewWorldH * 0.5f).coerceIn(0f, (world.height * TILE_SIZE - viewWorldH).coerceAtLeast(0f))
+            val camCenterX = camX + viewWorldW * 0.5f
+            val camCenterY = camY + viewWorldH * 0.5f
 
-            // A. Draw Parallax Sky & Horizon Layers
-            val biomeDef = GameRegistry.BIOME_REGISTRY[uiState.currentBiome]
-                ?: GameRegistry.BIOME_REGISTRY[BiomeId.GRASSLANDS]!!
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color(biomeDef.skyTopColorHex),
-                        Color(biomeDef.skyBottomColorHex)
-                    )
-                ),
-                size = size
-            )
-
-            if (skyBmp != null) {
-                drawImage(
-                    image = skyBmp,
-                    srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(skyBmp.width, skyBmp.height),
-                    dstOffset = IntOffset.Zero,
-                    dstSize = IntSize(screenW.roundToInt(), screenH.roundToInt()),
-                    alpha = 0.85f,
-                    filterQuality = FilterQuality.None
-                )
-            }
-            if (farBmp != null) {
-                val shiftFar = ((camX * 0.15f) % screenW).roundToInt()
-                drawImage(
-                    image = farBmp,
-                    srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(farBmp.width, farBmp.height),
-                    dstOffset = IntOffset(-shiftFar, 0),
-                    dstSize = IntSize(screenW.roundToInt(), screenH.roundToInt()),
-                    alpha = 0.88f,
-                    filterQuality = FilterQuality.None
-                )
-                drawImage(
-                    image = farBmp,
-                    srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(farBmp.width, farBmp.height),
-                    dstOffset = IntOffset(screenW.roundToInt() - shiftFar, 0),
-                    dstSize = IntSize(screenW.roundToInt(), screenH.roundToInt()),
-                    alpha = 0.88f,
-                    filterQuality = FilterQuality.None
-                )
-            }
-            if (midBmp != null) {
-                val shiftMid = ((camX * 0.32f) % screenW).roundToInt()
-                drawImage(
-                    image = midBmp,
-                    srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(midBmp.width, midBmp.height),
-                    dstOffset = IntOffset(-shiftMid, 0),
-                    dstSize = IntSize(screenW.roundToInt(), screenH.roundToInt()),
-                    alpha = 0.92f,
-                    filterQuality = FilterQuality.None
-                )
-                drawImage(
-                    image = midBmp,
-                    srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(midBmp.width, midBmp.height),
-                    dstOffset = IntOffset(screenW.roundToInt() - shiftMid, 0),
-                    dstSize = IntSize(screenW.roundToInt(), screenH.roundToInt()),
-                    alpha = 0.92f,
-                    filterQuality = FilterQuality.None
+            // 1. Subterranean Void Base + Full Parity Multi-Biome 2D Parallax Sky, Sun/Moon, Aurora & Subterranean Cavern Backdrop
+            drawRect(color = Color(0xFF0A0604), size = size)
+            val centerTx = (camCenterX / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
+            val localSurfaceTileY = world.surfaceHeights[centerTx]
+            with(ParallaxBackgroundEngine) {
+                renderParallaxBackdrop(
+                    context = context,
+                    cameraCenterX = camCenterX,
+                    cameraCenterY = camCenterY,
+                    worldTime = viewModel.liveWorldTime,
+                    activeBiome = uiState.currentBiome,
+                    localSurfaceTileY = localSurfaceTileY,
+                    dtMs = dtMs,
+                    renderScale = scale,
+                    globalSurfaceTileY = globalSurfaceTileY,
+                    worldWidthTiles = world.width
                 )
             }
 
@@ -285,7 +291,7 @@ fun GameplayScreen(
             val tileScreenPx = TILE_SIZE * scale
             val subPixelScreenPx = tileScreenPx / PIXELS_PER_BLOCK_SIDE
 
-            // B. Render Cached 16x16-Tile Chunks (Walls, Blocks, Sub-Pixels, Sand Overlays, Flora, Props)
+            // 2. Render Cached 16x16-Tile Chunks (Walls, Blocks, Sub-Pixels, Sand Overlays, Flora, 45 Furniture Props)
             drawVisibleChunks(
                 context = context,
                 world = world,
@@ -298,47 +304,33 @@ fun GameplayScreen(
                 maxTy = maxTy
             )
 
-            // B2. Render Felled Falling Trees rotating/dropping before bursting into wood & foliage pixels
+            // 3. Felled Falling Trees rotating/dropping before bursting into wood & foliage pixels
             for (tree in viewModel.fallingTrees) {
                 val pivotScreenX = (tree.pivotWorldX - camX) * scale
                 val pivotScreenY = (tree.pivotWorldY - camY) * scale
                 val deg = tree.angleRad * (180f / PI.toFloat())
+                val treeTx = (tree.pivotWorldX / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
+                val treeTy = (tree.pivotWorldY / TILE_SIZE).toInt().coerceIn(0, world.height - 1)
+                val treeIdx = treeTy * world.width + treeTx
+                val treeShade = world.lightLevels[treeIdx].coerceIn(0.10f, 1.0f).pow(0.84f)
+                val treeTint = world.tileLightColorRgb[treeIdx]
+                val tTr = ((treeTint ushr 16) and 0xFF) / 255f
+                val tTg = ((treeTint ushr 8) and 0xFF) / 255f
+                val tTb = (treeTint and 0xFF) / 255f
+                fun shadeTreeColor(c: Color): Color = Color(
+                    red = (c.red * treeShade * (0.82f + 0.18f * tTr)).coerceIn(0f, 1f),
+                    green = (c.green * treeShade * (0.82f + 0.18f * tTg)).coerceIn(0f, 1f),
+                    blue = (c.blue * treeShade * (0.82f + 0.18f * tTb)).coerceIn(0f, 1f),
+                    alpha = c.alpha
+                )
+                val outlineColor = shadeTreeColor(Color(0xFF14181F))
+                val pxEdge = (scale * 1f).coerceAtLeast(1f)
+
                 rotate(degrees = deg, pivot = Offset(pivotScreenX, pivotScreenY)) {
                     for (tile in tree.tiles) {
                         if (tile.intactPixels <= 0) continue
-                        val isWood = tile.blockId == BlockId.WOOD
-                        val outlineColor = Color(0xFF14181F)
-                        val primaryColor = if (isWood) {
-                            when (tile.species) {
-                                1 -> Color(0xFFE7DFD1)
-                                2 -> Color(0xFF4A2E1C)
-                                else -> Color(0xFF92491D)
-                            }
-                        } else {
-                            when (tile.species) {
-                                1 -> Color(0xFF22C55E)
-                                2 -> Color(0xFF0D9488)
-                                else -> Color(0xFF16A34A)
-                            }
-                        }
-                        val secondaryColor = if (isWood) {
-                            when (tile.species) {
-                                1 -> Color(0xFFAE9C84)
-                                2 -> Color(0xFF26160C)
-                                else -> Color(0xFF5C280B)
-                            }
-                        } else {
-                            when (tile.species) {
-                                1 -> Color(0xFF15803D)
-                                2 -> Color(0xFF115E59)
-                                else -> Color(0xFF14532D)
-                            }
-                        }
-
                         val tileLeft = pivotScreenX + (tile.relTx - 0.5f) * tileScreenPx
                         val tileTop = pivotScreenY + (tile.relTy - 1f) * tileScreenPx
-                        val pxEdge = (scale * 1f).coerceAtLeast(1f)
-
                         for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
                             val destroyedMask = tile.pixelRowMasks[py] and 0xFF
                             if (destroyedMask == 0xFF) continue
@@ -357,6 +349,63 @@ fun GameplayScreen(
                                         topLeft = Offset(spanLeft - pxEdge, subTop - pxEdge),
                                         size = Size(spanW + pxEdge * 2f, subPixelScreenPx + pxEdge * 2f)
                                     )
+                                    px = spanEnd
+                                } else {
+                                    px++
+                                }
+                            }
+                        }
+                    }
+
+                    for (tile in tree.tiles) {
+                        if (tile.intactPixels <= 0) continue
+                        val isWood = tile.blockId == BlockId.WOOD
+                        val primaryColor = shadeTreeColor(
+                            if (isWood) {
+                                when (tile.species) {
+                                    1 -> Color(0xFFE7DFD1)
+                                    2 -> Color(0xFF4A2E1C)
+                                    else -> Color(0xFF92491D)
+                                }
+                            } else {
+                                when (tile.species) {
+                                    1 -> Color(0xFF22C55E)
+                                    2 -> Color(0xFF0D9488)
+                                    else -> Color(0xFF16A34A)
+                                }
+                            }
+                        )
+                        val secondaryColor = shadeTreeColor(
+                            if (isWood) {
+                                when (tile.species) {
+                                    1 -> Color(0xFFAE9C84)
+                                    2 -> Color(0xFF26160C)
+                                    else -> Color(0xFF5C280B)
+                                }
+                            } else {
+                                when (tile.species) {
+                                    1 -> Color(0xFF15803D)
+                                    2 -> Color(0xFF115E59)
+                                    else -> Color(0xFF14532D)
+                                }
+                            }
+                        )
+
+                        val tileLeft = pivotScreenX + (tile.relTx - 0.5f) * tileScreenPx
+                        val tileTop = pivotScreenY + (tile.relTy - 1f) * tileScreenPx
+                        for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
+                            val destroyedMask = tile.pixelRowMasks[py] and 0xFF
+                            if (destroyedMask == 0xFF) continue
+                            val subTop = tileTop + py * subPixelScreenPx
+                            var px = 0
+                            while (px < PIXELS_PER_BLOCK_SIDE) {
+                                if ((destroyedMask and (1 shl px)) == 0) {
+                                    var spanEnd = px + 1
+                                    while (spanEnd < PIXELS_PER_BLOCK_SIDE && (destroyedMask and (1 shl spanEnd)) == 0) {
+                                        spanEnd++
+                                    }
+                                    val spanLeft = tileLeft + px * subPixelScreenPx
+                                    val spanW = (spanEnd - px) * subPixelScreenPx + 0.3f
                                     drawRect(
                                         color = if ((py + tile.relTx) % 3 == 0) secondaryColor else primaryColor,
                                         topLeft = Offset(spanLeft, subTop),
@@ -372,8 +421,8 @@ fun GameplayScreen(
                 }
             }
 
-            // C. Render Dynamic 8x8 Sub-Pixel Cellular Fluids (4-stop depth, crisp rim & animated crest foam)
-            val animTimeSec = (System.currentTimeMillis() % 60000L) / 1000f
+            // 4. Dynamic 8x8 Sub-Pixel Cellular Fluids (4-stop depth, cavern occlusion & crest foam)
+            val animTimeSec = (nowMs % 60000L) / 1000f
             val wavePhase = (animTimeSec * 4.2f).toInt()
             for (ty in minTy..maxTy) {
                 val screenY = (ty * TILE_SIZE - camY) * scale
@@ -386,16 +435,40 @@ fun GameplayScreen(
                         if (fType != FluidType.NONE) {
                             val screenX = (tx * TILE_SIZE - camX) * scale
                             val rowBase = idx * PIXELS_PER_BLOCK_SIDE
-                            val deepBodyColor = Color(fType.bodyColorHex).copy(alpha = if (fType == FluidType.MAGMA) 0.96f else 0.78f)
-                            val midSurfaceColor = when (fType) {
-                                FluidType.WATER -> Color(0xFF0EA5E9).copy(alpha = 0.72f)
-                                FluidType.ACID -> Color(0xFF10B981).copy(alpha = 0.78f)
-                                FluidType.MAGMA -> Color(0xFFF97316).copy(alpha = 0.96f)
-                                else -> deepBodyColor
+                            val isMagma = fType == FluidType.MAGMA
+                            val tileLight = world.lightLevels[idx].coerceIn(0.07f, 1.0f)
+                            val fluidShade = if (isMagma) 1.0f else tileLight.pow(0.84f)
+                            val tintRgb = world.tileLightColorRgb[idx]
+                            val tr = ((tintRgb ushr 16) and 0xFF) / 255f
+                            val tg = ((tintRgb ushr 8) and 0xFF) / 255f
+                            val tb = (tintRgb and 0xFF) / 255f
+                            fun shadeFluidColor(c: Color): Color = if (isMagma) {
+                                c
+                            } else {
+                                Color(
+                                    red = (c.red * fluidShade * (0.82f + 0.18f * tr)).coerceIn(0f, 1f),
+                                    green = (c.green * fluidShade * (0.82f + 0.18f * tg)).coerceIn(0f, 1f),
+                                    blue = (c.blue * fluidShade * (0.82f + 0.18f * tb)).coerceIn(0f, 1f),
+                                    alpha = c.alpha
+                                )
                             }
-                            val crestColor = Color(fType.crestColorHex).copy(alpha = 0.96f)
-                            val rimOutlineColor = Color(0xFF14181F).copy(alpha = if (fType == FluidType.MAGMA) 0.85f else 0.48f)
-                            val specGlintColor = Color(0xFFFFFDF7).copy(alpha = 0.92f)
+
+                            val deepBodyColor = shadeFluidColor(
+                                Color(fType.bodyColorHex).copy(alpha = if (isMagma) 0.96f else 0.78f)
+                            )
+                            val midSurfaceColor = shadeFluidColor(
+                                when (fType) {
+                                    FluidType.WATER -> Color(0xFF0EA5E9).copy(alpha = 0.72f)
+                                    FluidType.ACID -> Color(0xFF10B981).copy(alpha = 0.78f)
+                                    FluidType.MAGMA -> Color(0xFFF97316).copy(alpha = 0.96f)
+                                    else -> deepBodyColor
+                                }
+                            )
+                            val crestColor = shadeFluidColor(Color(fType.crestColorHex).copy(alpha = 0.96f))
+                            val rimOutlineColor = Color(0xFF14181F).copy(
+                                alpha = if (isMagma) 0.85f else (0.48f * (0.35f + 0.65f * tileLight))
+                            )
+                            val specGlintColor = shadeFluidColor(Color(0xFFFFFDF7).copy(alpha = 0.92f))
                             val rimH = (1f * scale).coerceAtLeast(1f)
 
                             for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
@@ -431,7 +504,6 @@ fun GameplayScreen(
                                             size = Size(spanW, subPixelScreenPx + 0.4f)
                                         )
                                         if (isCrest) {
-                                            // Crisp character-matched top rim + bright pixel crest + animated foam glint
                                             drawRect(
                                                 color = rimOutlineColor,
                                                 topLeft = Offset(spanLeft, subTop - rimH * 0.6f),
@@ -475,10 +547,8 @@ fun GameplayScreen(
                 }
             }
 
-            // C2. Dynamic Sub-Pixel Volumetric Light Shafts & Occluded Colored Emissive Ray Cones
+            // 5. Sub-Pixel Volumetric Light Shafts & Occluded Colored Emissive Ray Fans
             val volumetricPath = Path()
-
-            // 1. Sunlight / Moonlight Volumetric God-Ray Shafts Streaming Through Carved 2x2 Breaches
             for (shaft in world.activeVolumetricShafts) {
                 val topX = (shaft.entryWorldX - camX) * scale
                 val topY = (shaft.entryWorldY - camY) * scale
@@ -515,7 +585,6 @@ fun GameplayScreen(
                     blendMode = BlendMode.Plus
                 )
 
-                // Illuminated volumetric dust motes drifting inside the carved light shaft
                 val moteSeed = (shaft.entryWorldX.toInt() * 31 + shaft.entryWorldY.toInt() * 17)
                 for (m in 0..2) {
                     val mFrac = ((m * 0.33f + animTimeSec * 0.14f + (moteSeed and 15) * 0.06f) % 1.0f)
@@ -530,7 +599,6 @@ fun GameplayScreen(
                 }
             }
 
-            // 2. Sub-Pixel-Occluded Colored Volumetric Ray Fans (Torches, Crystals, Magma, Forges, Lantern)
             val rayCount = 24
             val angleStep = (2f * PI.toFloat()) / rayCount
             for (emitter in world.activeVolumetricEmitters) {
@@ -582,7 +650,32 @@ fun GameplayScreen(
                 )
             }
 
-            // D. Render Dropped Harvested Pixels (Section 2.3: 3x3 world px with 1x1 highlight corner)
+            // 6. Whole-Block 4-Stage Crack & Shake Overlays on Player-Placed Blocks & Furniture
+            drawWholeBlockDamageOverlays(
+                world = world,
+                damageMap = viewModel.wholeBlockDamageMap,
+                nowMs = nowMs,
+                camLeftWorldX = camX,
+                camTopWorldY = camY,
+                scale = scale,
+                minTx = minTx,
+                maxTx = maxTx,
+                minTy = minTy,
+                maxTy = maxTy
+            )
+
+            // 7. Ambient Critter Wildlife (13 Species, Perching, Fireflies, Birds, Bats, Crystal Moths)
+            with(AmbientWildlifeEngine) {
+                renderAmbientWildlife(
+                    camLeftWorldX = camX,
+                    camTopWorldY = camY,
+                    scale = scale,
+                    viewWorldW = viewWorldW,
+                    viewWorldH = viewWorldH
+                )
+            }
+
+            // 8. Dropped Harvested Pixels (3x3 world px with 1x1 highlight corner)
             for (drop in viewModel.droppedPixels) {
                 val dx = (drop.x - camX) * scale
                 val dy = (drop.y - camY) * scale
@@ -600,7 +693,7 @@ fun GameplayScreen(
                 )
             }
 
-            // E. Render Bible Enemies with Grounded Contact Shadows & 4-Stop Shaded Sprites (Section 8)
+            // 9. Biome/Stratum Enemies (13 Species with Grounded Contact Shadows & 4-Stop Shaded Pixel Art)
             for (enemy in viewModel.enemies) {
                 val eFootX = enemy.x + enemy.width * 0.5f
                 val eFootY = enemy.y + enemy.height
@@ -621,7 +714,7 @@ fun GameplayScreen(
                 )
             }
 
-            // F. Render Combat Impact Particles
+            // 10. Combat Impact Particles
             for (pt in viewModel.combatParticles) {
                 val px = (pt.x - camX) * scale
                 val py = (pt.y - camY) * scale
@@ -634,7 +727,7 @@ fun GameplayScreen(
                 )
             }
 
-            // G. Render 360° Swing-Arc Traces
+            // 11. 360° Swing-Arc Traces
             for (trace in viewModel.swingTraces) {
                 val cx = (trace.centerX - camX) * scale
                 val cy = (trace.centerY - camY) * scale
@@ -662,7 +755,7 @@ fun GameplayScreen(
                 )
             }
 
-            // H. Render Player Grounded Contact Shadow, Character Sprite & Held Tool/Weapon
+            // 12. Player Contact Shadow, 10-Layer Character Sprite & Held Tool/Weapon
             drawEntityContactShadow(
                 world = world,
                 entityCenterX = livePlayer.x + livePlayer.width * 0.5f,
@@ -678,7 +771,6 @@ fun GameplayScreen(
             val charDrawW = 24f * scale
             val charDrawH = 48f * scale
 
-            // Section 2.1: All 7 Character Animation Rows (IDLE, WALK, SLASH, JUMP, CROUCH, DASH, HIT_DEFEAT)
             val animState = when {
                 livePlayer.hitAnimTimerMs > 0L -> CharacterAnimationState.HIT_DEFEAT
                 livePlayer.swingProgress > 0.08f -> CharacterAnimationState.SLASH
@@ -706,12 +798,8 @@ fun GameplayScreen(
                         else -> 3
                     }.coerceIn(0, animState.frames - 1)
                 }
-                CharacterAnimationState.CROUCH -> {
-                    (animState.frames - 1).coerceAtLeast(0)
-                }
-                else -> {
-                    ((System.currentTimeMillis() / (1000L / animState.fps)) % animState.frames).toInt()
-                }
+                CharacterAnimationState.CROUCH -> (animState.frames - 1).coerceAtLeast(0)
+                else -> ((nowMs / (1000L / animState.fps)) % animState.frames).toInt()
             }
 
             if (characterSheet != null) {
@@ -733,7 +821,6 @@ fun GameplayScreen(
                 )
             }
 
-            // Held tool/weapon sprite during swing or ready stance
             if (heldSprite != null && (livePlayer.swingProgress > 0.01f || activeItem != null)) {
                 val handX = footCenterX + livePlayer.facing * (4.5f * scale)
                 val handY = footBottomY - (13f * scale)
@@ -764,7 +851,7 @@ fun GameplayScreen(
                 }
             }
 
-            // H1b. Render Cast Fishing Line, Pixel-Art Bobber & Bite Splash Rings
+            // 13. Cast Fishing Line, Pixel-Art Bobber & Bite Splash Rings
             val bobber = viewModel.activeBobber
             if (bobber != null) {
                 val rodTipX = footCenterX + livePlayer.facing * (11.5f * scale)
@@ -772,7 +859,6 @@ fun GameplayScreen(
                 val bobberScreenX = (bobber.x - camX) * scale
                 val bobberScreenY = (bobber.y - camY) * scale
 
-                // Multi-segment sagging fishing line
                 val segments = 8
                 val sagPx = if (bobber.phase == FishingBobberPhase.BITE) 2f * scale else 6f * scale
                 var prevX = rodTipX
@@ -792,18 +878,16 @@ fun GameplayScreen(
                     prevY = curY
                 }
 
-                // Bite splash rings & droplets
                 if (bobber.phase == FishingBobberPhase.BITE) {
-                    val pulse = ((System.currentTimeMillis() % 320L) / 320f)
+                    val pulse = ((nowMs % 320L) / 320f)
                     drawCircle(
                         color = Color(0xFF7DD3FC).copy(alpha = (1f - pulse) * 0.85f),
                         radius = (3.5f + pulse * 7.5f) * scale,
                         center = Offset(bobberScreenX, bobberScreenY + 1.5f * scale),
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = (1.1f * scale).coerceAtLeast(1.5f))
+                        style = Stroke(width = (1.1f * scale).coerceAtLeast(1.5f))
                     )
                 }
 
-                // Pixel-art bobber (1px dark border #14181F, cream top #FEF3C7, crimson bottom #E11D48)
                 val bHalfW = 2.2f * scale
                 val bHalfH = 2.8f * scale
                 drawRect(
@@ -823,12 +907,42 @@ fun GameplayScreen(
                 )
             }
 
-            // H2. Render Floating Combat, Healing & Harvest Numbers (FloatingTextEntity)
+            // 14. Smooth GPU-Interpolated Bilinear Viewport Lightmap Pass
+            val sunBrightness = WorldEngine.computeSunBrightness(viewModel.liveWorldTime)
+            drawViewportLightmapPass(
+                world = world,
+                camLeftWorldX = camX,
+                camTopWorldY = camY,
+                scale = scale,
+                startTx = minTx,
+                endTx = maxTx,
+                startTy = minTy,
+                endTy = maxTy,
+                sunBrightness = sunBrightness
+            )
+
+            // 15. Biome-Gated Shelter-Aware Weather Ambient Pass (Rain, Sandstorm, Blizzard, Ashfall, Spores)
+            with(WeatherAmbientEngine) {
+                renderBiomeWeatherAmbientPass(
+                    world = world,
+                    weather = uiState.activeWeather,
+                    camLeftWorldX = camX,
+                    camTopWorldY = camY,
+                    renderZoom = scale,
+                    startTx = minTx,
+                    endTx = maxTx,
+                    startTy = minTy,
+                    animClockMs = (nowMs % 3_600_000L).toFloat(),
+                    hazeExposureFactor = viewModel.hazeExposure
+                )
+            }
+
+            // 16. Floating Combat, Healing, Bucket & Harvest Numbers (on top of lightmap & haze)
             if (viewModel.floatingTexts.isNotEmpty()) {
                 val textPaint = android.graphics.Paint().apply {
                     isAntiAlias = true
                     textAlign = android.graphics.Paint.Align.CENTER
-                    textSize = (11f * (scale / 3.5f).coerceIn(0.85f, 1.35f)) * density
+                    textSize = (11f * (scale / 3.5f).coerceIn(0.85f, 1.35f)) * density.density
                     typeface = android.graphics.Typeface.DEFAULT_BOLD
                 }
                 for (ft in viewModel.floatingTexts) {
@@ -836,59 +950,141 @@ fun GameplayScreen(
                     val fy = (ft.y - camY) * scale
                     val alphaInt = ((ft.ttlMs.toFloat() / ft.maxTtlMs.toFloat()).coerceIn(0f, 1f) * 255).toInt()
                     val rgb = (ft.colorHex.toInt() and 0x00FFFFFF)
-                    // 1px dark outline (#14181F)
                     textPaint.color = (alphaInt shl 24) or 0x14181F
                     drawContext.canvas.nativeCanvas.drawText(ft.text, fx + 2f, fy + 2f, textPaint)
                     drawContext.canvas.nativeCanvas.drawText(ft.text, fx - 1.5f, fy, textPaint)
-                    // Lit text fill
                     textPaint.color = (alphaInt shl 24) or rgb
                     drawContext.canvas.nativeCanvas.drawText(ft.text, fx, fy, textPaint)
                 }
             }
-
-            // I. Weather Particles & Dynamic Shelter Haze Overlay (Section 5.5)
-            val weatherDef = GameRegistry.WEATHER_REGISTRY[uiState.activeWeather]
-            if (weatherDef != null) {
-                val effectiveHazeAlpha = weatherDef.hazeAlpha * viewModel.hazeExposure.coerceIn(0f, 1f)
-                if (effectiveHazeAlpha > 0.01f) {
-                    drawRect(
-                        color = Color(weatherDef.hazeColorHex).copy(alpha = effectiveHazeAlpha),
-                        size = size
-                    )
-                }
-
-                if (uiState.activeWeather != WeatherId.CLEAR && viewModel.hazeExposure > 0.15f) {
-                    val pColor = Color(weatherDef.particleColorHex).copy(alpha = 0.55f * viewModel.hazeExposure)
-                    val wTick = (System.currentTimeMillis() / 28L)
-                    val pCount = when (uiState.activeWeather) {
-                        WeatherId.MONSOON_RAIN, WeatherId.BLIZZARD -> 38
-                        else -> 32
-                    }
-                    val dx = when (uiState.activeWeather) {
-                        WeatherId.SANDSTORM -> 8.5f
-                        WeatherId.ASHFALL -> 5.0f
-                        else -> -4.0f
-                    }
-                    for (i in 0 until pCount) {
-                        val px = ((i * 97 + wTick * 9) % screenW.toInt().coerceAtLeast(1)).toFloat()
-                        val py = ((i * 53 + wTick * 14) % screenH.toInt().coerceAtLeast(1)).toFloat()
-                        drawLine(
-                            color = pColor,
-                            start = Offset(px, py),
-                            end = Offset(px + dx, py + 13f),
-                            strokeWidth = 2f
-                        )
-                    }
-                }
-            }
         }
 
-        // 2. Complete Gameplay HUD Overlay
+        // 2. Dynamic Floating Attack Thumbstick Overlay (matches web FloatingAttackThumbstick parchment/crimson chrome)
+        if (floatingStickActive) {
+            FloatingAttackThumbstickOverlay(
+                anchor = floatingStickAnchor,
+                knobOffset = floatingStickKnob,
+                aimAngleRad = floatingStickAimAngle,
+                pullMag = floatingStickPullMag
+            )
+        }
+
+        // 3. Complete Gameplay HUD Overlay
         GameplayHudOverlay(
             uiState = uiState,
             viewModel = viewModel,
             isChiselEquipped = isChiselEquipped
         )
+    }
+}
+
+@Composable
+private fun FloatingAttackThumbstickOverlay(
+    anchor: Offset,
+    knobOffset: Offset,
+    aimAngleRad: Float,
+    pullMag: Float
+) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("attack_thumbstick")
+    ) {
+        val outerR = 46.dp.toPx()
+        val innerGuideR = outerR * 0.52f
+        val knobR = 18.dp.toPx()
+
+        // Parchment outer base disc with crimson rim
+        drawCircle(
+            color = TerraForgeColors.ParchmentBg.copy(alpha = 0.78f),
+            radius = outerR,
+            center = anchor
+        )
+        drawCircle(
+            color = TerraForgeColors.WaxRuby.copy(alpha = 0.92f),
+            radius = outerR,
+            center = anchor,
+            style = Stroke(width = 2.5.dp.toPx())
+        )
+
+        // Subtle inner ring & crosshair guides
+        drawCircle(
+            color = TerraForgeColors.LeatherBorder.copy(alpha = 0.34f),
+            radius = innerGuideR,
+            center = anchor,
+            style = Stroke(width = 1.2.dp.toPx())
+        )
+        drawLine(
+            color = TerraForgeColors.LeatherBorder.copy(alpha = 0.28f),
+            start = Offset(anchor.x - outerR * 0.72f, anchor.y),
+            end = Offset(anchor.x + outerR * 0.72f, anchor.y),
+            strokeWidth = 1.dp.toPx()
+        )
+        drawLine(
+            color = TerraForgeColors.LeatherBorder.copy(alpha = 0.28f),
+            start = Offset(anchor.x, anchor.y - outerR * 0.72f),
+            end = Offset(anchor.x, anchor.y + outerR * 0.72f),
+            strokeWidth = 1.dp.toPx()
+        )
+
+        // Rim directional aim pip when pulled beyond deadzone
+        if (pullMag > 0.14f) {
+            val pipX = anchor.x + cos(aimAngleRad) * (outerR + 2.dp.toPx())
+            val pipY = anchor.y + sin(aimAngleRad) * (outerR + 2.dp.toPx())
+            drawCircle(
+                color = Color(0xFF14181F),
+                radius = 5.5.dp.toPx(),
+                center = Offset(pipX, pipY)
+            )
+            drawCircle(
+                color = TerraForgeColors.WaxRuby,
+                radius = 4.dp.toPx(),
+                center = Offset(pipX, pipY)
+            )
+        }
+
+        // Crimson thumb knob with crisp outline & cream highlight
+        val knobCenter = anchor + knobOffset
+        drawCircle(
+            color = Color(0xFF14181F),
+            radius = knobR + 1.5.dp.toPx(),
+            center = knobCenter
+        )
+        drawCircle(
+            color = TerraForgeColors.WaxRuby,
+            radius = knobR,
+            center = knobCenter
+        )
+        drawCircle(
+            color = TerraForgeColors.CreamCard.copy(alpha = 0.45f),
+            radius = knobR * 0.44f,
+            center = Offset(knobCenter.x - knobR * 0.18f, knobCenter.y - knobR * 0.18f)
+        )
+    }
+}
+
+private fun formatWorldClock(worldTime: Float): String {
+    val hoursFloat = ((worldTime * 24f + 6f) % 24f + 24f) % 24f
+    val hh = floor(hoursFloat).toInt().coerceIn(0, 23)
+    val mm = floor((hoursFloat - hh) * 60f).toInt().coerceIn(0, 59)
+    return "%02d:%02d".format(hh, mm)
+}
+
+private fun formatSlotBadge(slot: InventorySlot, item: ItemDefinition?): String? {
+    val payload = slot.fluidPayload
+    if (payload != null && payload.amountPixels > 0 && payload.fluidType != FluidType.NONE) {
+        val prefix = payload.fluidType.shortTag
+        val pct = (payload.amountPixels * 100f / PIXELS_PER_FULL_BLOCK).roundToInt().coerceIn(1, 100)
+        return "$prefix$pct%"
+    }
+    if (slot.count <= 1) return null
+    val isPixelMaterial = item?.category == ItemCategory.PIXEL_STACK ||
+        item?.category == ItemCategory.WALL ||
+        item?.category == ItemCategory.MATERIAL
+    return when {
+        slot.count >= 1000 -> "${"%.1f".format(slot.count / 1000f)}k"
+        isPixelMaterial -> "${slot.count}p"
+        else -> slot.count.toString()
     }
 }
 
@@ -902,24 +1098,50 @@ private fun GameplayHudOverlay(
     val hpPercent = (player.hp.toFloat() / player.maxHp.toFloat()).coerceIn(0f, 1f)
     val biomeDef = GameRegistry.BIOME_REGISTRY[uiState.currentBiome]
     val weatherDef = GameRegistry.WEATHER_REGISTRY[uiState.activeWeather]
+    val hudScale = (uiState.uiScalePercent / 100f).coerceIn(0.70f, 1.30f)
 
     val activeSlot = uiState.inventory.getOrNull(uiState.selectedHotbarIdx)
-    val swingStats = remember(activeSlot, player.equippedArmor, uiState.activeWeather) {
-        WorldEngine.resolveActiveSwingStats(activeSlot, player, uiState.activeWeather)
-    }
+    val activeItem = activeSlot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
     val gearStats = remember(player.equippedArmor) {
         WorldEngine.getPlayerGearStats(player)
     }
+
+    val world = viewModel.worldBuffers
+    val pTx = ((player.x + player.width * 0.5f) / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
+    val pFootTy = ((player.y + player.height) / TILE_SIZE).toInt().coerceIn(0, world.height - 1)
+    val surfaceTy = world.surfaceHeights[pTx]
+    val depthDelta = pFootTy - surfaceTy
+    val depthLabel = when {
+        abs(depthDelta) <= 3 -> "Surf"
+        depthDelta > 3 -> "${depthDelta}m Deep"
+        else -> "+${-depthDelta}m Sky"
+    }
+    val clockLabel = formatWorldClock(uiState.worldTime)
+
+    val showActionToggle = activeItem != null && (
+        activeItem.category == ItemCategory.PIXEL_STACK ||
+            activeItem.category == ItemCategory.WALL ||
+            activeItem.category == ItemCategory.STATION ||
+            activeItem.category == ItemCategory.FURNITURE ||
+            activeItem.category == ItemCategory.TREE_SEED ||
+            activeItem.category == ItemCategory.CONSUMABLE ||
+            ToolFramework.isBucketItem(activeItem)
+        )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
-        // 1. Top-Left: Health Bar & Biome/Defense Pill
+        // 1. Top-Left: Health Bar, Defense, Clock, Depth & Biome/Weather/Shelter Pill
         Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
+                .graphicsLayer(
+                    scaleX = hudScale,
+                    scaleY = hudScale,
+                    transformOrigin = TransformOrigin(0f, 0f)
+                )
                 .testTag("hud_health_bar"),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -975,11 +1197,11 @@ private fun GameplayHudOverlay(
                 }
             }
 
-            // Biome & Weather sub-badge
+            // Biome, Weather, Clock, Depth & Shelter sub-badge
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .background(TerraForgeColors.DarkSurface.copy(alpha = 0.82f))
+                    .background(TerraForgeColors.DarkSurface.copy(alpha = 0.84f))
                     .border(1.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(6.dp))
                     .padding(horizontal = 8.dp, vertical = 3.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -991,17 +1213,33 @@ private fun GameplayHudOverlay(
                     color = TerraForgeColors.CreamCard,
                     fontSize = 10.sp
                 )
-                Text(
-                    text = "•",
-                    color = TerraForgeColors.ParchmentSlot,
-                    fontSize = 10.sp
-                )
+                Text("•", color = TerraForgeColors.ParchmentSlot, fontSize = 10.sp)
                 Text(
                     text = weatherDef?.name ?: "Clear Skies",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(weatherDef?.particleColorHex ?: 0xFFFACC15),
                     fontSize = 10.sp
                 )
+                Text("•", color = TerraForgeColors.ParchmentSlot, fontSize = 10.sp)
+                Text(
+                    text = "$clockLabel · $depthLabel",
+                    fontFamily = JetBrainsMonoFamily,
+                    color = TerraForgeColors.ParchmentBg,
+                    fontSize = 10.sp
+                )
+                if (uiState.isPlayerSheltered) {
+                    Text(
+                        text = "SHELTERED",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF4ADE80),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF064E3B))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
             }
         }
 
@@ -1040,14 +1278,19 @@ private fun GameplayHudOverlay(
 
         // 3. Top-Right: Minimap & Camera Zoom Controls
         Column(
-            modifier = Modifier.align(Alignment.TopEnd),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .graphicsLayer(
+                    scaleX = hudScale,
+                    scaleY = hudScale,
+                    transformOrigin = TransformOrigin(1f, 0f)
+                ),
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Clickable Minimap Box
             Box(
                 modifier = Modifier
-                    .size(width = 104.dp, height = 58.dp)
+                    .size(width = 112.dp, height = 62.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xFF140C08))
                     .border(2.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(8.dp))
@@ -1068,7 +1311,6 @@ private fun GameplayHudOverlay(
                 )
             }
 
-            // Zoom - / + controls
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -1115,6 +1357,7 @@ private fun GameplayHudOverlay(
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(
                         if (uiState.isChiselModalOpen) TerraForgeColors.WaxRuby else TerraForgeColors.ParchmentBg
@@ -1122,7 +1365,8 @@ private fun GameplayHudOverlay(
                     .border(2.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(10.dp))
                     .clickable { viewModel.toggleChiselModal() }
                     .padding(horizontal = 12.dp, vertical = 10.dp)
-                    .testTag("toggle_chisel_modal_button")
+                    .testTag("toggle_chisel_modal_button"),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = if (uiState.isChiselModalOpen) "Close 2×2" else "Chisel 2×2",
@@ -1133,12 +1377,17 @@ private fun GameplayHudOverlay(
             }
         }
 
-        // 5. Bottom-Left: Enlarged 128dp Virtual Analog Movement Thumbstick (low deadzone, zero touch-slop)
+        // 5. Bottom-Left: Enlarged 128dp Virtual Analog Movement Thumbstick
         Box(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .navigationBarsPadding()
                 .padding(start = 10.dp, bottom = 8.dp)
+                .graphicsLayer(
+                    scaleX = hudScale,
+                    scaleY = hudScale,
+                    transformOrigin = TransformOrigin(0f, 1f)
+                )
         ) {
             VirtualThumbstickComposable(
                 label = "MOVE / JUMP",
@@ -1156,38 +1405,56 @@ private fun GameplayHudOverlay(
             )
         }
 
-        // 6. Bottom-Right: Enlarged 128dp Aim/Action Thumbstick + 8-Slot Hotbar + Bag Button
+        // 6. Bottom-Right: Action Mode Toggle Pill + Leading BAG Button + 8-Slot Hotbar
         Column(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .padding(end = 10.dp, bottom = 8.dp),
+                .padding(end = 10.dp, bottom = 8.dp)
+                .graphicsLayer(
+                    scaleX = hudScale,
+                    scaleY = hudScale,
+                    transformOrigin = TransformOrigin(1f, 1f)
+                ),
             horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            VirtualThumbstickComposable(
-                label = "AIM",
-                accentColor = TerraForgeColors.WaxRuby,
-                sizeDp = 128.dp,
-                deadzone = 0.06f,
-                onVectorChanged = { active, nx, ny ->
-                    if (active && hypot(nx, ny) > 0.06f) {
-                        val angle = atan2(ny, nx)
-                        val liveP = viewModel.livePlayer
-                        val pCenterX = liveP.x + liveP.width * 0.5f
-                        val pCenterY = liveP.y + liveP.height * 0.5f
-                        val reachPx = swingStats.reachTiles * TILE_SIZE * 0.85f
-                        val targetX = pCenterX + cos(angle) * reachPx
-                        val targetY = pCenterY + sin(angle) * reachPx
-                        viewModel.updateAttackInput(true, angle, targetX, targetY)
-                    } else {
-                        viewModel.updateAttackInput(false, 0f, 0f, 0f)
-                    }
-                },
-                modifier = Modifier.testTag("attack_thumbstick")
-            )
+            if (showActionToggle && activeItem != null) {
+                val isBucket = ToolFramework.isBucketItem(activeItem)
+                val pillLabel = when {
+                    uiState.forceStrikeWithNonTool -> "Action: Min Strike (Carve/Hit)"
+                    isBucket -> "Action: Scoop / Pour"
+                    activeItem.category == ItemCategory.CONSUMABLE -> "Action: Eat / Use"
+                    else -> "Action: Build / Plant"
+                }
+                val pillBg = when {
+                    uiState.forceStrikeWithNonTool -> TerraForgeColors.WaxRuby
+                    isBucket -> Color(0xFF0369A1)
+                    activeItem.category == ItemCategory.CONSUMABLE -> TerraForgeColors.EmeraldSuccess
+                    else -> TerraForgeColors.LeatherBorder
+                }
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pillBg)
+                        .border(1.5.dp, TerraForgeColors.ParchmentBg, RoundedCornerShape(8.dp))
+                        .clickable { viewModel.toggleForceStrike() }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("action_mode_toggle_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$pillLabel · Tap to Swap",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TerraForgeColors.CreamCard,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 10.sp
+                    )
+                }
+            }
 
-            // 8-Slot Hotbar + Bag Drawer Button
+            // Leading-left Crimson BAG Button + 8-Slot Hotbar (web GameplayHud parity)
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
@@ -1197,61 +1464,9 @@ private fun GameplayHudOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                for (idx in 0 until 8) {
-                    val slot = uiState.inventory.getOrNull(idx)
-                    val isSelected = uiState.selectedHotbarIdx == idx
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(
-                                if (isSelected) TerraForgeColors.CreamCard else TerraForgeColors.ParchmentSlot
-                            )
-                            .border(
-                                width = if (isSelected) 2.dp else 1.dp,
-                                color = if (isSelected) TerraForgeColors.WaxRuby else TerraForgeColors.LeatherBorder,
-                                shape = RoundedCornerShape(7.dp)
-                            )
-                            .clickable { viewModel.selectHotbarSlot(idx) }
-                            .testTag("hotbar_slot_$idx"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (slot != null) {
-                            ItemIconComposable(
-                                itemId = slot.itemId,
-                                modifierId = slot.modifierId,
-                                fluidPayload = slot.fluidPayload,
-                                sizeDp = 24.dp
-                            )
-                            if (slot.count > 1) {
-                                Text(
-                                    text = if (slot.count > 999) "${slot.count / 1000}k" else slot.count.toString(),
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontSize = 8.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TerraForgeColors.InkTitle,
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(end = 2.dp, bottom = 1.dp)
-                                )
-                            }
-                        }
-                        Text(
-                            text = "${idx + 1}",
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 7.sp,
-                            color = TerraForgeColors.InkMuted,
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(start = 2.dp, top = 1.dp)
-                        )
-                    }
-                }
-
-                // Inventory / Crafting Drawer Button
                 Box(
                     modifier = Modifier
-                        .size(width = 46.dp, height = 40.dp)
+                        .size(width = 48.dp, height = 46.dp)
                         .clip(RoundedCornerShape(7.dp))
                         .background(TerraForgeColors.WaxRuby)
                         .border(1.5.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(7.dp))
@@ -1267,8 +1482,71 @@ private fun GameplayHudOverlay(
                         style = MaterialTheme.typography.labelSmall,
                         color = TerraForgeColors.CreamCard,
                         fontWeight = FontWeight.Black,
-                        fontSize = 10.sp
+                        fontSize = 11.sp
                     )
+                }
+
+                for (idx in 0 until 8) {
+                    val slot = uiState.inventory.getOrNull(idx)
+                    val slotItem = slot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
+                    val isSelected = uiState.selectedHotbarIdx == idx
+                    val badge = slot?.let { formatSlotBadge(it, slotItem) }
+                    val modTint = slot?.modifierId
+                        ?.takeIf { it != "standard" }
+                        ?.let { GameRegistry.MODIFIER_PREFIXES[it]?.colorHex }
+                        ?.let { Color(it) }
+
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(
+                                if (isSelected) TerraForgeColors.CreamCard else TerraForgeColors.ParchmentSlot
+                            )
+                            .border(
+                                width = if (isSelected) 2.2.dp else 1.dp,
+                                color = when {
+                                    isSelected -> TerraForgeColors.WaxRuby
+                                    modTint != null -> modTint
+                                    else -> TerraForgeColors.LeatherBorder
+                                },
+                                shape = RoundedCornerShape(7.dp)
+                            )
+                            .clickable { viewModel.selectHotbarSlot(idx) }
+                            .testTag("hotbar_slot_$idx"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (slot != null) {
+                            ItemIconComposable(
+                                itemId = slot.itemId,
+                                modifierId = slot.modifierId,
+                                fluidPayload = slot.fluidPayload,
+                                sizeDp = 26.dp
+                            )
+                            if (badge != null) {
+                                Text(
+                                    text = badge,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TerraForgeColors.InkTitle,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .background(TerraForgeColors.CreamCard.copy(alpha = 0.78f), RoundedCornerShape(3.dp))
+                                        .padding(horizontal = 2.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${idx + 1}",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 7.sp,
+                            color = TerraForgeColors.InkMuted,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(start = 2.dp, top = 1.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1289,8 +1567,8 @@ private fun MinimapCanvas(
         val player = viewModel.livePlayer
         val pTx = ((player.x + player.width * 0.5f) / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
         val pTy = ((player.y + player.height * 0.5f) / TILE_SIZE).toInt().coerceIn(0, world.height - 1)
-        val spanX = 36
-        val spanY = 20
+        val spanX = 38
+        val spanY = 21
         val cellW = size.width / (spanX * 2f)
         val cellH = size.height / (spanY * 2f)
 
@@ -1305,11 +1583,19 @@ private fun MinimapCanvas(
 
                 val bId = BlockId.fromInt(world.blocks[idx])
                 val fVol = world.fluids[idx]
+                val rowBase = idx * PIXELS_PER_BLOCK_SIDE
+                val hasSandOverlay = world.sandOverlayRows[rowBase] != 0 ||
+                    world.sandOverlayRows[rowBase + 3] != 0 ||
+                    world.sandOverlayRows[rowBase + 7] != 0
+                val surfY = world.surfaceHeights[tx]
                 val color = when {
+                    bId == BlockId.BEDROCK -> Color(0xFF000000)
                     bId != BlockId.AIR -> Color(GameRegistry.BLOCK_REGISTRY[bId]?.primaryColorHex ?: 0xFF64748B)
+                    hasSandOverlay -> Color(0xFFE8C684)
                     fVol > 0.1f -> Color(FluidType.fromInt(world.fluidTypes[idx]).bodyColorHex)
                     world.walls[idx] != WallId.NONE.id -> Color(0xFF2B1D14)
-                    else -> Color(0xFF1E293B)
+                    ty <= surfY -> Color(0xFF284B6E)
+                    else -> Color(0xFF15100D)
                 }
                 drawRect(
                     color = color,
@@ -1319,10 +1605,41 @@ private fun MinimapCanvas(
             }
         }
 
-        // Player beacon dot
+        // Spawn beacon (emerald green)
+        val spawnDx = (world.spawnX / TILE_SIZE).toInt() - pTx
+        val spawnDy = (world.spawnY / TILE_SIZE).toInt() - pTy
+        if (spawnDx in -spanX until spanX && spawnDy in -spanY until spanY) {
+            drawCircle(
+                color = Color(0xFF22C55E),
+                radius = 3.2f,
+                center = Offset((spawnDx + spanX) * cellW, (spawnDy + spanY) * cellH)
+            )
+        }
+
+        // Active enemy markers (orange)
+        for (enemy in viewModel.enemies) {
+            val eTx = ((enemy.x + enemy.width * 0.5f) / TILE_SIZE).toInt()
+            val eTy = ((enemy.y + enemy.height * 0.5f) / TILE_SIZE).toInt()
+            val edx = eTx - pTx
+            val edy = eTy - pTy
+            if (edx in -spanX until spanX && edy in -spanY until spanY) {
+                drawCircle(
+                    color = Color(0xFFF97316),
+                    radius = 2.4f,
+                    center = Offset((edx + spanX) * cellW, (edy + spanY) * cellH)
+                )
+            }
+        }
+
+        // Player crimson beacon dot
+        drawCircle(
+            color = Color(0xFF14181F),
+            radius = 4.6f,
+            center = Offset(size.width * 0.5f, size.height * 0.5f)
+        )
         drawCircle(
             color = Color(0xFFEF4444),
-            radius = 3.5f,
+            radius = 3.4f,
             center = Offset(size.width * 0.5f, size.height * 0.5f)
         )
     }

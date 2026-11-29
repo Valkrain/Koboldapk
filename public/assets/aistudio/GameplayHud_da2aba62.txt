@@ -1,0 +1,300 @@
+import React from 'react';
+import { Backpack, Compass, Minus, Plus } from 'lucide-react';
+import { ITEM_REGISTRY } from '../constants/registry';
+import { getFluidDisplayMeta, isBucketItem } from '../constants/toolFramework';
+import { resolveActiveSwingStats } from '../engine/destruction';
+import { FluidType, InventorySlot, PlayerState, WeatherId } from '../types/game';
+import { ItemIcon } from './ItemIcon';
+import { ThumbstickVector, VirtualThumbstick } from './VirtualThumbstick';
+
+interface GameplayHudProps {
+  hp: number;
+  maxHp: number;
+  bannerAlert: { title: string; subtitle: string; color: string } | null;
+  minimapCanvasRef: React.RefObject<HTMLCanvasElement | null>;
+  isDrawerOpen: boolean;
+  onThumbstickChange: (vec: ThumbstickVector) => void;
+  inventory: (InventorySlot | null)[];
+  selectedHotbarIdx: number;
+  onSelectHotbarIdx: (idx: number) => void;
+  player: PlayerState;
+  effectiveHudWeather: WeatherId;
+  unlockedWorldTier: number;
+  forceStrikeWithNonTool: boolean;
+  onToggleForceStrike: () => void;
+  onOpenDrawerTab: (tab: 'inventory' | 'biomes') => void;
+  onOpenFullMap: () => void;
+  cameraZoom: number;
+  minZoom: number;
+  maxZoom: number;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+}
+
+export const GameplayHud: React.FC<GameplayHudProps> = ({
+  hp,
+  maxHp,
+  bannerAlert,
+  minimapCanvasRef,
+  isDrawerOpen,
+  onThumbstickChange,
+  inventory,
+  selectedHotbarIdx,
+  onSelectHotbarIdx,
+  player,
+  effectiveHudWeather,
+  unlockedWorldTier,
+  forceStrikeWithNonTool,
+  onToggleForceStrike,
+  onOpenDrawerTab,
+  onOpenFullMap,
+  cameraZoom,
+  minZoom,
+  maxZoom,
+  onZoomIn,
+  onZoomOut,
+}) => {
+  const activeSlot = inventory[selectedHotbarIdx];
+  const activeItem = activeSlot ? ITEM_REGISTRY[activeSlot.itemId] : null;
+  const resolvedSwing = resolveActiveSwingStats(
+    activeSlot,
+    player,
+    effectiveHudWeather,
+    unlockedWorldTier
+  );
+  const isActiveBucket = isBucketItem(activeItem);
+  const isPlaceableNonTool =
+    activeItem &&
+    !resolvedSwing.isWeaponOrTool &&
+    (activeItem.placesBlockId !== undefined ||
+      activeItem.placesWallId !== undefined ||
+      activeItem.category === 'tree_seed' ||
+      isActiveBucket);
+
+  return (
+    <>
+      {/* TOP-LEFT VISIBLE HEALTH BAR */}
+      <div
+        style={{
+          transform: 'scale(var(--ui-scale, 1))',
+          transformOrigin: 'top left',
+        }}
+        className="fixed top-2.5 left-2.5 z-20 pointer-events-none"
+      >
+        <div
+          className="w-36 sm:w-44 h-3 bg-[#CBB490] rounded-full overflow-hidden border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB,0_4px_12px_rgba(36,23,15,0.3)]"
+          role="progressbar"
+          aria-label="Health"
+          aria-valuenow={hp}
+          aria-valuemin={0}
+          aria-valuemax={maxHp}
+        >
+          <div
+            className="h-full bg-[#B52B36] transition-all duration-150"
+            style={{
+              width: `${Math.min(100, Math.max(0, (hp / maxHp) * 100))}%`,
+            }}
+          />
+        </div>
+      </div>
+
+      {/* TOP-CENTER EVENT BANNER */}
+      {bannerAlert && (
+        <div
+          style={{
+            transform: 'translateX(-50%) scale(var(--ui-scale, 1))',
+            transformOrigin: 'top center',
+          }}
+          className="fixed top-2.5 left-1/2 z-20 w-full max-w-md px-3 pointer-events-none"
+        >
+          <div className="bg-[#E6D5B8]/95 border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB,0_8px_22px_rgba(36,23,15,0.38)] rounded-2xl px-4 py-2 text-center">
+            <div
+              className="text-xs font-bold tracking-tight"
+              style={{ color: bannerAlert.color }}
+            >
+              {bannerAlert.title}
+            </div>
+            <div className="text-[11px] text-[#6E5641] mt-0.5 truncate">
+              {bannerAlert.subtitle}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOP-RIGHT MINIMAP & CAMERA ZOOM CONTROLS */}
+      <div
+        style={{
+          transform: 'scale(var(--ui-scale, 1))',
+          transformOrigin: 'top right',
+        }}
+        className="fixed top-2 right-2.5 z-20 flex flex-col items-end gap-1.5 pointer-events-auto"
+      >
+        <button
+          type="button"
+          onClick={onOpenFullMap}
+          className="block rounded-xl border-2 border-[#593B25] bg-[#000000] shadow-[inset_1px_1px_0_#F7EEDB,0_6px_16px_rgba(36,23,15,0.38)] cursor-pointer overflow-hidden hover:border-[#B52B36] active:scale-[0.98] transition-all p-0"
+          title="Open Fullscreen World Map (M)"
+          aria-label="Open Fullscreen World Map"
+        >
+          <canvas
+            ref={minimapCanvasRef}
+            width={92}
+            height={54}
+            className="block w-[84px] h-[50px] sm:w-[92px] sm:h-[54px]"
+          />
+        </button>
+
+        <div
+          className="flex items-center bg-[#E6D5B8]/95 border-[1.5px] border-[#593B25] rounded-xl shadow-[inset_1px_1px_0_#F7EEDB,0_4px_12px_rgba(36,23,15,0.32)] overflow-hidden"
+          role="group"
+          aria-label="Camera Zoom Controls"
+        >
+          <button
+            type="button"
+            onClick={onZoomOut}
+            disabled={cameraZoom <= minZoom + 0.001}
+            className="min-w-[32px] min-h-[32px] w-8 h-8 flex items-center justify-center text-[#24170F] hover:bg-[#F7EEDB] active:bg-[#CBB490] disabled:opacity-40 disabled:pointer-events-none transition-colors border-r border-[#593B25]/40"
+            title="Zoom Out (-)"
+            aria-label="Zoom Out"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <span className="px-1.5 min-w-[34px] text-center font-mono text-[10px] font-bold tabular-nums text-[#24170F] select-none">
+            {Number(cameraZoom.toFixed(2))}×
+          </span>
+          <button
+            type="button"
+            onClick={onZoomIn}
+            disabled={cameraZoom >= maxZoom - 0.001}
+            className="min-w-[32px] min-h-[32px] w-8 h-8 flex items-center justify-center text-[#24170F] hover:bg-[#F7EEDB] active:bg-[#CBB490] disabled:opacity-40 disabled:pointer-events-none transition-colors border-l border-[#593B25]/40"
+            title="Zoom In (=)"
+            aria-label="Zoom In"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* BOTTOM-LEFT VIRTUAL ANALOG THUMBSTICK (TILT UP TO JUMP) */}
+      <VirtualThumbstick paused={isDrawerOpen} onChange={onThumbstickChange} />
+
+      {/* BOTTOM-RIGHT ERGONOMIC QUICKSLOT BAR + MENU BUTTON (DOCKED TO BOTTOM-RIGHT EDGE, 20% SMALLER & SCALED TO WINDOW) */}
+      <div
+        style={{
+          transform: 'scale(var(--ui-scale, 1))',
+          transformOrigin: 'bottom right',
+        }}
+        className="fixed bottom-0.5 right-0.5 z-20 flex flex-col items-end gap-1 pointer-events-auto max-w-[calc(100vw-115px)]"
+      >
+        {isPlaceableNonTool && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onToggleForceStrike}
+              className={`min-h-[26px] px-2 py-0.5 rounded-md text-[10px] font-semibold border shadow-[inset_1px_1px_0_#F7EEDB,0_3px_8px_rgba(36,23,15,0.28)] transition-colors whitespace-nowrap ${
+                forceStrikeWithNonTool
+                  ? 'bg-[#B52B36] border-[#593B25] text-[#F7EEDB]'
+                  : 'bg-[#E6D5B8]/95 border-[#593B25] text-[#24170F] hover:bg-[#F7EEDB]'
+              }`}
+            >
+              {forceStrikeWithNonTool
+                ? 'Action: Min Strike'
+                : isActiveBucket
+                ? 'Action: Scoop/Pour'
+                : 'Action: Build/Plant'}
+            </button>
+          </div>
+        )}
+
+        {/* Leading Menu Button + 8-Slot Touch Hotbar (20% reduced button footprint: 48px -> 38px) */}
+        <div className="flex items-center gap-1 bg-[#E6D5B8]/95 border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB,0_6px_18px_rgba(36,23,15,0.4)] p-1 rounded-xl overflow-x-auto max-w-full">
+          <button
+            type="button"
+            onClick={() => onOpenDrawerTab('inventory')}
+            className="min-w-[38px] min-h-[38px] w-[38px] h-[38px] rounded-lg bg-[#B52B36] hover:bg-[#9E232D] border-[1.5px] border-[#593B25] shadow-[inset_1px_1px_0_rgba(247,238,219,0.45)] text-[#F7EEDB] flex items-center justify-center shrink-0 transition-colors"
+            title="Inventory & Crafting Menu (E)"
+            aria-label="Open Inventory & Crafting Menu"
+          >
+            <Backpack className="w-4 h-4" />
+          </button>
+
+          {inventory.slice(0, 8).map((slot, idx) => {
+            const isSelected = selectedHotbarIdx === idx;
+            const slotItem = slot ? ITEM_REGISTRY[slot.itemId] : null;
+            const isPixelStack = slotItem?.category === 'pixel_stack';
+            const slotBucketCfg = slotItem?.utilityTool?.bucketConfig;
+            const slotPayload =
+              slot?.fluidPayload &&
+              slot.fluidPayload.amountPixels > 0 &&
+              slot.fluidPayload.fluidType !== FluidType.NONE
+                ? slot.fluidPayload
+                : null;
+            const slotFluidMeta = slotPayload
+              ? getFluidDisplayMeta(slotPayload.fluidType)
+              : null;
+            const bucketPct =
+              slotBucketCfg && slotPayload
+                ? Math.min(100, Math.round((slotPayload.amountPixels / slotBucketCfg.maxFluidPixels) * 100))
+                : 0;
+
+            return (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => onSelectHotbarIdx(idx)}
+                className={`relative min-w-[38px] min-h-[38px] w-[38px] h-[38px] rounded-lg flex items-center justify-center transition-all shrink-0 shadow-[inset_1px_1px_0_#F7EEDB] ${
+                  isSelected
+                    ? 'bg-[#F7EEDB] border-2 border-[#B52B36] scale-[1.03]'
+                    : 'bg-[#CBB490] border border-[#593B25] hover:border-[#B52B36]'
+                }`}
+              >
+                <span className="absolute top-0.5 left-1 font-mono text-[8px] leading-none font-semibold text-[#6E5641]">
+                  {idx + 1}
+                </span>
+                {slot && (
+                  <>
+                    <ItemIcon
+                      itemId={slot.itemId}
+                      modifierId={slot.modifierId}
+                      fluidPayload={slot.fluidPayload}
+                      size={19}
+                    />
+                    {slotFluidMeta && bucketPct > 0 ? (
+                      <span
+                        className="absolute bottom-0.5 right-0.5 font-mono text-[7px] leading-none font-bold px-0.5 rounded bg-[#F7EEDB]/85"
+                        style={{ color: slotFluidMeta.bodyColor }}
+                      >
+                        {slotFluidMeta.shortTag}{bucketPct}%
+                      </span>
+                    ) : (
+                      (isPixelStack || slot.count > 1) && (
+                        <span className="absolute bottom-0.5 right-1 font-mono text-[8px] leading-none font-bold text-[#24170F]">
+                          {isPixelStack
+                            ? slot.count >= 1000
+                              ? `${(slot.count / 1000).toFixed(1)}k`
+                              : `${slot.count}p`
+                            : slot.count}
+                        </span>
+                      )
+                    )}
+                  </>
+                )}
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={onOpenFullMap}
+            className="sm:hidden min-w-[38px] min-h-[38px] w-[38px] h-[38px] rounded-lg bg-[#CBB490] border border-[#593B25] shadow-[inset_1px_1px_0_#F7EEDB] text-[#24170F] flex flex-col items-center justify-center shrink-0"
+            title="Open Fullscreen World Map"
+            aria-label="Open Fullscreen World Map"
+          >
+            <Compass className="w-4 h-4" />
+            <span className="text-[8px] leading-none font-mono font-bold mt-0.5">MAP</span>
+          </button>
+        </div>
+      </div>
+    </>
+  );
+};

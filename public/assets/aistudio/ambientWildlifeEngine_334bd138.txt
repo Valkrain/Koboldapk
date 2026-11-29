@@ -1,0 +1,823 @@
+import { BiomeId, BlockId } from '../types/game';
+import { getBiomeAtTile, TILE_SIZE, WorldBuffers } from './worldGen';
+
+export type AmbientCritterSpecies =
+  | 'butterfly'
+  | 'dragonfly'
+  | 'firefly'
+  | 'luna_moth'
+  | 'songbird'
+  | 'owl'
+  | 'desert_hawk'
+  | 'desert_bat'
+  | 'snow_bunting'
+  | 'snowy_owl'
+  | 'crystal_moth'
+  | 'spore_drifter'
+  | 'ember_wisp';
+
+export type AmbientCritterState = 'flying' | 'gliding' | 'hovering' | 'perching_approach' | 'perched';
+
+export interface AmbientCritter {
+  id: number;
+  species: AmbientCritterSpecies;
+  variant: number; // 0..2 color palette sub-variant
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  facing: 1 | -1;
+  state: AmbientCritterState;
+  stateTimerMs: number;
+  wingPhase: number;
+  bobPhase: number;
+  perchX: number;
+  perchY: number;
+  perchTileX: number;
+  perchTileY: number;
+  alpha: number;
+  despawning: boolean;
+}
+
+const MAX_AMBIENT_CRITTERS = 20;
+const OUTLINE_COLOR = '#14181F';
+
+function isPerchableFloraOrCrownBlock(bId: BlockId): boolean {
+  return (
+    bId === BlockId.LEAVES ||
+    bId === BlockId.BERRY_BUSH ||
+    bId === BlockId.CACTUS ||
+    bId === BlockId.SPORE_CAP ||
+    bId === BlockId.QUARTZ_CRYSTAL ||
+    bId === BlockId.WOOD
+  );
+}
+
+function canSpeciesPerch(species: AmbientCritterSpecies): boolean {
+  return (
+    species === 'butterfly' ||
+    species === 'dragonfly' ||
+    species === 'luna_moth' ||
+    species === 'songbird' ||
+    species === 'owl' ||
+    species === 'desert_hawk' ||
+    species === 'snow_bunting' ||
+    species === 'snowy_owl' ||
+    species === 'crystal_moth'
+  );
+}
+
+function pickSpeciesForBiomeAndTime(biome: BiomeId, isDaytime: boolean): AmbientCritterSpecies {
+  switch (biome) {
+    case 'grasslands':
+      if (isDaytime) {
+        return Math.random() < 0.62 ? 'butterfly' : 'dragonfly';
+      }
+      return Math.random() < 0.72 ? 'firefly' : 'luna_moth';
+
+    case 'verdant_frontier':
+      if (isDaytime) {
+        return Math.random() < 0.78 ? 'songbird' : 'butterfly';
+      }
+      return Math.random() < 0.72 ? 'owl' : 'firefly';
+
+    case 'scorched_dunes':
+      if (isDaytime) {
+        return Math.random() < 0.7 ? 'desert_hawk' : 'dragonfly';
+      }
+      return 'desert_bat';
+
+    case 'frostpeak_tundra':
+      if (isDaytime) {
+        return 'snow_bunting';
+      }
+      return 'snowy_owl';
+
+    case 'crystal_grottos':
+      return 'crystal_moth';
+
+    case 'mycelial_abyss':
+      return 'spore_drifter';
+
+    case 'obsidian_underworld':
+      return 'ember_wisp';
+
+    default:
+      return isDaytime ? 'butterfly' : 'firefly';
+  }
+}
+
+function isCritterCompatibleWithBiomeAndTime(
+  species: AmbientCritterSpecies,
+  biome: BiomeId,
+  isDaytime: boolean
+): boolean {
+  if (biome === 'crystal_grottos') return species === 'crystal_moth';
+  if (biome === 'mycelial_abyss') return species === 'spore_drifter';
+  if (biome === 'obsidian_underworld') return species === 'ember_wisp';
+
+  if (isDaytime) {
+    return (
+      species === 'butterfly' ||
+      species === 'dragonfly' ||
+      species === 'songbird' ||
+      species === 'desert_hawk' ||
+      species === 'snow_bunting'
+    );
+  }
+  return (
+    species === 'firefly' ||
+    species === 'luna_moth' ||
+    species === 'owl' ||
+    species === 'desert_bat' ||
+    species === 'snowy_owl'
+  );
+}
+
+export class AmbientWildlifeEngine {
+  private critters: AmbientCritter[] = [];
+  private nextId = 1;
+  private spawnCooldownMs = 0;
+
+  public clear(): void {
+    this.critters.length = 0;
+  }
+
+  public updateAndRender(
+    ctx: CanvasRenderingContext2D,
+    world: WorldBuffers,
+    cameraX: number,
+    cameraY: number,
+    viewWorldW: number,
+    viewWorldH: number,
+    sunBrightness: number,
+    isPaused: boolean,
+    dtMs: number
+  ): void {
+    const isDaytime = sunBrightness >= 0.38;
+
+    if (!isPaused) {
+      this.update(world, cameraX, cameraY, viewWorldW, viewWorldH, isDaytime, dtMs);
+    }
+
+    this.render(ctx, cameraX, cameraY, viewWorldW, viewWorldH);
+  }
+
+  private update(
+    world: WorldBuffers,
+    cameraX: number,
+    cameraY: number,
+    viewWorldW: number,
+    viewWorldH: number,
+    isDaytime: boolean,
+    dtMs: number
+  ): void {
+    const clampedDt = Math.min(50, Math.max(4, dtMs));
+    const dtSec = clampedDt / 1000;
+
+    this.spawnCooldownMs -= clampedDt;
+    if (this.critters.length < MAX_AMBIENT_CRITTERS && this.spawnCooldownMs <= 0) {
+      this.spawnCooldownMs = 260;
+      this.trySpawnCritterNearViewport(world, cameraX, cameraY, viewWorldW, viewWorldH, isDaytime);
+    }
+
+    const maxDistX = viewWorldW * 0.85 + 180;
+    const maxDistY = viewWorldH * 0.85 + 160;
+
+    for (let i = this.critters.length - 1; i >= 0; i--) {
+      const c = this.critters[i];
+
+      // Cull critters far outside the active camera area
+      if (
+        Math.abs(c.x - cameraX) > maxDistX ||
+        Math.abs(c.y - cameraY) > maxDistY ||
+        c.x < TILE_SIZE * 2 ||
+        c.x > (world.width - 2) * TILE_SIZE ||
+        c.y < TILE_SIZE * 2 ||
+        c.y > (world.height - 2) * TILE_SIZE
+      ) {
+        this.critters.splice(i, 1);
+        continue;
+      }
+
+      const tx = Math.max(1, Math.min(world.width - 2, Math.floor(c.x / TILE_SIZE)));
+      const ty = Math.max(1, Math.min(world.height - 2, Math.floor(c.y / TILE_SIZE)));
+      const localBiome = getBiomeAtTile(tx, ty, world.width, world.height, world.seed);
+
+      if (!isCritterCompatibleWithBiomeAndTime(c.species, localBiome, isDaytime)) {
+        c.despawning = true;
+      }
+
+      if (c.despawning) {
+        c.alpha -= dtSec * 0.85;
+        if (c.alpha <= 0.02) {
+          this.critters.splice(i, 1);
+          continue;
+        }
+      } else if (c.alpha < 1) {
+        c.alpha = Math.min(1, c.alpha + dtSec * 1.4);
+      }
+
+      c.stateTimerMs -= clampedDt;
+      c.bobPhase += dtSec * 3.8;
+
+      if (c.state === 'perched') {
+        c.wingPhase += dtSec * 2.2;
+        const pBlock = world.blocks[c.perchTileY * world.width + c.perchTileX] as BlockId;
+        if (pBlock === BlockId.AIR || c.stateTimerMs <= 0 || c.despawning) {
+          c.state = 'flying';
+          c.stateTimerMs = 2600 + Math.random() * 3400;
+          c.vx = (Math.random() < 0.5 ? -1 : 1) * (24 + Math.random() * 26);
+          c.vy = -18 - Math.random() * 16;
+          c.facing = c.vx >= 0 ? 1 : -1;
+        }
+        continue;
+      }
+
+      if (c.state === 'perching_approach') {
+        c.wingPhase += dtSec * 16;
+        const dx = c.perchX - c.x;
+        const dy = c.perchY - c.y;
+        const dist = Math.hypot(dx, dy);
+        const pBlock = world.blocks[c.perchTileY * world.width + c.perchTileX] as BlockId;
+        if (pBlock === BlockId.AIR) {
+          c.state = 'flying';
+          c.stateTimerMs = 2400;
+          continue;
+        }
+        if (dist <= 3.5) {
+          c.x = c.perchX;
+          c.y = c.perchY;
+          c.vx = 0;
+          c.vy = 0;
+          c.state = 'perched';
+          c.stateTimerMs = 2800 + Math.random() * 4200;
+          continue;
+        }
+        const approachSpeed = 38;
+        c.vx = (dx / dist) * approachSpeed;
+        c.vy = (dy / dist) * approachSpeed;
+        c.x += c.vx * dtSec;
+        c.y += c.vy * dtSec;
+        if (Math.abs(c.vx) > 1) c.facing = c.vx >= 0 ? 1 : -1;
+        continue;
+      }
+
+      // Flight & Hover Dynamics per Species
+      if (c.species === 'dragonfly') {
+        c.wingPhase += dtSec * 34;
+        if (c.stateTimerMs <= 0) {
+          if (c.state === 'hovering') {
+            c.state = 'flying';
+            c.stateTimerMs = 550 + Math.random() * 750;
+            const angle = (Math.random() - 0.5) * 0.9;
+            const dir = Math.random() < 0.5 ? -1 : 1;
+            const speed = 58 + Math.random() * 32;
+            c.vx = Math.cos(angle) * speed * dir;
+            c.vy = Math.sin(angle) * speed * 0.45;
+          } else {
+            c.state = 'hovering';
+            c.stateTimerMs = 650 + Math.random() * 1100;
+            c.vx *= 0.12;
+            c.vy *= 0.12;
+          }
+        }
+      } else if (c.species === 'desert_hawk') {
+        c.wingPhase += dtSec * (c.state === 'gliding' ? 3.5 : 10);
+        if (c.stateTimerMs <= 0) {
+          c.state = Math.random() < 0.72 ? 'gliding' : 'flying';
+          c.stateTimerMs = 2400 + Math.random() * 3200;
+          const dir = Math.random() < 0.35 ? -c.facing : c.facing;
+          c.vx = dir * (34 + Math.random() * 18);
+          c.vy = (Math.random() - 0.48) * 10;
+        }
+        c.vy = Math.sin(c.bobPhase * 0.65) * 7;
+      } else if (
+        c.species === 'songbird' ||
+        c.species === 'snow_bunting' ||
+        c.species === 'owl' ||
+        c.species === 'snowy_owl'
+      ) {
+        const isOwl = c.species === 'owl' || c.species === 'snowy_owl';
+        c.wingPhase += dtSec * (isOwl ? 11.5 : 18.5);
+        if (c.stateTimerMs <= 0) {
+          // Try looking for a nearby tree branch, leaf crown, or berry bush to perch on
+          if (!c.despawning && Math.random() < 0.65 && this.tryAcquireNearbyPerch(world, c)) {
+            continue;
+          }
+          c.state = 'flying';
+          c.stateTimerMs = 1800 + Math.random() * 2600;
+          const dir = Math.random() < 0.3 ? -c.facing : c.facing;
+          const speed = isOwl ? 32 + Math.random() * 16 : 44 + Math.random() * 22;
+          c.vx = dir * speed;
+          c.vy = (Math.random() - 0.5) * 18;
+        }
+        c.vy += Math.sin(c.bobPhase * 1.4) * 9 * dtSec;
+      } else if (
+        c.species === 'butterfly' ||
+        c.species === 'luna_moth' ||
+        c.species === 'crystal_moth'
+      ) {
+        c.wingPhase += dtSec * 14.5;
+        if (c.stateTimerMs <= 0) {
+          if (!c.despawning && Math.random() < 0.48 && this.tryAcquireNearbyPerch(world, c)) {
+            continue;
+          }
+          c.state = 'flying';
+          c.stateTimerMs = 1200 + Math.random() * 1900;
+          const dir = Math.random() < 0.4 ? -c.facing : c.facing;
+          c.vx = dir * (16 + Math.random() * 18);
+          c.vy = (Math.random() - 0.5) * 14;
+        }
+        c.vy = Math.sin(c.bobPhase * 2.1) * 14;
+      } else {
+        // firefly, desert_bat, spore_drifter, ember_wisp
+        const isBat = c.species === 'desert_bat';
+        c.wingPhase += dtSec * (isBat ? 21 : 9.5);
+        if (c.stateTimerMs <= 0) {
+          c.state = 'flying';
+          c.stateTimerMs = 1400 + Math.random() * 2200;
+          const dir = Math.random() < 0.45 ? -c.facing : c.facing;
+          const speed = isBat ? 42 + Math.random() * 22 : 12 + Math.random() * 14;
+          c.vx = dir * speed;
+          c.vy = (Math.random() - 0.5) * (isBat ? 20 : 10);
+        }
+        c.vy = Math.sin(c.bobPhase * (isBat ? 2.6 : 1.3)) * (isBat ? 16 : 8);
+      }
+
+      // Soft terrain and ceiling avoidance
+      const nextX = c.x + c.vx * dtSec;
+      const nextY = c.y + c.vy * dtSec;
+      const checkTx = Math.max(1, Math.min(world.width - 2, Math.floor(nextX / TILE_SIZE)));
+      const checkTy = Math.max(1, Math.min(world.height - 2, Math.floor(nextY / TILE_SIZE)));
+      const surfY = world.surfaceHeights[checkTx] * TILE_SIZE;
+
+      const isSubterraneanSpecies =
+        c.species === 'crystal_moth' ||
+        c.species === 'spore_drifter' ||
+        c.species === 'ember_wisp';
+
+      if (!isSubterraneanSpecies) {
+        const minSkyY =
+          c.species === 'desert_hawk' ? surfY - TILE_SIZE * 14 : surfY - TILE_SIZE * 9;
+        const maxGroundY = surfY - TILE_SIZE * 1.15;
+        if (nextY > maxGroundY) {
+          c.vy = -Math.abs(c.vy) - 14;
+        } else if (nextY < minSkyY) {
+          c.vy = Math.abs(c.vy) + 10;
+        }
+      }
+
+      const blockAtNext = world.blocks[checkTy * world.width + checkTx] as BlockId;
+      if (blockAtNext !== BlockId.AIR && !isPerchableFloraOrCrownBlock(blockAtNext)) {
+        c.vx = -c.vx;
+        c.vy = -c.vy * 0.8 - 8;
+      } else {
+        c.x = nextX;
+        c.y = nextY;
+      }
+
+      if (Math.abs(c.vx) > 1.2) {
+        c.facing = c.vx >= 0 ? 1 : -1;
+      }
+    }
+  }
+
+  private tryAcquireNearbyPerch(world: WorldBuffers, c: AmbientCritter): boolean {
+    if (!canSpeciesPerch(c.species)) return false;
+
+    const baseTx = Math.floor(c.x / TILE_SIZE);
+    const baseTy = Math.floor(c.y / TILE_SIZE);
+    const searchRadiusX = 7;
+    const searchRadiusY = 6;
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const tx = baseTx + Math.floor((Math.random() - 0.5) * 2 * searchRadiusX);
+      const ty = baseTy + Math.floor((Math.random() - 0.35) * 2 * searchRadiusY);
+      if (tx < 2 || tx >= world.width - 2 || ty < 3 || ty >= world.height - 2) continue;
+
+      const bId = world.blocks[ty * world.width + tx] as BlockId;
+      if (!isPerchableFloraOrCrownBlock(bId)) continue;
+
+      // Require open air directly above the perch tile so the critter rests visibly on the crown
+      const aboveId = world.blocks[(ty - 1) * world.width + tx] as BlockId;
+      if (aboveId !== BlockId.AIR) continue;
+
+      c.perchTileX = tx;
+      c.perchTileY = ty;
+      c.perchX = (tx + 0.25 + Math.random() * 0.5) * TILE_SIZE;
+      c.perchY = ty * TILE_SIZE - 2;
+      c.state = 'perching_approach';
+      c.stateTimerMs = 3500;
+      return true;
+    }
+
+    return false;
+  }
+
+  private trySpawnCritterNearViewport(
+    world: WorldBuffers,
+    cameraX: number,
+    cameraY: number,
+    viewWorldW: number,
+    viewWorldH: number,
+    isDaytime: boolean
+  ): void {
+    const spawnX = cameraX + (Math.random() - 0.5) * (viewWorldW + 180);
+    const spawnY = cameraY + (Math.random() - 0.5) * (viewWorldH + 120);
+
+    const tx = Math.floor(spawnX / TILE_SIZE);
+    const ty = Math.floor(spawnY / TILE_SIZE);
+    if (tx < 4 || tx >= world.width - 4 || ty < 4 || ty >= world.height - 4) return;
+
+    const surfTy = world.surfaceHeights[tx];
+    const biome = getBiomeAtTile(tx, ty, world.width, world.height, world.seed);
+    const isUndergroundBiome =
+      biome === 'crystal_grottos' ||
+      biome === 'mycelial_abyss' ||
+      biome === 'obsidian_underworld';
+
+    let finalX = spawnX;
+    let finalY = spawnY;
+
+    if (isUndergroundBiome) {
+      if (ty <= surfTy + 6) return;
+      const idx = ty * world.width + tx;
+      if ((world.blocks[idx] as BlockId) !== BlockId.AIR) return;
+    } else {
+      // Surface biome critter: spawn in open sky above the surface height
+      const skyOffsetTiles = 2 + Math.random() * 7;
+      const targetTy = Math.max(4, Math.floor(surfTy - skyOffsetTiles));
+      if (Math.abs(targetTy * TILE_SIZE - cameraY) > viewWorldH * 0.8 + 140) return;
+      const idx = targetTy * world.width + tx;
+      if ((world.blocks[idx] as BlockId) !== BlockId.AIR) return;
+      finalY = targetTy * TILE_SIZE + Math.random() * TILE_SIZE;
+    }
+
+    const species = pickSpeciesForBiomeAndTime(biome, isDaytime);
+    const dir: 1 | -1 = Math.random() < 0.5 ? 1 : -1;
+    const speed =
+      species === 'dragonfly'
+        ? 52
+        : species === 'songbird' || species === 'snow_bunting' || species === 'desert_bat'
+          ? 40
+          : species === 'desert_hawk'
+            ? 34
+            : 18;
+
+    this.critters.push({
+      id: this.nextId++,
+      species,
+      variant: Math.floor(Math.random() * 3),
+      x: finalX,
+      y: finalY,
+      vx: dir * speed,
+      vy: (Math.random() - 0.5) * 10,
+      facing: dir,
+      state: species === 'desert_hawk' ? 'gliding' : 'flying',
+      stateTimerMs: 1200 + Math.random() * 2400,
+      wingPhase: Math.random() * Math.PI * 2,
+      bobPhase: Math.random() * Math.PI * 2,
+      perchX: finalX,
+      perchY: finalY,
+      perchTileX: tx,
+      perchTileY: ty,
+      alpha: 0.05,
+      despawning: false,
+    });
+  }
+
+  private render(
+    ctx: CanvasRenderingContext2D,
+    cameraX: number,
+    cameraY: number,
+    viewWorldW: number,
+    viewWorldH: number
+  ): void {
+    if (this.critters.length === 0) return;
+
+    const halfW = viewWorldW * 0.5 + 48;
+    const halfH = viewWorldH * 0.5 + 48;
+
+    ctx.save();
+    for (let i = 0; i < this.critters.length; i++) {
+      const c = this.critters[i];
+      if (Math.abs(c.x - cameraX) > halfW || Math.abs(c.y - cameraY) > halfH) continue;
+
+      const px = Math.round(c.x);
+      const py = Math.round(c.y);
+
+      ctx.globalAlpha = Math.max(0, Math.min(1, c.alpha));
+
+      switch (c.species) {
+        case 'butterfly':
+        case 'luna_moth':
+        case 'crystal_moth':
+          this.drawButterflyOrMoth(ctx, c, px, py);
+          break;
+        case 'dragonfly':
+          this.drawDragonfly(ctx, c, px, py);
+          break;
+        case 'firefly':
+        case 'ember_wisp':
+          this.drawFireflyOrEmberWisp(ctx, c, px, py);
+          break;
+        case 'spore_drifter':
+          this.drawSporeDrifter(ctx, c, px, py);
+          break;
+        case 'songbird':
+        case 'snow_bunting':
+          this.drawSongbird(ctx, c, px, py);
+          break;
+        case 'owl':
+        case 'snowy_owl':
+          this.drawOwl(ctx, c, px, py);
+          break;
+        case 'desert_hawk':
+          this.drawDesertHawk(ctx, c, px, py);
+          break;
+        case 'desert_bat':
+          this.drawDesertBat(ctx, c, px, py);
+          break;
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawButterflyOrMoth(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const flap = c.state === 'perched' ? 0.35 : Math.sin(c.wingPhase);
+    let primary = '#F97316';
+    let accent = '#FDE047';
+
+    if (c.species === 'luna_moth') {
+      primary = '#86EFAC';
+      accent = '#DCFCE7';
+    } else if (c.species === 'crystal_moth') {
+      primary = c.variant === 0 ? '#38BDF8' : '#C084FC';
+      accent = '#E0F2FE';
+    } else {
+      // Grasslands / Forest daytime butterfly variants: Monarch Orange, Swallowtail Gold, Meadow Azure
+      if (c.variant === 1) {
+        primary = '#FACC15';
+        accent = '#FEF08A';
+      } else if (c.variant === 2) {
+        primary = '#38BDF8';
+        accent = '#BAE6FD';
+      }
+    }
+
+    const wingLift = flap >= 0 ? -2 : 1;
+    const wingSpan = Math.abs(flap) > 0.35 ? 3 : 2;
+    const f = c.facing;
+
+    // Dark pixel-art silhouette outline
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 1, py - 1, 3, 3);
+    ctx.fillRect(px - wingSpan - 1, py + wingLift - 1, wingSpan * 2 + 3, 4);
+
+    // Wing fill + highlight tip
+    ctx.fillStyle = primary;
+    ctx.fillRect(px - wingSpan, py + wingLift, wingSpan * 2 + 1, 2);
+    ctx.fillStyle = accent;
+    ctx.fillRect(px + (f > 0 ? 1 : -wingSpan), py + wingLift, 1, 1);
+
+    // Dark body center
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px, py, 1, 2);
+  }
+
+  private drawDragonfly(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const f = c.facing;
+    const bodyColor = c.variant === 0 ? '#14B8A6' : c.variant === 1 ? '#38BDF8' : '#F59E0B';
+    const wingBuzz = Math.sin(c.wingPhase) >= 0 ? -1 : 0;
+
+    // Dark outline around slender tail + thorax
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 4, py - 1, 9, 3);
+
+    // Translucent gleaming pixel wings
+    ctx.fillStyle = '#E0F2FE';
+    ctx.fillRect(px - 1, py - 2 + wingBuzz, 3, 1);
+    ctx.fillRect(px, py + 1 - wingBuzz, 2, 1);
+
+    // Segmented iridescent body
+    ctx.fillStyle = bodyColor;
+    ctx.fillRect(px - 3, py, 7, 1);
+    // Head highlight
+    ctx.fillStyle = '#FEF08A';
+    ctx.fillRect(px + f * 3, py, 1, 1);
+  }
+
+  private drawFireflyOrEmberWisp(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const isEmber = c.species === 'ember_wisp';
+    const pulse = 0.55 + 0.45 * Math.sin(c.wingPhase * 0.8 + c.bobPhase);
+
+    // Soft additive halo
+    ctx.fillStyle = isEmber
+      ? `rgba(251, 146, 60, ${0.28 * pulse})`
+      : `rgba(190, 242, 100, ${0.28 * pulse})`;
+    ctx.fillRect(px - 3, py - 3, 7, 7);
+
+    // Dark outline
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 1, py - 2, 3, 4);
+
+    // Tiny fluttering wings
+    ctx.fillStyle = isEmber ? '#7C2D12' : '#334155';
+    ctx.fillRect(px - 1, py - 1, 3, 1);
+
+    // Glowing lantern abdomen
+    ctx.fillStyle = isEmber ? '#FDE047' : '#BEF264';
+    ctx.fillRect(px, py, 1, 2);
+  }
+
+  private drawSporeDrifter(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const pulse = 0.6 + 0.4 * Math.sin(c.bobPhase * 1.4);
+    const capColor = c.variant % 2 === 0 ? '#2DD4BF' : '#E879F9';
+    const rimColor = c.variant % 2 === 0 ? '#99F6E4' : '#F5D0FE';
+
+    ctx.fillStyle =
+      c.variant % 2 === 0
+        ? `rgba(45, 212, 191, ${0.22 * pulse})`
+        : `rgba(232, 121, 249, ${0.22 * pulse})`;
+    ctx.fillRect(px - 4, py - 4, 9, 9);
+
+    // Dark pixel outline
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 2, py - 3, 5, 4);
+    ctx.fillRect(px - 1, py + 1, 3, 2);
+
+    // Bioluminescent umbrella cap
+    ctx.fillStyle = capColor;
+    ctx.fillRect(px - 1, py - 2, 3, 2);
+    ctx.fillStyle = rimColor;
+    ctx.fillRect(px, py - 2, 1, 1);
+
+    // Trailing tendrils
+    const sway = Math.sin(c.wingPhase * 0.5) >= 0 ? 1 : 0;
+    ctx.fillStyle = capColor;
+    ctx.fillRect(px - 1 + sway, py + 1, 1, 2);
+    ctx.fillRect(px + 1 - sway, py + 1, 1, 1);
+  }
+
+  private drawSongbird(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const f = c.facing;
+    let plumage = '#EF4444'; // Cardinal Red
+    let belly = '#FCA5A5';
+
+    if (c.species === 'snow_bunting') {
+      plumage = '#F8FAFC';
+      belly = '#94A3B8';
+    } else if (c.variant === 1) {
+      plumage = '#3B82F6'; // Bluejay
+      belly = '#E2E8F0';
+    } else if (c.variant === 2) {
+      plumage = '#EAB308'; // Goldfinch
+      belly = '#FEF08A';
+    }
+
+    // Dark pixel outline
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 3, py - 3, 7, 5);
+
+    // Body + Head
+    ctx.fillStyle = plumage;
+    ctx.fillRect(px - 2, py - 2, 5, 3);
+    ctx.fillStyle = belly;
+    ctx.fillRect(px - 1, py, 3, 1);
+
+    // Golden beak + dark eye
+    ctx.fillStyle = '#F59E0B';
+    ctx.fillRect(px + f * 3, py - 1, 1, 1);
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px + f * 1, py - 2, 1, 1);
+
+    // Animated wing
+    if (c.state !== 'perched') {
+      const wingUp = Math.sin(c.wingPhase) >= 0;
+      ctx.fillStyle = OUTLINE_COLOR;
+      ctx.fillRect(px - 1, wingUp ? py - 5 : py + 1, 3, 2);
+      ctx.fillStyle = plumage;
+      ctx.fillRect(px, wingUp ? py - 4 : py + 1, 2, 1);
+    }
+  }
+
+  private drawOwl(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const isSnowy = c.species === 'snowy_owl';
+    const bodyColor = isSnowy ? '#F1F5F9' : '#78350F';
+    const chestColor = isSnowy ? '#CBD5E1' : '#B45309';
+
+    // Dark outline
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 3, py - 4, 7, 7);
+
+    // Ear tufts + Rounded owl body
+    ctx.fillStyle = bodyColor;
+    ctx.fillRect(px - 2, py - 3, 5, 5);
+    ctx.fillStyle = chestColor;
+    ctx.fillRect(px - 1, py - 1, 3, 3);
+
+    // Glowing amber nocturnal eyes
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(px - 1, py - 2, 1, 1);
+    ctx.fillRect(px + 1, py - 2, 1, 1);
+
+    // Gliding wings when airborne
+    if (c.state !== 'perched') {
+      const wingY = Math.sin(c.wingPhase) >= 0 ? py - 3 : py - 1;
+      ctx.fillStyle = OUTLINE_COLOR;
+      ctx.fillRect(px - 6, wingY - 1, 3, 3);
+      ctx.fillRect(px + 4, wingY - 1, 3, 3);
+      ctx.fillStyle = bodyColor;
+      ctx.fillRect(px - 5, wingY, 2, 1);
+      ctx.fillRect(px + 4, wingY, 2, 1);
+    }
+  }
+
+  private drawDesertHawk(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const f = c.facing;
+    const bodyColor = '#92400E';
+    const wingTip = '#FEF3C7';
+
+    // Dark outline
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 4, py - 3, 9, 5);
+
+    // Raptor body
+    ctx.fillStyle = bodyColor;
+    ctx.fillRect(px - 3, py - 2, 7, 3);
+    ctx.fillStyle = wingTip;
+    ctx.fillRect(px - 1, py, 3, 1);
+
+    // Hooked golden beak
+    ctx.fillStyle = '#FBBF24';
+    ctx.fillRect(px + f * 4, py - 1, 1, 2);
+
+    if (c.state !== 'perched') {
+      const wingLift = c.state === 'gliding' ? -1 : Math.sin(c.wingPhase) >= 0 ? -3 : 1;
+      ctx.fillStyle = OUTLINE_COLOR;
+      ctx.fillRect(px - 7, py + wingLift - 1, 15, 3);
+      ctx.fillStyle = bodyColor;
+      ctx.fillRect(px - 6, py + wingLift, 13, 1);
+    }
+  }
+
+  private drawDesertBat(
+    ctx: CanvasRenderingContext2D,
+    c: AmbientCritter,
+    px: number,
+    py: number
+  ): void {
+    const wingLift = Math.sin(c.wingPhase) >= 0 ? -2 : 1;
+
+    // Dark outline + wing membrane
+    ctx.fillStyle = OUTLINE_COLOR;
+    ctx.fillRect(px - 4, py + wingLift - 1, 9, 3);
+    ctx.fillRect(px - 1, py - 2, 3, 4);
+
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(px - 3, py + wingLift, 7, 1);
+    ctx.fillRect(px, py - 1, 1, 2);
+
+    // Tiny amber eye glint
+    ctx.fillStyle = '#F97316';
+    ctx.fillRect(px + (c.facing > 0 ? 1 : -1), py - 1, 1, 1);
+  }
+}
+
+export const ambientWildlifeEngine = new AmbientWildlifeEngine();

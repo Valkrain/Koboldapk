@@ -1,0 +1,1567 @@
+import { BLOCK_REGISTRY } from '../constants/registry';
+import {
+  BlockId,
+  PIXELS_PER_BLOCK_SIDE,
+  PIXELS_PER_FULL_BLOCK,
+} from '../types/game';
+import {
+  getBiomeAtTile,
+  getOverworldFlankBiomes,
+  resetBlockPixelsIntact,
+  setBlockPixelDestroyed,
+  WorldBuffers,
+} from './worldGen';
+
+export const TREE_SPECIES_OAK = 0;
+export const TREE_SPECIES_BIRCH = 1;
+export const TREE_SPECIES_PINE = 2;
+export const TREE_SPECIES_IRONWOOD = 2;
+
+export const ROOT_ROLE_NONE = 0;
+export const ROOT_ROLE_CENTER = 1;
+export const ROOT_ROLE_LEFT = 2;
+export const ROOT_ROLE_RIGHT = 3;
+
+export const CACTUS_VARIANT_SAGUARO = 0;
+export const CACTUS_VARIANT_BARREL = 1;
+export const CACTUS_FRUITING_BIT = 0x04;
+
+export const BUSH_RIPE_BIT = 0x04;
+export const BUSH_DY_BIT = 0x08;
+export const BUSH_WIDE_3X2_BIT = 0x20;
+export const BUSH_MULTI_TILE_BIT = 0x40;
+
+export type TreeSizeClass = 'sapling' | 'medium' | 'mature' | 'ancient';
+
+export function packFloraMeta(species: number, rootRole: number): number {
+  return (species & 0x03) | ((rootRole & 0x03) << 2);
+}
+
+export function packCactusMeta(
+  variant: number = CACTUS_VARIANT_SAGUARO,
+  fruiting: boolean = false
+): number {
+  return (variant & 0x03) | (fruiting ? CACTUS_FRUITING_BIT : 0);
+}
+
+export function packBushMeta(
+  dxOrVariant: number = 0,
+  ripe: boolean = true,
+  dy: number = 0,
+  bushWidth: 1 | 2 | 3 = 2
+): number {
+  if (bushWidth === 1) {
+    return (dxOrVariant & 0x03) | (ripe ? BUSH_RIPE_BIT : 0);
+  }
+  return (
+    BUSH_MULTI_TILE_BIT |
+    (dxOrVariant & 0x03) |
+    (ripe ? BUSH_RIPE_BIT : 0) |
+    (dy > 0 ? BUSH_DY_BIT : 0) |
+    (bushWidth === 3 ? BUSH_WIDE_3X2_BIT : 0)
+  );
+}
+
+export function unpackBushTileMeta(meta: number): {
+  isMultiTile: boolean;
+  bushWidth: 1 | 2 | 3;
+  dx: number;
+  dy: number;
+  isRipe: boolean;
+} {
+  const isMultiTile = (meta & BUSH_MULTI_TILE_BIT) !== 0;
+  const isRipe = (meta & BUSH_RIPE_BIT) !== 0;
+  if (!isMultiTile) {
+    return {
+      isMultiTile: false,
+      bushWidth: 1,
+      dx: meta & 0x03,
+      dy: 0,
+      isRipe,
+    };
+  }
+  const bushWidth: 2 | 3 = (meta & BUSH_WIDE_3X2_BIT) !== 0 ? 3 : 2;
+  const dx = Math.min(bushWidth - 1, meta & 0x03);
+  const dy = (meta & BUSH_DY_BIT) !== 0 ? 1 : 0;
+  return {
+    isMultiTile: true,
+    bushWidth,
+    dx,
+    dy,
+    isRipe,
+  };
+}
+
+export interface ConnectedBushGroup {
+  originTx: number;
+  originTy: number;
+  width: number;
+  height: number;
+  isRipe: boolean;
+  tiles: Array<{ tx: number; ty: number; idx: number; meta: number }>;
+}
+
+/**
+ * Resolves all connected BlockId.BERRY_BUSH tiles belonging to the same 2x2 or 3x2 bush thicket
+ * so tapping any tile harvests the entire bush at once and centers prompts cleanly above the bush.
+ */
+export function resolveConnectedBushTiles(
+  world: WorldBuffers,
+  startTx: number,
+  startTy: number
+): ConnectedBushGroup {
+  const { width, height, blocks, floraMeta } = world;
+  const startIdx = startTy * width + startTx;
+  const startMeta = floraMeta ? floraMeta[startIdx] : 0;
+  if (
+    startTx < 1 ||
+    startTx >= width - 1 ||
+    startTy < 1 ||
+    startTy >= height - 1 ||
+    (blocks[startIdx] as BlockId) !== BlockId.BERRY_BUSH
+  ) {
+    return {
+      originTx: startTx,
+      originTy: startTy,
+      width: 1,
+      height: 1,
+      isRipe: (startMeta & BUSH_RIPE_BIT) !== 0,
+      tiles: [],
+    };
+  }
+
+  const visited = new Set<number>();
+  const queue: Array<{ tx: number; ty: number }> = [{ tx: startTx, ty: startTy }];
+  visited.add(startIdx);
+
+  const tiles: Array<{ tx: number; ty: number; idx: number; meta: number }> = [];
+  let minTx = startTx;
+  let maxTx = startTx;
+  let minTy = startTy;
+  let maxTy = startTy;
+  let anyRipe = false;
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const idx = cur.ty * width + cur.tx;
+    const meta = floraMeta ? floraMeta[idx] : 0;
+    tiles.push({ tx: cur.tx, ty: cur.ty, idx, meta });
+    if ((meta & BUSH_RIPE_BIT) !== 0) anyRipe = true;
+    if (cur.tx < minTx) minTx = cur.tx;
+    if (cur.tx > maxTx) maxTx = cur.tx;
+    if (cur.ty < minTy) minTy = cur.ty;
+    if (cur.ty > maxTy) maxTy = cur.ty;
+
+    const neighbors = [
+      { tx: cur.tx - 1, ty: cur.ty },
+      { tx: cur.tx + 1, ty: cur.ty },
+      { tx: cur.tx, ty: cur.ty - 1 },
+      { tx: cur.tx, ty: cur.ty + 1 },
+    ];
+    for (const nb of neighbors) {
+      if (
+        nb.tx < 1 ||
+        nb.tx >= width - 1 ||
+        nb.ty < 1 ||
+        nb.ty >= height - 1 ||
+        Math.abs(nb.tx - startTx) > 3 ||
+        Math.abs(nb.ty - startTy) > 2
+      ) {
+        continue;
+      }
+      const nIdx = nb.ty * width + nb.tx;
+      if (visited.has(nIdx)) continue;
+      if ((blocks[nIdx] as BlockId) === BlockId.BERRY_BUSH) {
+        visited.add(nIdx);
+        queue.push(nb);
+      }
+    }
+  }
+
+  return {
+    originTx: minTx,
+    originTy: maxTy,
+    width: Math.max(1, maxTx - minTx + 1),
+    height: Math.max(1, maxTy - minTy + 1),
+    isRipe: anyRipe,
+    tiles,
+  };
+}
+
+export function isRootableGroundBlock(blockId: BlockId): boolean {
+  return (
+    blockId === BlockId.GRASS ||
+    blockId === BlockId.DIRT ||
+    blockId === BlockId.SNOW ||
+    blockId === BlockId.FUNGAL_SOIL
+  );
+}
+
+class FloraRng {
+  private s: number;
+  constructor(seed: number) {
+    this.s = (seed | 0) || 1337;
+  }
+  next(): number {
+    let t = (this.s += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  int(min: number, max: number): number {
+    return Math.floor(this.next() * (max - min + 1)) + min;
+  }
+}
+
+function floraHash(x: number, y: number, seed: number): number {
+  let h = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
+  h = ((h ^ (h >>> 13)) * 1274126177) | 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function placeCanopyLeafTile(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  species: number
+) {
+  if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 3) return;
+  const idx = ty * world.width + tx;
+  const existing = world.blocks[idx] as BlockId;
+  // Never overwrite standing timber trunks or solid terrain/fluid
+  if (existing !== BlockId.AIR || world.fluids[idx] > 0) return;
+  world.blocks[idx] = BlockId.LEAVES;
+  resetBlockPixelsIntact(world, idx);
+  if (world.floraMeta) {
+    world.floraMeta[idx] = packFloraMeta(species, ROOT_ROLE_NONE);
+  }
+}
+
+function placeTrunkWoodTile(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  species: number
+): boolean {
+  if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 3) return false;
+  const idx = ty * world.width + tx;
+  const existing = world.blocks[idx] as BlockId;
+  if (existing !== BlockId.AIR && existing !== BlockId.LEAVES && existing !== BlockId.WOOD) {
+    return false;
+  }
+  if (world.fluids[idx] > 0) return false;
+  world.blocks[idx] = BlockId.WOOD;
+  resetBlockPixelsIntact(world, idx);
+  if (world.floraMeta) {
+    world.floraMeta[idx] = packFloraMeta(species, ROOT_ROLE_NONE);
+  }
+  return true;
+}
+
+/**
+ * Marks a single 8×8 sub-pixel inside a `BlockId.WOOD` tile as intact (0-bit in `pixelRows`).
+ * Used to build crisp angled 45° diagonal trunk gussets without overwriting adjacent wood.
+ */
+function ensureWoodSubPixelIntact(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  px: number,
+  py: number,
+  species: number
+) {
+  if (tx < 1 || tx >= world.width - 1 || ty < 1 || ty >= world.height - 3) return;
+  const idx = ty * world.width + tx;
+  const existing = world.blocks[idx] as BlockId;
+
+  if (existing !== BlockId.WOOD) {
+    if (existing !== BlockId.AIR && existing !== BlockId.LEAVES) return;
+    if (world.fluids[idx] > 0) return;
+    world.blocks[idx] = BlockId.WOOD;
+    const rowBase = idx * PIXELS_PER_BLOCK_SIDE;
+    for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+      world.pixelRows[rowBase + r] = 0xff;
+    }
+    world.destroyedPixelCounts[idx] = PIXELS_PER_FULL_BLOCK;
+    if (world.floraMeta) {
+      world.floraMeta[idx] = packFloraMeta(species, ROOT_ROLE_NONE);
+    }
+  }
+
+  const rowOffset = idx * PIXELS_PER_BLOCK_SIDE + py;
+  const bit = 1 << px;
+  if ((world.pixelRows[rowOffset] & bit) !== 0) {
+    world.pixelRows[rowOffset] &= ~bit;
+    if (world.destroyedPixelCounts[idx] > 0) {
+      world.destroyedPixelCounts[idx]--;
+    }
+  }
+}
+
+/**
+ * Sculpts a smooth, constant-thickness 45° angled pixel-art connection whenever a rising
+ * tree trunk shifts 1 tile left (`dir = -1`) or right (`dir = +1`) between `(fromX, fromY)`
+ * and `(toX, toY = fromY - 1)`:
+ * - Adds symmetric 10-pixel diagonal wood gussets in the two elbow shoulder tiles
+ *   `(fromX, toY)` and `(toX, fromY)`.
+ * - Bevels the outer 6-pixel elbow corners of `(fromX, fromY)` and `(toX, toY)` (unless
+ *   another wood block attaches horizontally to that outer face) so the trunk maintains
+ *   uniform visual thickness and flows seamlessly around the bend.
+ */
+function applyAngledTrunkConnection(
+  world: WorldBuffers,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  species: number,
+  bevelOuterCorners: boolean = true
+) {
+  const dir = toX - fromX;
+  if ((dir !== 1 && dir !== -1) || toY !== fromY - 1) return;
+  if (
+    fromX < 2 ||
+    fromX >= world.width - 2 ||
+    toX < 2 ||
+    toX >= world.width - 2 ||
+    toY < 2 ||
+    fromY >= world.height - 3
+  ) {
+    return;
+  }
+
+  const fromIdx = fromY * world.width + fromX;
+  const toIdx = toY * world.width + toX;
+  if (
+    (world.blocks[fromIdx] as BlockId) !== BlockId.WOOD ||
+    (world.blocks[toIdx] as BlockId) !== BlockId.WOOD
+  ) {
+    return;
+  }
+
+  // Maps symmetric local horizontal index u ∈ [0..15] across (fromX, toX)
+  // For dir = +1: u 0..7 -> fromX (px = u), u 8..15 -> toX (px = u - 8)
+  // For dir = -1: u 0..7 -> fromX (px = 7 - u), u 8..15 -> toX (px = 7 - (u - 8))
+  const mapColPx = (localU: number): number =>
+    dir === 1 ? localU : PIXELS_PER_BLOCK_SIDE - 1 - localU;
+
+  // 1. Upper-elbow shoulder gusset at (fromX, toY): rows py = 4..7 -> widths 1, 2, 3, 4
+  for (let py = 4; py <= 7; py++) {
+    const startU = 11 - py; // py=4 -> 7, py=5 -> 6, py=6 -> 5, py=7 -> 4
+    for (let u = startU; u <= 7; u++) {
+      ensureWoodSubPixelIntact(world, fromX, toY, mapColPx(u), py, species);
+    }
+  }
+
+  // 2. Lower-elbow shoulder gusset at (toX, fromY): rows py = 0..3 -> widths 4, 3, 2, 1
+  for (let py = 0; py <= 3; py++) {
+    const endU = 3 - py; // py=0 -> 3, py=1 -> 2, py=2 -> 1, py=3 -> 0
+    for (let u = 0; u <= endU; u++) {
+      ensureWoodSubPixelIntact(world, toX, fromY, mapColPx(u), py, species);
+    }
+  }
+
+  if (!bevelOuterCorners) return;
+
+  // 3. Outer bevel on lower trunk (fromX, fromY) away from bend direction (py = 0..2: 3, 2, 1 px)
+  const lowerOuterNeighbor = world.blocks[fromY * world.width + (fromX - dir)] as BlockId;
+  if (lowerOuterNeighbor !== BlockId.WOOD) {
+    for (let py = 0; py <= 2; py++) {
+      const cutCount = 3 - py; // py=0 -> u=0..2, py=1 -> u=0..1, py=2 -> u=0
+      for (let u = 0; u < cutCount; u++) {
+        setBlockPixelDestroyed(world, fromIdx, mapColPx(u), py);
+      }
+    }
+  }
+
+  // 4. Outer bevel on upper trunk (toX, toY) toward bend direction (py = 5..7: 1, 2, 3 px)
+  const upperOuterNeighbor = world.blocks[toY * world.width + (toX + dir)] as BlockId;
+  if (upperOuterNeighbor !== BlockId.WOOD) {
+    for (let py = 5; py <= 7; py++) {
+      const cutStart = 12 - py; // py=5 -> u=7, py=6 -> u=6..7, py=7 -> u=5..7
+      for (let u = cutStart; u <= 7; u++) {
+        setBlockPixelDestroyed(world, toIdx, mapColPx(u), py);
+      }
+    }
+  }
+}
+
+/**
+ * Stamps an organic elliptical leaf lobe centered at `(cx, cy)` with radii `(rx, ry)`,
+ * ruffling outer silhouette corners so canopies never read as flat rectangles.
+ */
+function stampOrganicLeafLobe(
+  world: WorldBuffers,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  species: number,
+  seed: number,
+  dappleChance: number = 0
+) {
+  const minX = Math.floor(cx - rx - 0.5);
+  const maxX = Math.ceil(cx + rx + 0.5);
+  const minY = Math.floor(cy - ry - 0.5);
+  const maxY = Math.ceil(cy + ry + 0.5);
+
+  for (let ty = minY; ty <= maxY; ty++) {
+    for (let tx = minX; tx <= maxX; tx++) {
+      const nx = (tx - cx) / Math.max(0.7, rx);
+      const ny = (ty - cy) / Math.max(0.7, ry);
+      const d2 = nx * nx + ny * ny;
+      const h = (floraHash(tx, ty, seed) % 100) / 100;
+
+      // Crisp interior core with ruffled irregular outer margin
+      const threshold = 0.88 + h * 0.28;
+      if (d2 > threshold) continue;
+
+      // Optional subtle interior skylight openings in large wild crowns
+      if (dappleChance > 0 && d2 < 0.42 && d2 > 0.08 && h < dappleChance) {
+        continue;
+      }
+
+      placeCanopyLeafTile(world, tx, ty, species);
+    }
+  }
+}
+
+function anchorRootsAtBase(
+  world: WorldBuffers,
+  tx: number,
+  groundY: number,
+  species: number,
+  isWideBase: boolean
+) {
+  const { width, blocks, fluids } = world;
+  const groundIdx = groundY * width + tx;
+  resetBlockPixelsIntact(world, groundIdx);
+  if (isWideBase) {
+    resetBlockPixelsIntact(world, groundY * width + (tx + 1));
+  }
+
+  if (!world.floraMeta) return;
+
+  world.floraMeta[groundIdx] = packFloraMeta(species, ROOT_ROLE_CENTER);
+  if (isWideBase) {
+    world.floraMeta[groundY * width + (tx + 1)] = packFloraMeta(species, ROOT_ROLE_CENTER);
+  }
+
+  const leftIdx = groundY * width + (tx - 1);
+  if (
+    tx - 1 >= 1 &&
+    isRootableGroundBlock(blocks[leftIdx] as BlockId) &&
+    fluids[leftIdx] === 0 &&
+    ((world.floraMeta[leftIdx] >> 2) & 0x03) === ROOT_ROLE_NONE
+  ) {
+    world.floraMeta[leftIdx] = packFloraMeta(species, ROOT_ROLE_LEFT);
+  }
+
+  const rightTx = isWideBase ? tx + 2 : tx + 1;
+  const rightIdx = groundY * width + rightTx;
+  if (
+    rightTx < width - 1 &&
+    isRootableGroundBlock(blocks[rightIdx] as BlockId) &&
+    fluids[rightIdx] === 0 &&
+    ((world.floraMeta[rightIdx] >> 2) & 0x03) === ROOT_ROLE_NONE
+  ) {
+    world.floraMeta[rightIdx] = packFloraMeta(species, ROOT_ROLE_RIGHT);
+  }
+}
+
+/**
+ * Plants a species-authentic, non-uniform natural tree (Oak, Birch, or Pine) with:
+ * - Grounded taproots and lateral flanking roots
+ * - Varied heights, leaning trunks, twin-stem birches, and forked multi-tier boughs
+ * - Wild asymmetrical multi-lobed canopies and tapered irregular alpine tiers
+ */
+export function plantNaturalTreeInWorld(
+  world: WorldBuffers,
+  tx: number,
+  groundY: number,
+  species: number,
+  sizeClass: TreeSizeClass,
+  seedRoll: number
+): boolean {
+  const { width, height, blocks, fluids } = world;
+  if (tx < 6 || tx >= width - 6 || groundY < 16 || groundY >= height - 4) return false;
+
+  const groundIdx = groundY * width + tx;
+  const groundBlock = blocks[groundIdx] as BlockId;
+  if (!isRootableGroundBlock(groundBlock) || fluids[groundIdx] > 0) return false;
+
+  const rng = new FloraRng(world.seed ^ (tx * 73856093) ^ (groundY * 19349663) ^ (seedRoll * 83492791));
+  const leanDir: -1 | 1 = rng.next() < 0.5 ? -1 : 1;
+
+  const trunkHeight =
+    species === TREE_SPECIES_PINE
+      ? sizeClass === 'sapling'
+        ? rng.int(5, 6)
+        : sizeClass === 'medium'
+        ? rng.int(8, 10)
+        : sizeClass === 'mature'
+        ? rng.int(11, 13)
+        : rng.int(13, 15)
+      : species === TREE_SPECIES_BIRCH
+      ? sizeClass === 'sapling'
+        ? rng.int(4, 6)
+        : sizeClass === 'medium'
+        ? rng.int(6, 8)
+        : sizeClass === 'mature'
+        ? rng.int(8, 11)
+        : rng.int(10, 12)
+      : sizeClass === 'sapling'
+      ? rng.int(4, 6)
+      : sizeClass === 'medium'
+      ? rng.int(6, 8)
+      : sizeClass === 'mature'
+      ? rng.int(8, 10)
+      : rng.int(10, 13);
+
+  const canUseWideRight =
+    tx + 1 < width - 6 &&
+    isRootableGroundBlock(blocks[groundY * width + (tx + 1)] as BlockId) &&
+    fluids[groundY * width + (tx + 1)] === 0 &&
+    !BLOCK_REGISTRY[blocks[(groundY - 1) * width + (tx + 1)] as BlockId]?.solid;
+
+  const isWideAncientOak =
+    species === TREE_SPECIES_OAK &&
+    (sizeClass === 'ancient' || (sizeClass === 'mature' && rng.next() < 0.28)) &&
+    canUseWideRight;
+
+  // Verify vertical trunk clearance before committing blocks
+  for (let h = 1; h <= trunkHeight; h++) {
+    const ty = groundY - h;
+    if (ty <= 3) return false;
+    const bId = blocks[ty * width + tx] as BlockId;
+    if (fluids[ty * width + tx] > 0) return false;
+    if (bId !== BlockId.AIR && bId !== BlockId.LEAVES) return false;
+  }
+
+  // 1. Anchor Roots
+  anchorRootsAtBase(world, tx, groundY, species, isWideAncientOak);
+
+  // =========================================================================
+  // SPECIES 1: ALPINE & HIGHLAND PINE (Staggered Irregular Conifer Tiers)
+  // =========================================================================
+  if (species === TREE_SPECIES_PINE) {
+    const topY = groundY - trunkHeight;
+    const slightSway = sizeClass !== 'sapling' && rng.next() < 0.3 ? leanDir : 0;
+    const swayStartH = Math.floor(trunkHeight * 0.58);
+
+    let apexX = tx;
+    let prevX = tx;
+    for (let h = 1; h <= trunkHeight - 1; h++) {
+      const curX = h >= swayStartH ? tx + slightSway : tx;
+      apexX = curX;
+      if (placeTrunkWoodTile(world, curX, groundY - h, species) && h > 1 && curX !== prevX) {
+        applyAngledTrunkConnection(world, prevX, groundY - (h - 1), curX, groundY - h, species);
+      }
+      prevX = curX;
+    }
+
+    // Build organic pinched conifer whorls from spire tip down to lower boughs
+    const spireTopY = topY - rng.int(2, 3);
+    const canopyRows = Math.max(4, trunkHeight - rng.int(1, 2));
+    const maxRadius =
+      sizeClass === 'sapling'
+        ? 2
+        : sizeClass === 'medium'
+        ? rng.int(3, 4)
+        : sizeClass === 'mature'
+        ? rng.int(4, 5)
+        : 5;
+
+    for (let rel = 0; rel < canopyRows; rel++) {
+      const cy = spireTopY + rel;
+      if (cy >= groundY - 1) break;
+      const progress = rel / Math.max(1, canopyRows - 1);
+      // Natural conifer taper with pinched whorl indentations every 2-3 rows
+      const whorlPinch = rel >= 2 && rel % 3 === 0 ? -1 : 0;
+      const baseRx = Math.max(0, Math.round(progress * maxRadius) + whorlPinch);
+      const centerShift = cy >= groundY - swayStartH ? 0 : slightSway;
+      const rowCx = tx + centerShift;
+
+      if (rel === 0) {
+        placeCanopyLeafTile(world, apexX, cy, species);
+        continue;
+      }
+
+      const leftReach = baseRx + (rel > 2 && rng.next() < 0.25 ? 1 : 0);
+      const rightReach = baseRx + (rel > 2 && rng.next() < 0.25 ? 1 : 0);
+      for (let lx = -leftReach; lx <= rightReach; lx++) {
+        // Subtle ragged tip notch on widest tiers
+        if (
+          rel === canopyRows - 1 &&
+          Math.abs(lx) === Math.max(leftReach, rightReach) &&
+          rng.next() < 0.45
+        ) {
+          continue;
+        }
+        placeCanopyLeafTile(world, rowCx + lx, cy, species);
+      }
+
+      // Occasional drooping lower bough tip
+      if (rel >= 3 && rel % 3 === 2 && baseRx >= 2) {
+        const dropSide = (rel + seedRoll) % 2 === 0 ? -leftReach : rightReach;
+        if (cy + 1 < groundY - 1 && rng.next() < 0.65) {
+          placeCanopyLeafTile(world, rowCx + dropSide, cy + 1, species);
+        }
+      }
+    }
+    return true;
+  }
+
+  // =========================================================================
+  // SPECIES 2: GRACEFUL LEANING & TWIN-STEM BIRCH (Airy Multi-Puff Crowns)
+  // =========================================================================
+  if (species === TREE_SPECIES_BIRCH) {
+    const canLean = sizeClass !== 'sapling' && rng.next() < 0.62;
+    const leanStepH = rng.int(Math.max(2, Math.floor(trunkHeight * 0.42)), Math.max(3, trunkHeight - 2));
+    const doubleLean = sizeClass === 'mature' || sizeClass === 'ancient' ? rng.next() < 0.35 : false;
+    const secondLeanH = Math.min(trunkHeight, leanStepH + rng.int(2, 3));
+
+    let tipX = tx;
+    let prevX = tx;
+    const topY = groundY - trunkHeight;
+    for (let h = 1; h <= trunkHeight; h++) {
+      let curX = tx;
+      if (canLean && h >= leanStepH) curX += leanDir;
+      if (canLean && doubleLean && h >= secondLeanH) curX += leanDir;
+      tipX = curX;
+      if (placeTrunkWoodTile(world, curX, groundY - h, species) && h > 1 && curX !== prevX) {
+        applyAngledTrunkConnection(world, prevX, groundY - (h - 1), curX, groundY - h, species);
+      }
+      prevX = curX;
+    }
+
+    // Optional slender upper side twig
+    const branchTips: Array<{ x: number; y: number; rx: number; ry: number }> = [
+      {
+        x: tipX,
+        y: topY - 1,
+        rx: sizeClass === 'sapling' ? 1.7 : sizeClass === 'medium' ? 2.4 : 2.9,
+        ry: sizeClass === 'sapling' ? 1.6 : 2.3,
+      },
+    ];
+
+    if (sizeClass !== 'sapling') {
+      const boughH = Math.max(3, trunkHeight - rng.int(2, 3));
+      const boughY = groundY - boughH;
+      const trunkAtBoughX = canLean && boughH >= leanStepH ? tx + leanDir : tx;
+      const boughDir = -leanDir;
+      if (placeTrunkWoodTile(world, trunkAtBoughX + boughDir, boughY, species)) {
+        branchTips.push({
+          x: trunkAtBoughX + boughDir * 2,
+          y: boughY - 1,
+          rx: rng.next() < 0.5 ? 1.8 : 2.2,
+          ry: 1.6,
+        });
+      }
+      // Upper crown lift tuft offset slightly in lean direction
+      branchTips.push({
+        x: tipX + leanDir,
+        y: topY - rng.int(2, 3),
+        rx: 1.8,
+        ry: 1.5,
+      });
+    }
+
+    // Optional Twin-Stem Birch partner rising gracefully beside main trunk
+    if (
+      (sizeClass === 'medium' || sizeClass === 'mature') &&
+      canUseWideRight &&
+      rng.next() < 0.3
+    ) {
+      const twinH = Math.max(4, trunkHeight - rng.int(1, 3));
+      const twinStartX = tx + 1;
+      const twinLeanH = Math.max(2, Math.floor(twinH * 0.5));
+      let twinTipX = twinStartX;
+      let prevTwinX = twinStartX;
+      for (let h = 1; h <= twinH; h++) {
+        const curX = h >= twinLeanH ? twinStartX + 1 : twinStartX;
+        twinTipX = curX;
+        if (placeTrunkWoodTile(world, curX, groundY - h, species) && h > 1 && curX !== prevTwinX) {
+          applyAngledTrunkConnection(world, prevTwinX, groundY - (h - 1), curX, groundY - h, species);
+        }
+        prevTwinX = curX;
+      }
+      branchTips.push({
+        x: twinTipX,
+        y: groundY - twinH - 1,
+        rx: 2.0,
+        ry: 1.7,
+      });
+    }
+
+    for (let i = 0; i < branchTips.length; i++) {
+      const lobe = branchTips[i];
+      stampOrganicLeafLobe(
+        world,
+        lobe.x,
+        lobe.y,
+        lobe.rx,
+        lobe.ry,
+        species,
+        seedRoll + i * 317 + 19,
+        sizeClass === 'sapling' ? 0 : 0.12
+      );
+    }
+
+    // Delicate hanging birch leaf wisp
+    if (sizeClass !== 'sapling' && rng.next() < 0.7) {
+      const wispX = tipX + (rng.next() < 0.5 ? -2 : 2);
+      const wispY = topY + 2;
+      if (wispY < groundY - 2) {
+        placeCanopyLeafTile(world, wispX, wispY, species);
+      }
+    }
+    return true;
+  }
+
+  // =========================================================================
+  // SPECIES 3: GNARLED & BRANCHING OAK (Forked Boughs + Wild Multi-Lobe Crown)
+  // =========================================================================
+  const topY = groundY - trunkHeight;
+  const curveMidH = Math.max(3, Math.floor(trunkHeight * 0.55));
+  const hasTrunkCurve = !isWideAncientOak && sizeClass !== 'sapling' && rng.next() < 0.45;
+  let crownCenterX = isWideAncientOak ? tx + 0.5 : tx;
+
+  let prevOakX = tx;
+  for (let h = 1; h <= trunkHeight; h++) {
+    const curX = hasTrunkCurve && h >= curveMidH ? tx + leanDir : tx;
+    if (placeTrunkWoodTile(world, curX, groundY - h, species) && h > 1 && curX !== prevOakX) {
+      applyAngledTrunkConnection(world, prevOakX, groundY - (h - 1), curX, groundY - h, species);
+    }
+    prevOakX = curX;
+    if (isWideAncientOak && h <= Math.max(4, Math.floor(trunkHeight * 0.72))) {
+      placeTrunkWoodTile(world, tx + 1, groundY - h, species);
+    }
+    if (h === trunkHeight) {
+      crownCenterX = isWideAncientOak ? tx + 0.5 : curX;
+    }
+  }
+
+  const lobes: Array<{ x: number; y: number; rx: number; ry: number }> = [];
+
+  if (sizeClass === 'sapling') {
+    lobes.push({ x: crownCenterX, y: topY - 1, rx: 2.1, ry: 1.8 });
+    lobes.push({ x: crownCenterX + leanDir * 1.1, y: topY, rx: 1.5, ry: 1.3 });
+  } else {
+    // Primary central crown dome
+    const mainRx = sizeClass === 'medium' ? 2.8 : sizeClass === 'mature' ? 3.4 : 4.2;
+    const mainRy = sizeClass === 'medium' ? 2.2 : sizeClass === 'mature' ? 2.6 : 3.1;
+    lobes.push({ x: crownCenterX, y: topY - 1.5, rx: mainRx, ry: mainRy });
+
+    // Forked primary bough extending left or right
+    const bough1Y = topY + rng.int(1, 2);
+    const bough1BaseX = Math.round(crownCenterX);
+    const bough1Reach = sizeClass === 'ancient' ? 3 : 2;
+    let prevB1X = bough1BaseX;
+    let prevB1Y = bough1Y;
+    for (let step = 1; step <= bough1Reach; step++) {
+      const bx = bough1BaseX + leanDir * step;
+      const by = bough1Y - (step >= 2 ? 1 : 0);
+      if (placeTrunkWoodTile(world, bx, by, species) && step >= 2 && by === prevB1Y - 1) {
+        applyAngledTrunkConnection(world, prevB1X, prevB1Y, bx, by, species, false);
+      }
+      prevB1X = bx;
+      prevB1Y = by;
+    }
+    lobes.push({
+      x: bough1BaseX + leanDir * (bough1Reach + 0.6),
+      y: bough1Y - 1.5,
+      rx: sizeClass === 'ancient' ? 2.9 : 2.3,
+      ry: sizeClass === 'ancient' ? 2.2 : 1.8,
+    });
+
+    // Opposing secondary bough at a staggered height for natural asymmetry
+    if (sizeClass === 'mature' || sizeClass === 'ancient' || rng.next() < 0.65) {
+      const bough2Y = topY + rng.int(2, 3);
+      const oppDir = -leanDir;
+      const bough2Reach = sizeClass === 'ancient' ? rng.int(2, 3) : rng.int(1, 2);
+      const startX = isWideAncientOak && oppDir > 0 ? tx + 1 : Math.round(crownCenterX);
+      let prevB2X = startX;
+      let prevB2Y = bough2Y;
+      for (let step = 1; step <= bough2Reach; step++) {
+        const bx = startX + oppDir * step;
+        const by = bough2Y - (step >= 2 ? 1 : 0);
+        if (placeTrunkWoodTile(world, bx, by, species) && step >= 2 && by === prevB2Y - 1) {
+          applyAngledTrunkConnection(world, prevB2X, prevB2Y, bx, by, species, false);
+        }
+        prevB2X = bx;
+        prevB2Y = by;
+      }
+      lobes.push({
+        x: startX + oppDir * (bough2Reach + 0.5),
+        y: bough2Y - 1.2,
+        rx: sizeClass === 'ancient' ? 2.8 : 2.1,
+        ry: 1.9,
+      });
+    }
+
+    // High crown crest lobe offset naturally off-center
+    lobes.push({
+      x: crownCenterX + (rng.next() < 0.5 ? -1.1 : 1.1),
+      y: topY - (sizeClass === 'ancient' ? 3.3 : 2.6),
+      rx: sizeClass === 'ancient' ? 2.7 : 2.0,
+      ry: 1.6,
+    });
+
+    // Ancient oaks get an extra sprawling upper-side bough canopy
+    if (sizeClass === 'ancient') {
+      lobes.push({
+        x: crownCenterX - leanDir * 2.4,
+        y: topY - 2.3,
+        rx: 2.3,
+        ry: 1.8,
+      });
+    }
+  }
+
+  for (let i = 0; i < lobes.length; i++) {
+    const l = lobes[i];
+    stampOrganicLeafLobe(
+      world,
+      l.x,
+      l.y,
+      l.rx,
+      l.ry,
+      species,
+      seedRoll + i * 521 + 43,
+      sizeClass === 'ancient' ? 0.14 : sizeClass === 'mature' ? 0.08 : 0
+    );
+  }
+
+  // Hanging natural foliage wisps beneath wide Oak boughs
+  if (sizeClass === 'mature' || sizeClass === 'ancient') {
+    const wispCount = sizeClass === 'ancient' ? 3 : 2;
+    for (let w = 0; w < wispCount; w++) {
+      const wx = Math.round(crownCenterX) + rng.int(-3, 3);
+      const wy = topY + rng.int(2, 3);
+      if (
+        wy < groundY - 2 &&
+        wx > 2 &&
+        wx < width - 2 &&
+        world.blocks[(wy - 1) * width + wx] === BlockId.LEAVES
+      ) {
+        placeCanopyLeafTile(world, wx, wy, species);
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Places a grounded fallen mossy log (2–3 horizontal wood blocks resting cleanly on level ground
+ * with small organic leaf-moss tufts perched on top).
+ */
+function tryPlaceFallenMossyLog(
+  world: WorldBuffers,
+  startTx: number,
+  species: number,
+  rng: FloraRng
+): boolean {
+  const { width, blocks, fluids, surfaceHeights } = world;
+  const logLen = rng.int(2, 3);
+  if (startTx < 14 || startTx + logLen >= width - 14) return false;
+
+  const baseSurfY = surfaceHeights[startTx];
+  for (let i = 0; i < logLen; i++) {
+    const tx = startTx + i;
+    if (surfaceHeights[tx] !== baseSurfY) return false;
+    const gIdx = baseSurfY * width + tx;
+    const aIdx = (baseSurfY - 1) * width + tx;
+    if (
+      !isRootableGroundBlock(blocks[gIdx] as BlockId) ||
+      blocks[aIdx] !== BlockId.AIR ||
+      fluids[gIdx] > 0 ||
+      fluids[aIdx] > 0
+    ) {
+      return false;
+    }
+  }
+
+  for (let i = 0; i < logLen; i++) {
+    const tx = startTx + i;
+    resetBlockPixelsIntact(world, baseSurfY * width + tx);
+    placeTrunkWoodTile(world, tx, baseSurfY - 1, species);
+    if (rng.next() < 0.55) {
+      placeCanopyLeafTile(world, tx, baseSurfY - 2, species);
+    }
+  }
+  return true;
+}
+
+/**
+ * Populates new Overworld meadows, woodlands, and alpine tundras with diverse branching trees,
+ * multi-shape shrubs, undergrowth, and occasional fallen mossy logs.
+ */
+export function populateWorldFloraAndGroves(world: WorldBuffers) {
+  const { width, height, seed: seedInput, blocks, fluids, surfaceHeights } = world;
+  const centerX = Math.floor(width * 0.5);
+  const treeRng = new FloraRng(seedInput + 7331);
+
+  const isClearOfSpawnAndEdges = (tx: number): boolean =>
+    tx >= 14 && tx < width - 14 && Math.abs(tx - centerX) > 4;
+
+  const canGrowAt = (tx: number): boolean => {
+    if (!isClearOfSpawnAndEdges(tx)) return false;
+    const surfY = surfaceHeights[tx];
+    const bId = blocks[surfY * width + tx] as BlockId;
+    return (
+      isRootableGroundBlock(bId) &&
+      blocks[(surfY - 1) * width + tx] === BlockId.AIR &&
+      fluids[(surfY - 1) * width + tx] === 0 &&
+      fluids[surfY * width + tx] === 0
+    );
+  };
+
+  const canPlaceMultiTileBushAt = (
+    leftTx: number,
+    bushWidth: 2 | 3,
+    requireGrassOrDirt: boolean
+  ): { ok: boolean; baseTy: number } => {
+    if (leftTx < 4 || leftTx + bushWidth - 1 >= width - 4) {
+      return { ok: false, baseTy: 0 };
+    }
+    const baseSurfY = surfaceHeights[leftTx];
+    const baseTy = baseSurfY - 1;
+    if (baseTy < 3 || baseTy >= height - 4) {
+      return { ok: false, baseTy: 0 };
+    }
+
+    for (let dx = 0; dx < bushWidth; dx++) {
+      const colTx = leftTx + dx;
+      if (Math.abs(colTx - centerX) <= 3 || !isClearOfSpawnAndEdges(colTx)) {
+        return { ok: false, baseTy: 0 };
+      }
+      const sy = surfaceHeights[colTx];
+      if (sy !== baseSurfY) {
+        return { ok: false, baseTy: 0 };
+      }
+      const groundIdx = sy * width + colTx;
+      const groundB = blocks[groundIdx] as BlockId;
+      const validGround = requireGrassOrDirt
+        ? groundB === BlockId.GRASS || groundB === BlockId.DIRT
+        : isRootableGroundBlock(groundB);
+      if (
+        !validGround ||
+        fluids[groundIdx] > 0 ||
+        world.destroyedPixelCounts[groundIdx] > 8
+      ) {
+        return { ok: false, baseTy: 0 };
+      }
+
+      for (let dy = 0; dy < 2; dy++) {
+        const ty = baseTy - dy;
+        const idx = ty * width + colTx;
+        if ((blocks[idx] as BlockId) !== BlockId.AIR || fluids[idx] > 0) {
+          return { ok: false, baseTy: 0 };
+        }
+      }
+    }
+
+    return { ok: true, baseTy };
+  };
+
+  const placeMultiTileBerryBush = (leftTx: number, baseTy: number, bushWidth: 2 | 3) => {
+    for (let dy = 0; dy < 2; dy++) {
+      const ty = baseTy - dy;
+      for (let dx = 0; dx < bushWidth; dx++) {
+        const tx = leftTx + dx;
+        const idx = ty * width + tx;
+        blocks[idx] = BlockId.BERRY_BUSH;
+        resetBlockPixelsIntact(world, idx);
+        if (world.floraMeta) {
+          world.floraMeta[idx] = packBushMeta(dx, true, dy, bushWidth);
+        }
+      }
+    }
+  };
+
+  const spawnWildShrub = (tx: number, species: number) => {
+    // Prefer 2x2 and occasional 3x2 multi-tile bushes in forest clearings
+    const try3x2 = treeRng.next() < 0.28;
+    if (try3x2) {
+      const check3 = canPlaceMultiTileBushAt(tx, 3, false);
+      if (check3.ok) {
+        if (treeRng.next() < 0.55) {
+          placeMultiTileBerryBush(tx, check3.baseTy, 3);
+        } else {
+          for (let dy = 0; dy < 2; dy++) {
+            for (let dx = 0; dx < 3; dx++) {
+              placeCanopyLeafTile(world, tx + dx, check3.baseTy - dy, species);
+            }
+          }
+        }
+        return;
+      }
+    }
+
+    const check2 = canPlaceMultiTileBushAt(tx, 2, false);
+    if (check2.ok) {
+      if (treeRng.next() < 0.55) {
+        placeMultiTileBerryBush(tx, check2.baseTy, 2);
+      } else {
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dx = 0; dx < 2; dx++) {
+            placeCanopyLeafTile(world, tx + dx, check2.baseTy - dy, species);
+          }
+        }
+      }
+    }
+  };
+
+  // 1. Spawn 2x2 and occasional 3x2 Grasslands Berry Bushes across the central treeless meadow
+  const grasslandsMinX = Math.floor(width * 0.31) + 2;
+  const grasslandsMaxX = Math.floor(width * 0.69) - 4;
+  let bTx = grasslandsMinX;
+  while (bTx <= grasslandsMaxX) {
+    if (Math.abs(bTx - centerX) <= 4) {
+      bTx += 2;
+      continue;
+    }
+
+    // ~30% chance to attempt a sprawling 3x2 bush first, otherwise 2x2 bush
+    const prefer3x2 = treeRng.next() < 0.32;
+    if (prefer3x2 && bTx + 2 <= grasslandsMaxX) {
+      const check3 = canPlaceMultiTileBushAt(bTx, 3, true);
+      if (check3.ok) {
+        placeMultiTileBerryBush(bTx, check3.baseTy, 3);
+        bTx += treeRng.int(7, 12);
+        continue;
+      }
+    }
+
+    const check2 = canPlaceMultiTileBushAt(bTx, 2, true);
+    if (check2.ok) {
+      placeMultiTileBerryBush(bTx, check2.baseTy, 2);
+      bTx += treeRng.int(6, 10);
+      continue;
+    }
+
+    bTx += 1;
+  }
+
+  // 2. Generate Ecological Groves, Clearings, Wild Shrubs & Fallen Logs strictly in Verdant Frontier (no trees in Grasslands)
+  const baseElevationY = Math.floor(height * 0.16);
+  let x = 16;
+  while (x < width - 18) {
+    const surfY = surfaceHeights[x];
+    const biome = getBiomeAtTile(x, surfY, width, height, seedInput);
+    if (biome !== 'verdant_frontier' && biome !== 'frostpeak_tundra') {
+      x += 4;
+      continue;
+    }
+
+    if (!canGrowAt(x)) {
+      x += 2;
+      continue;
+    }
+
+    const groveSize = treeRng.int(3, 6);
+    const groveRoll = treeRng.next();
+    let primarySpecies = TREE_SPECIES_OAK;
+    let secondarySpecies = TREE_SPECIES_BIRCH;
+
+    if (biome === 'frostpeak_tundra') {
+      primarySpecies = TREE_SPECIES_PINE;
+      secondarySpecies = groveRoll < 0.2 ? TREE_SPECIES_BIRCH : TREE_SPECIES_PINE;
+    } else if (surfY <= baseElevationY - 3 && groveRoll < 0.58) {
+      primarySpecies = TREE_SPECIES_PINE;
+      secondarySpecies = TREE_SPECIES_BIRCH;
+    } else if (groveRoll < 0.38) {
+      primarySpecies = TREE_SPECIES_OAK;
+      secondarySpecies = TREE_SPECIES_BIRCH;
+    } else if (groveRoll < 0.7) {
+      primarySpecies = TREE_SPECIES_BIRCH;
+      secondarySpecies = TREE_SPECIES_OAK;
+    } else {
+      primarySpecies = TREE_SPECIES_OAK;
+      secondarySpecies = TREE_SPECIES_PINE;
+    }
+
+    let gx = x;
+    for (let t = 0; t < groveSize && gx < width - 16; t++) {
+      const gSurfY = surfaceHeights[gx];
+      const gBiome = getBiomeAtTile(gx, gSurfY, width, height, seedInput);
+      if (gBiome !== 'verdant_frontier' && gBiome !== 'frostpeak_tundra') break;
+
+      const isEdgeTree = t === 0 || t === groveSize - 1;
+      const isHeartTree = t === Math.floor(groveSize / 2);
+      const treeSpecies =
+        treeRng.next() < 0.32 ? secondarySpecies : primarySpecies;
+
+      let sizeClass: TreeSizeClass = 'medium';
+      if (isEdgeTree) {
+        sizeClass = treeRng.next() < 0.58 ? 'sapling' : 'medium';
+      } else if (isHeartTree) {
+        sizeClass =
+          treeRng.next() < 0.34
+            ? 'ancient'
+            : 'mature';
+      } else {
+        const r = treeRng.next();
+        sizeClass = r < 0.2 ? 'sapling' : r < 0.58 ? 'medium' : 'mature';
+      }
+
+      if (canGrowAt(gx)) {
+        plantNaturalTreeInWorld(
+          world,
+          gx,
+          gSurfY,
+          treeSpecies,
+          sizeClass,
+          treeRng.int(0, 99999)
+        );
+      }
+
+      const step =
+        sizeClass === 'ancient'
+          ? treeRng.int(8, 11)
+          : sizeClass === 'mature'
+          ? treeRng.int(7, 9)
+          : sizeClass === 'medium'
+          ? treeRng.int(5, 8)
+          : treeRng.int(4, 7);
+
+      // Forest floor undergrowth or fallen mossy log between grove trunks
+      const midTx = gx + Math.floor(step * 0.5);
+      if (step >= 7 && treeRng.next() < 0.24) {
+        tryPlaceFallenMossyLog(world, midTx - 1, treeSpecies, treeRng);
+      } else if (step >= 5 && treeRng.next() < 0.6) {
+        spawnWildShrub(midTx, treeSpecies);
+      }
+
+      gx += step;
+    }
+
+    // Open meadow between forest groves with occasional lone shrub or fallen log
+    const clearingWidth = treeRng.int(9, 19);
+    if (clearingWidth >= 12 && treeRng.next() < 0.55) {
+      const meadowTx = gx + Math.floor(clearingWidth * 0.5);
+      const mBiome = getBiomeAtTile(meadowTx, surfaceHeights[meadowTx] ?? surfY, width, height, seedInput);
+      if (mBiome === 'verdant_frontier') {
+        if (treeRng.next() < 0.32) {
+          tryPlaceFallenMossyLog(world, meadowTx, primarySpecies, treeRng);
+        } else {
+          spawnWildShrub(meadowTx, secondarySpecies);
+        }
+      }
+    }
+
+    x = gx + clearingWidth;
+  }
+}
+
+function isAirClearForCactus(world: WorldBuffers, tx: number, ty: number): boolean {
+  if (tx < 1 || tx >= world.width - 1 || ty < 2 || ty >= world.height - 3) return false;
+  const idx = ty * world.width + tx;
+  return (world.blocks[idx] as BlockId) === BlockId.AIR && world.fluids[idx] === 0;
+}
+
+function placeCactusTile(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  variant: number,
+  fruiting: boolean = false
+): boolean {
+  if (!isAirClearForCactus(world, tx, ty)) return false;
+  const idx = ty * world.width + tx;
+  world.blocks[idx] = BlockId.CACTUS;
+  resetBlockPixelsIntact(world, idx);
+  if (world.floraMeta) {
+    world.floraMeta[idx] = packCactusMeta(variant, fruiting);
+  }
+  return true;
+}
+
+function findStableDesertSandGroundY(world: WorldBuffers, tx: number): number {
+  const { width, height, blocks, fluids, destroyedPixelCounts, surfaceHeights } = world;
+  const startY = Math.max(2, Math.min(height - 5, surfaceHeights[tx] - 4));
+  const endY = Math.min(height - 4, surfaceHeights[tx] + 8);
+
+  for (let y = startY; y <= endY; y++) {
+    const idx = y * width + tx;
+    if ((blocks[idx] as BlockId) !== BlockId.SAND) continue;
+    const aboveIdx = (y - 1) * width + tx;
+    const belowIdx = (y + 1) * width + tx;
+    const belowId = blocks[belowIdx] as BlockId;
+    if (
+      (blocks[aboveIdx] as BlockId) === BlockId.AIR &&
+      fluids[aboveIdx] === 0 &&
+      fluids[idx] === 0 &&
+      (belowId === BlockId.SAND || belowId === BlockId.SANDSTONE) &&
+      destroyedPixelCounts[idx] <= 20
+    ) {
+      return y;
+    }
+  }
+  return -1;
+}
+
+function plantDesertSaguaro(
+  world: WorldBuffers,
+  tx: number,
+  groundY: number,
+  rng: FloraRng
+): number {
+  const heightTiles = rng.int(3, 7);
+  // Check trunk column + 1-tile lateral cushion so nearby saguaros don't touch
+  for (let h = 1; h <= heightTiles; h++) {
+    const ty = groundY - h;
+    if (!isAirClearForCactus(world, tx, ty)) return 0;
+    if (!isAirClearForCactus(world, tx - 1, ty) || !isAirClearForCactus(world, tx + 1, ty)) {
+      return 0;
+    }
+  }
+
+  // Ensure the sand tile directly under the base has firm top center grains
+  const groundIdx = groundY * world.width + tx;
+  if (world.destroyedPixelCounts[groundIdx] > 0) {
+    resetBlockPixelsIntact(world, groundIdx);
+  }
+
+  const trunkFruiting = rng.next() < 0.45;
+  for (let h = 1; h <= heightTiles; h++) {
+    const isApex = h === heightTiles;
+    placeCactusTile(world, tx, groundY - h, CACTUS_VARIANT_SAGUARO, isApex && trunkFruiting);
+  }
+
+  // Add 1 to 3 staggered upturned L-elbow arms on medium & tall saguaros
+  if (heightTiles >= 4) {
+    const firstSide: -1 | 1 = rng.next() < 0.5 ? -1 : 1;
+    const armConfigs: Array<{ side: -1 | 1; attachH: number; horizLen: number; vertRise: number }> = [];
+
+    const arm1H = rng.int(2, Math.max(2, heightTiles - 2));
+    armConfigs.push({
+      side: firstSide,
+      attachH: arm1H,
+      horizLen: rng.next() < 0.25 ? 2 : 1,
+      vertRise: rng.int(1, Math.min(3, heightTiles - arm1H + 1)),
+    });
+
+    if (heightTiles >= 5 && rng.next() < 0.78) {
+      const arm2H = Math.max(2, Math.min(heightTiles - 1, arm1H + (rng.next() < 0.5 ? 1 : -1)));
+      if (arm2H !== arm1H || true) {
+        const clampedH = arm2H === arm1H ? Math.min(heightTiles - 1, arm1H + 1) : arm2H;
+        armConfigs.push({
+          side: (-firstSide) as -1 | 1,
+          attachH: clampedH,
+          horizLen: 1,
+          vertRise: rng.int(1, Math.min(2, heightTiles - clampedH + 1)),
+        });
+      }
+    }
+
+    if (heightTiles >= 6 && rng.next() < 0.35) {
+      const arm3H = Math.min(heightTiles - 1, arm1H + 2);
+      if (arm3H >= 3 && arm3H < heightTiles) {
+        armConfigs.push({
+          side: firstSide,
+          attachH: arm3H,
+          horizLen: 1,
+          vertRise: 1,
+        });
+      }
+    }
+
+    for (const arm of armConfigs) {
+      const attachY = groundY - arm.attachH;
+      let canBuild = true;
+      for (let hx = 1; hx <= arm.horizLen; hx++) {
+        const ax = tx + arm.side * hx;
+        if (!isAirClearForCactus(world, ax, attachY)) {
+          canBuild = false;
+          break;
+        }
+        // Keep 1 tile air below horizontal elbow arm so it stays cleanly suspended off dunes
+        if (!isAirClearForCactus(world, ax, attachY + 1)) {
+          canBuild = false;
+          break;
+        }
+      }
+      if (!canBuild) continue;
+
+      const elbowX = tx + arm.side * arm.horizLen;
+      for (let vr = 1; vr <= arm.vertRise; vr++) {
+        if (!isAirClearForCactus(world, elbowX, attachY - vr)) {
+          canBuild = false;
+          break;
+        }
+      }
+      if (!canBuild) continue;
+
+      for (let hx = 1; hx <= arm.horizLen; hx++) {
+        placeCactusTile(world, tx + arm.side * hx, attachY, CACTUS_VARIANT_SAGUARO, false);
+      }
+      const armFruiting = rng.next() < 0.42;
+      for (let vr = 1; vr <= arm.vertRise; vr++) {
+        const isTip = vr === arm.vertRise;
+        placeCactusTile(
+          world,
+          elbowX,
+          attachY - vr,
+          CACTUS_VARIANT_SAGUARO,
+          isTip && armFruiting
+        );
+      }
+    }
+  }
+
+  return heightTiles;
+}
+
+/**
+ * Populates the Scorched Dunes biome strictly AFTER granular sand settling with
+ * tall branching saguaros (rounded ends, solid ribbed shafts, upturned arms) and
+ * short flowering barrel cacti.
+ */
+export function populateDesertCacti(world: WorldBuffers) {
+  const { width, height, seed: seedInput, blocks, surfaceHeights } = world;
+  const cactusRng = new FloraRng(seedInput + 9187);
+  const flanks = getOverworldFlankBiomes(seedInput);
+  const desertOnWest = flanks.west === 'scorched_dunes';
+  const desertMinX = desertOnWest ? 15 : Math.ceil(width * 0.69) + 3;
+  const desertScanMaxX = desertOnWest ? Math.floor(width * 0.31) - 3 : width - 16;
+
+  let tx = desertMinX;
+  while (tx <= desertScanMaxX) {
+    const surfY = surfaceHeights[tx];
+    const biome = getBiomeAtTile(tx, surfY, width, height, seedInput);
+    if (biome !== 'scorched_dunes') {
+      tx += 2;
+      continue;
+    }
+
+    const groundY = findStableDesertSandGroundY(world, tx);
+    if (groundY < 8) {
+      tx += 2;
+      continue;
+    }
+
+    // Avoid steep cliff drops immediately flanking the anchor column
+    const leftSand = tx > 2 ? (blocks[groundY * width + (tx - 1)] as BlockId) : BlockId.AIR;
+    const rightSand = tx < width - 3 ? (blocks[groundY * width + (tx + 1)] as BlockId) : BlockId.AIR;
+    if (leftSand === BlockId.AIR && rightSand === BlockId.AIR) {
+      tx += 2;
+      continue;
+    }
+
+    const roll = cactusRng.next();
+    if (roll < 0.62) {
+      const plantedH = plantDesertSaguaro(world, tx, groundY, cactusRng);
+      if (plantedH > 0) {
+        // Optional companion short barrel cactus 2-3 tiles beside a tall saguaro
+        if (cactusRng.next() < 0.4) {
+          const offset = cactusRng.next() < 0.5 ? -3 : 3;
+          const bTx = tx + offset;
+          if (bTx >= desertMinX && bTx <= desertScanMaxX) {
+            const bGroundY = findStableDesertSandGroundY(world, bTx);
+            if (bGroundY >= 8 && isAirClearForCactus(world, bTx, bGroundY - 1)) {
+              placeCactusTile(
+                world,
+                bTx,
+                bGroundY - 1,
+                CACTUS_VARIANT_BARREL,
+                cactusRng.next() < 0.45
+              );
+            }
+          }
+        }
+        tx += cactusRng.int(5, 9);
+        continue;
+      }
+    } else if (roll < 0.92) {
+      // Standalone or paired short desert barrel cacti
+      if (isAirClearForCactus(world, tx, groundY - 1)) {
+        placeCactusTile(
+          world,
+          tx,
+          groundY - 1,
+          CACTUS_VARIANT_BARREL,
+          cactusRng.next() < 0.45
+        );
+        if (cactusRng.next() < 0.35 && tx + 2 <= desertScanMaxX) {
+          const g2 = findStableDesertSandGroundY(world, tx + 2);
+          if (g2 >= 8 && isAirClearForCactus(world, tx + 2, g2 - 1)) {
+            placeCactusTile(
+              world,
+              tx + 2,
+              g2 - 1,
+              CACTUS_VARIANT_BARREL,
+              cactusRng.next() < 0.45
+            );
+          }
+        }
+        tx += cactusRng.int(4, 7);
+        continue;
+      }
+    }
+
+    tx += 2;
+  }
+}
+
+/**
+ * 8x8 sub-pixel silhouette mask for a 1x1 planted Tree Sapling (`BlockId.TREE_SAPLING`).
+ * Bit 1 = intact sapling pixel, Bit 0 = empty sky pixel.
+ */
+const TREE_SAPLING_SUBPIXEL_MASK: readonly number[] = [
+  0b00000000, // row 0 (top air)
+  0b00011000, // row 1 (top leaf tip)
+  0b00111100, // row 2 (upper leaf crown)
+  0b01111110, // row 3 (main leaf tuft)
+  0b00111100, // row 4 (lower leaf whorl)
+  0b00011000, // row 5 (upper stem)
+  0b00011000, // row 6 (mid stem)
+  0b00111100, // row 7 (rooted base)
+];
+
+/**
+ * Plants a 1x1 species-specific Tree Sapling (`BlockId.TREE_SAPLING`) at `(tx, groundY - 1)`
+ * standing on a valid rootable ground block at `(tx, groundY)`.
+ */
+export function plantTreeSaplingInWorld(
+  world: WorldBuffers,
+  tx: number,
+  groundY: number,
+  species: number
+): boolean {
+  const { width, height, blocks, fluids, floraMeta } = world;
+  if (tx < 6 || tx >= width - 6 || groundY < 16 || groundY >= height - 4) {
+    return false;
+  }
+
+  const groundIdx = groundY * width + tx;
+  const groundBlock = blocks[groundIdx] as BlockId;
+  if (!isRootableGroundBlock(groundBlock) || fluids[groundIdx] > 0) {
+    return false;
+  }
+
+  // Ensure the ground surface has an intact top row
+  if (
+    world.destroyedPixelCounts[groundIdx] > 0 &&
+    world.pixelRows[groundIdx * PIXELS_PER_BLOCK_SIDE] !== 0
+  ) {
+    return false;
+  }
+
+  const saplingTy = groundY - 1;
+  const saplingIdx = saplingTy * width + tx;
+  if ((blocks[saplingIdx] as BlockId) !== BlockId.AIR || fluids[saplingIdx] > 0) {
+    return false;
+  }
+
+  blocks[saplingIdx] = BlockId.TREE_SAPLING;
+  resetBlockPixelsIntact(world, saplingIdx);
+  for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+    const keepMask = TREE_SAPLING_SUBPIXEL_MASK[py];
+    for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+      if ((keepMask & (1 << px)) === 0) {
+        setBlockPixelDestroyed(world, saplingIdx, px, py);
+      }
+    }
+  }
+
+  if (floraMeta) {
+    floraMeta[saplingIdx] = packFloraMeta(species & 0x03, ROOT_ROLE_NONE);
+  }
+  return true;
+}
+
+/**
+ * Evaluates every planted `BlockId.TREE_SAPLING` in the world once every 4 in-game hours.
+ * Each sapling rolls a 25% chance (`0.25`) to grow into a full-grown natural tree of its
+ * exact species, using the same varied size distribution (`sapling`, `medium`, `mature`, `ancient`)
+ * produced during world generation.
+ */
+export function stepSaplingGrowthEveryFourHours(world: WorldBuffers): {
+  grownCount: number;
+  minTx: number;
+  maxTx: number;
+  minTy: number;
+  maxTy: number;
+} {
+  const { width, height, blocks, floraMeta } = world;
+  let grownCount = 0;
+  let minTx = width;
+  let maxTx = 0;
+  let minTy = height;
+  let maxTy = 0;
+
+  const saplingCoords: Array<{ tx: number; ty: number; species: number }> = [];
+  for (let ty = 12; ty < height - 4; ty++) {
+    const rowBase = ty * width;
+    for (let tx = 6; tx < width - 6; tx++) {
+      const idx = rowBase + tx;
+      if ((blocks[idx] as BlockId) === BlockId.TREE_SAPLING) {
+        const meta = floraMeta ? floraMeta[idx] : 0;
+        saplingCoords.push({ tx, ty, species: meta & 0x03 });
+      }
+    }
+  }
+
+  for (const sap of saplingCoords) {
+    const sapIdx = sap.ty * width + sap.tx;
+    if ((blocks[sapIdx] as BlockId) !== BlockId.TREE_SAPLING) continue;
+
+    // 25% chance every 4 in-game hours to grow into a full tree
+    if (Math.random() >= 0.25) continue;
+
+    const groundY = sap.ty + 1;
+    const savedDestroyed = world.destroyedPixelCounts[sapIdx];
+    const savedMeta = floraMeta ? floraMeta[sapIdx] : 0;
+    const savedRows = new Uint8Array(PIXELS_PER_BLOCK_SIDE);
+    for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+      savedRows[py] = world.pixelRows[sapIdx * PIXELS_PER_BLOCK_SIDE + py];
+    }
+
+    // Temporarily clear the sapling tile so plantNaturalTreeInWorld sees clear trunk air
+    blocks[sapIdx] = BlockId.AIR;
+    resetBlockPixelsIntact(world, sapIdx);
+    if (floraMeta) floraMeta[sapIdx] = 0;
+
+    // Roll natural world-generation tree size class (with graceful fallback if overhead clearance is lower)
+    const r = Math.random();
+    const preferredOrder: TreeSizeClass[] =
+      r < 0.16
+        ? ['ancient', 'mature', 'medium', 'sapling']
+        : r < 0.5
+        ? ['mature', 'medium', 'sapling']
+        : r < 0.84
+        ? ['medium', 'sapling']
+        : ['sapling', 'medium'];
+
+    const seedRoll = Math.floor(Math.random() * 100000);
+    let grew = false;
+    for (const sizeClass of preferredOrder) {
+      if (plantNaturalTreeInWorld(world, sap.tx, groundY, sap.species, sizeClass, seedRoll)) {
+        grew = true;
+        break;
+      }
+    }
+
+    if (grew) {
+      grownCount++;
+      minTx = Math.min(minTx, Math.max(1, sap.tx - 8));
+      maxTx = Math.max(maxTx, Math.min(width - 2, sap.tx + 8));
+      minTy = Math.min(minTy, Math.max(1, groundY - 20));
+      maxTy = Math.max(maxTy, Math.min(height - 2, groundY + 2));
+    } else {
+      // Restore the sapling if obstructed above
+      blocks[sapIdx] = BlockId.TREE_SAPLING;
+      world.destroyedPixelCounts[sapIdx] = savedDestroyed;
+      if (floraMeta) floraMeta[sapIdx] = savedMeta;
+      for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+        world.pixelRows[sapIdx * PIXELS_PER_BLOCK_SIDE + py] = savedRows[py];
+      }
+    }
+  }
+
+  return { grownCount, minTx, maxTx, minTy, maxTy };
+}
+

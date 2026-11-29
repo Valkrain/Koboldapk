@@ -1,0 +1,2660 @@
+import { BLOCK_REGISTRY, isWeatherAllowedInBiome } from '../constants/registry';
+import {
+  BiomeId,
+  BlockId,
+  ContainerStorageMap,
+  FluidType,
+  MAP_EDGE_PORTAL_RESERVED_TILES,
+  MapEdgePortalReservation,
+  PIXELS_PER_BLOCK_SIDE,
+  PIXELS_PER_FULL_BLOCK,
+  WallId,
+} from '../types/game';
+import {
+  BUSH_RIPE_BIT,
+  populateDesertCacti,
+  populateWorldFloraAndGroves,
+  resolveConnectedBushTiles,
+  unpackBushTileMeta,
+} from './floraGen';
+
+export {
+  TREE_SPECIES_OAK,
+  TREE_SPECIES_BIRCH,
+  TREE_SPECIES_PINE,
+  TREE_SPECIES_IRONWOOD,
+  ROOT_ROLE_NONE,
+  ROOT_ROLE_CENTER,
+  ROOT_ROLE_LEFT,
+  ROOT_ROLE_RIGHT,
+  CACTUS_VARIANT_SAGUARO,
+  CACTUS_VARIANT_BARREL,
+  CACTUS_FRUITING_BIT,
+  BUSH_RIPE_BIT,
+  BUSH_DY_BIT,
+  BUSH_WIDE_3X2_BIT,
+  BUSH_MULTI_TILE_BIT,
+  packFloraMeta,
+  packCactusMeta,
+  packBushMeta,
+  unpackBushTileMeta,
+  resolveConnectedBushTiles,
+  isRootableGroundBlock,
+  plantNaturalTreeInWorld,
+  plantTreeSaplingInWorld,
+  stepSaplingGrowthEveryFourHours,
+  populateWorldFloraAndGroves,
+  populateDesertCacti,
+} from './floraGen';
+export type { TreeSizeClass, ConnectedBushGroup } from './floraGen';
+
+export const WORLD_WIDTH = 420;
+export const WORLD_HEIGHT = 360;
+/**
+ * 16x16 screen pixels per tile = exact 2x2 screen pixels for each of the 8x8 (64) material pixels!
+ * Blocks are visually compact and half the previous linear size.
+ */
+export const TILE_SIZE = 16;
+
+export interface WorldBuffers {
+  width: number;
+  height: number;
+  seed: number;
+  blocks: Uint8Array;
+  walls: Uint8Array;
+  /**
+   * 8x8 per-pixel destruction bitmask per tile:
+   * Length = width * height * 8 rows.
+   * For tile index `idx = ty * width + tx`, row `py` (0..7) is at `pixelRows[idx * 8 + py]`.
+   * Column bit `px` (0..7): 0 = pixel intact, 1 = pixel destroyed.
+   */
+  pixelRows: Uint16Array;
+  /** Quick cache of how many pixels (0..64) have been carved out of tile `idx` */
+  destroyedPixelCounts: Uint16Array;
+  /**
+   * 8x8 per-pixel granular sand overlay occupying missing/carved sub-pixel gaps inside non-SAND blocks:
+   * Length = width * height * 8 rows.
+   * Column bit `px` (0..7): 1 = free-flowing sand grain occupies missing sub-pixel (px, py) without merging into host block.
+   */
+  sandOverlayRows: Uint8Array;
+  /** Quick count (0..64) of free-flowing overlay sand grains inside non-SAND tile `idx` */
+  sandOverlayCounts: Uint8Array;
+  /**
+   * 8x8 per-pixel cellular fluid buffer:
+   * Length = width * height * 64 (PIXELS_PER_FULL_BLOCK).
+   * For tile `idx`, sub-pixel `(px, py)` (0..7 x 0..7) is at `fluidPixels[(idx << 6) | (py << 3) | px]`.
+   * Value is FluidType (0 = NONE, 1 = WATER, 2 = ACID, 3 = MAGMA).
+   */
+  fluidPixels: Uint8Array;
+  /** Tile-level fluid fill ratio (0..1 = activeFluidPixels / 64), kept in sync with fluidPixels */
+  fluids: Float32Array;
+  /** Dominant FluidType in tile, kept in sync with fluidPixels */
+  fluidTypes: Uint8Array;
+  /**
+   * Per-tile flora metadata (1 byte):
+   * - bits 0..1: Tree/foliage species (0 = Oak, 1 = Birch, 2 = Pine)
+   * - bits 2..3: Ground-embedded root role (0 = none, 1 = center taproot, 2 = left lateral, 3 = right lateral)
+   */
+  floraMeta?: Uint8Array;
+  light: Float32Array;
+  /** Per-tile minimap exploration bitmask (0 = unexplored / pure black, 1 = explored via light) */
+  explored: Uint8Array;
+  surfaceHeights: Int16Array;
+  spawnX: number;
+  spawnY: number;
+  /** Sparse map of placed Chest / Barrel / Crate container inventories keyed by "tx,ty" */
+  containers?: ContainerStorageMap;
+  /**
+   * Reserved West & East map-edge portal zones for future biome-grouped realm teleporters
+   * (no physical portal structures generated yet).
+   */
+  edgePortalReservations?: [MapEdgePortalReservation, MapEdgePortalReservation];
+}
+
+export function isBlockPixelDestroyed(
+  world: WorldBuffers,
+  tileIdx: number,
+  px: number,
+  py: number
+): boolean {
+  return (world.pixelRows[tileIdx * PIXELS_PER_BLOCK_SIDE + py] & (1 << px)) !== 0;
+}
+
+export function setBlockPixelDestroyed(
+  world: WorldBuffers,
+  tileIdx: number,
+  px: number,
+  py: number
+): boolean {
+  const rowOffset = tileIdx * PIXELS_PER_BLOCK_SIDE + py;
+  const mask = 1 << px;
+  if ((world.pixelRows[rowOffset] & mask) !== 0) {
+    return false; // Already destroyed
+  }
+  world.pixelRows[rowOffset] |= mask;
+  world.destroyedPixelCounts[tileIdx]++;
+  return true;
+}
+
+/**
+ * Checks whether a specific 2x2 sub-pixel cell (px, py) inside tileIdx is occupied by an intact solid block pixel.
+ * Carved-out sub-pixels (where bit px in pixelRows is 1) return false so fluid pixels can flow right through them!
+ */
+export function isSubPixelBlockedBySolidBlock(
+  world: WorldBuffers,
+  tileIdx: number,
+  px: number,
+  py: number
+): boolean {
+  const bId = world.blocks[tileIdx] as BlockId;
+  if (bId === BlockId.AIR) return false;
+  if (
+    bId !== BlockId.SAND &&
+    world.sandOverlayCounts &&
+    world.sandOverlayCounts[tileIdx] > 0 &&
+    (world.sandOverlayRows[(tileIdx << 3) + py] & (1 << px)) !== 0
+  ) {
+    return true;
+  }
+  if (bId === BlockId.DOOR && world.floraMeta && (world.floraMeta[tileIdx] & 0x20) !== 0) {
+    return false;
+  }
+  const meta = BLOCK_REGISTRY[bId];
+  if (!meta || !meta.solid) return false;
+  return (world.pixelRows[(tileIdx << 3) + py] & (1 << px)) === 0;
+}
+
+export function clearTileFluidPixels(world: WorldBuffers, tileIdx: number) {
+  if (world.fluidPixels) {
+    const base = tileIdx << 6;
+    world.fluidPixels.fill(FluidType.NONE, base, base + PIXELS_PER_FULL_BLOCK);
+  }
+  world.fluids[tileIdx] = 0;
+  world.fluidTypes[tileIdx] = FluidType.NONE;
+}
+
+/**
+ * Populates a tile's 8x8 fluidPixels grid from its tile-level volume (0..1) and fluidType,
+ * filling available unblocked sub-pixels from the bottom row (py = 7) upward.
+ */
+export function syncTileFluidPixelsFromVolume(world: WorldBuffers, tileIdx: number) {
+  if (!world.fluidPixels) return;
+  const base = tileIdx << 6;
+  world.fluidPixels.fill(FluidType.NONE, base, base + PIXELS_PER_FULL_BLOCK);
+
+  const vol = world.fluids[tileIdx];
+  const fType = world.fluidTypes[tileIdx] as FluidType;
+  if (vol <= 0.01 || fType === FluidType.NONE) {
+    world.fluids[tileIdx] = 0;
+    world.fluidTypes[tileIdx] = FluidType.NONE;
+    return;
+  }
+
+  const targetCount = Math.min(
+    PIXELS_PER_FULL_BLOCK,
+    Math.max(1, Math.round(vol * PIXELS_PER_FULL_BLOCK))
+  );
+  let placed = 0;
+
+  for (let py = PIXELS_PER_BLOCK_SIDE - 1; py >= 0 && placed < targetCount; py--) {
+    const rowBase = base | (py << 3);
+    for (let px = 0; px < PIXELS_PER_BLOCK_SIDE && placed < targetCount; px++) {
+      if (!isSubPixelBlockedBySolidBlock(world, tileIdx, px, py)) {
+        world.fluidPixels[rowBase | px] = fType;
+        placed++;
+      }
+    }
+  }
+
+  world.fluids[tileIdx] = placed / PIXELS_PER_FULL_BLOCK;
+  world.fluidTypes[tileIdx] = placed > 0 ? fType : FluidType.NONE;
+}
+
+export function syncAllTileFluidPixelsFromVolumes(world: WorldBuffers) {
+  const totalTiles = world.width * world.height;
+  for (let idx = 0; idx < totalTiles; idx++) {
+    if (world.fluids[idx] > 0.01) {
+      syncTileFluidPixelsFromVolume(world, idx);
+    }
+  }
+}
+
+export function clearTileSandOverlay(world: WorldBuffers, tileIdx: number) {
+  if (world.sandOverlayRows) {
+    const base = tileIdx * PIXELS_PER_BLOCK_SIDE;
+    for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+      world.sandOverlayRows[base + r] = 0;
+    }
+  }
+  if (world.sandOverlayCounts) {
+    world.sandOverlayCounts[tileIdx] = 0;
+  }
+}
+
+/**
+ * When a host block loses all 64 of its own pixels, promotes any overlay sand grains
+ * occupying its former gaps into standalone `BlockId.SAND`, or cleanly sets `BlockId.AIR`.
+ * Returns true if the tile was promoted to `BlockId.SAND`.
+ */
+export function promoteOrClearBrokenTileWithSandOverlay(
+  world: WorldBuffers,
+  tileIdx: number
+): boolean {
+  const overlayCount = world.sandOverlayCounts ? world.sandOverlayCounts[tileIdx] : 0;
+  if (overlayCount > 0 && world.sandOverlayRows) {
+    const base = tileIdx * PIXELS_PER_BLOCK_SIDE;
+    let placedSandCount = 0;
+    for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+      const overlayMask = world.sandOverlayRows[base + r] & 0xff;
+      // For BlockId.SAND, pixelRows bit 0 = sand present, 1 = empty
+      world.pixelRows[base + r] = (~overlayMask) & 0xff;
+      world.sandOverlayRows[base + r] = 0;
+      let m = overlayMask;
+      while (m !== 0) {
+        m &= m - 1;
+        placedSandCount++;
+      }
+    }
+    world.sandOverlayCounts[tileIdx] = 0;
+    if (placedSandCount > 0) {
+      world.blocks[tileIdx] = BlockId.SAND;
+      world.destroyedPixelCounts[tileIdx] = PIXELS_PER_FULL_BLOCK - placedSandCount;
+      if (world.floraMeta) world.floraMeta[tileIdx] = 0;
+      return true;
+    }
+  }
+
+  world.blocks[tileIdx] = BlockId.AIR;
+  if (world.floraMeta) {
+    world.floraMeta[tileIdx] = 0;
+  }
+  resetBlockPixelsIntact(world, tileIdx);
+  return false;
+}
+
+/**
+ * Evicts any free-flowing overlay sand sitting in missing pixel gaps of `tileIdx`
+ * into adjacent/upper open cells before `tileIdx` is repaired or sealed solid.
+ */
+export function evictOverlaySandFromTile(
+  world: WorldBuffers,
+  tileIdx: number
+): {
+  evictedCount: number;
+  minDirtyTx: number;
+  maxDirtyTx: number;
+  minDirtyTy: number;
+  maxDirtyTy: number;
+} {
+  const tx = tileIdx % world.width;
+  const ty = Math.floor(tileIdx / world.width);
+  let minDirtyTx = tx;
+  let maxDirtyTx = tx;
+  let minDirtyTy = ty;
+  let maxDirtyTy = ty;
+
+  if (!world.sandOverlayCounts || !world.sandOverlayRows || world.sandOverlayCounts[tileIdx] === 0) {
+    return { evictedCount: 0, minDirtyTx, maxDirtyTx, minDirtyTy, maxDirtyTy };
+  }
+
+  const base = tileIdx * PIXELS_PER_BLOCK_SIDE;
+  const tileOffsets: ReadonlyArray<readonly [number, number]> = [
+    [0, -1],
+    [-1, -1],
+    [1, -1],
+    [0, -2],
+    [-1, 0],
+    [1, 0],
+  ];
+  let evictedCount = 0;
+
+  const tryPlaceSandGrainAt = (dstTx: number, dstTy: number, prefPx: number, prefPy: number): boolean => {
+    if (dstTx < 1 || dstTx >= world.width - 1 || dstTy < 1 || dstTy >= world.height - 1) return false;
+    const dstIdx = dstTy * world.width + dstTx;
+    const dstBlock = world.blocks[dstIdx] as BlockId;
+    if (dstBlock === BlockId.BEDROCK) return false;
+
+    const trySlot = (px: number, py: number): boolean => {
+      const bit = 1 << px;
+      if ((world.blocks[dstIdx] as BlockId) === BlockId.AIR) {
+        world.blocks[dstIdx] = BlockId.SAND;
+        const dstBase = dstIdx * PIXELS_PER_BLOCK_SIDE;
+        for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+          world.pixelRows[dstBase + r] = 0xff;
+        }
+        world.pixelRows[dstBase + py] &= ~bit;
+        world.destroyedPixelCounts[dstIdx] = PIXELS_PER_FULL_BLOCK - 1;
+        if (world.floraMeta) world.floraMeta[dstIdx] = 0;
+        clearTileSandOverlay(world, dstIdx);
+        return true;
+      }
+      if ((world.blocks[dstIdx] as BlockId) === BlockId.SAND) {
+        const dstRow = dstIdx * PIXELS_PER_BLOCK_SIDE + py;
+        if ((world.pixelRows[dstRow] & bit) === 0) return false;
+        world.pixelRows[dstRow] &= ~bit;
+        if (world.destroyedPixelCounts[dstIdx] > 0) world.destroyedPixelCounts[dstIdx]--;
+        return true;
+      }
+      const dstRow = dstIdx * PIXELS_PER_BLOCK_SIDE + py;
+      if ((world.pixelRows[dstRow] & bit) === 0) return false;
+      if ((world.sandOverlayRows[dstRow] & bit) !== 0) return false;
+      world.sandOverlayRows[dstRow] |= bit;
+      world.sandOverlayCounts[dstIdx]++;
+      return true;
+    };
+
+    if (trySlot(prefPx, prefPy)) return true;
+    for (let py = PIXELS_PER_BLOCK_SIDE - 1; py >= 0; py--) {
+      for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+        if (trySlot(px, py)) return true;
+      }
+    }
+    return false;
+  };
+
+  for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+    const mask = world.sandOverlayRows[base + py] & 0xff;
+    if (mask === 0) continue;
+    for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+      if ((mask & (1 << px)) === 0) continue;
+      for (const [dx, dy] of tileOffsets) {
+        const nx = tx + dx;
+        const ny = ty + dy;
+        if (tryPlaceSandGrainAt(nx, ny, px, PIXELS_PER_BLOCK_SIDE - 1)) {
+          evictedCount++;
+          if (nx < minDirtyTx) minDirtyTx = nx;
+          if (nx > maxDirtyTx) maxDirtyTx = nx;
+          if (ny < minDirtyTy) minDirtyTy = ny;
+          if (ny > maxDirtyTy) maxDirtyTy = ny;
+          break;
+        }
+      }
+    }
+  }
+
+  clearTileSandOverlay(world, tileIdx);
+  return { evictedCount, minDirtyTx, maxDirtyTx, minDirtyTy, maxDirtyTy };
+}
+
+export function resetBlockPixelsIntact(world: WorldBuffers, tileIdx: number) {
+  const base = tileIdx * PIXELS_PER_BLOCK_SIDE;
+  for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+    world.pixelRows[base + r] = 0;
+  }
+  world.destroyedPixelCounts[tileIdx] = 0;
+  clearTileSandOverlay(world, tileIdx);
+  const bId = world.blocks[tileIdx] as BlockId;
+  if (BLOCK_REGISTRY[bId]?.solid) {
+    clearTileFluidPixels(world, tileIdx);
+  }
+}
+
+/**
+ * Stamps a 1-tile-thick indestructible pure-black border frame (`BlockId.BEDROCK`) around all 4
+ * outer edges of the world (`x = 0`, `x = width - 1`, `y = 0`, `y = height - 1`).
+ * When loading legacy saves (`convertLegacyInnerBedrock = true`), also converts legacy inner bottom
+ * bedrock rows (`y = height - 3`, `y = height - 2`) into normal interactable Underworld basalt so
+ * every generated tile inside the pure-black bounding box is 100% reachable and interactable.
+ */
+export function stampWorldBorderFrame(
+  world: WorldBuffers,
+  convertLegacyInnerBedrock: boolean = false
+) {
+  const { width, height, blocks, walls, floraMeta } = world;
+
+  if (convertLegacyInnerBedrock && height >= 4) {
+    for (let ty = height - 3; ty <= height - 2; ty++) {
+      const rowBase = ty * width;
+      for (let tx = 1; tx < width - 1; tx++) {
+        const idx = rowBase + tx;
+        if ((blocks[idx] as BlockId) === BlockId.BEDROCK) {
+          blocks[idx] = BlockId.BASALT;
+          if (walls[idx] === WallId.NONE) {
+            walls[idx] = WallId.BASALT_WALL;
+          }
+          if (floraMeta) floraMeta[idx] = 0;
+          resetBlockPixelsIntact(world, idx);
+        }
+      }
+    }
+  }
+
+  const stampCell = (tx: number, ty: number) => {
+    const idx = ty * width + tx;
+    blocks[idx] = BlockId.BEDROCK;
+    walls[idx] = WallId.NONE;
+    if (floraMeta) floraMeta[idx] = 0;
+    resetBlockPixelsIntact(world, idx);
+  };
+
+  for (let tx = 0; tx < width; tx++) {
+    stampCell(tx, 0);
+    stampCell(tx, height - 1);
+  }
+  for (let ty = 1; ty < height - 1; ty++) {
+    stampCell(0, ty);
+    stampCell(width - 1, ty);
+  }
+}
+
+/**
+ * Permanently reveals minimap fog-of-war tiles within `[minTx..maxTx] x [minTy..maxTy]`
+ * wherever active light meets `lightThreshold` (default 0.08 — above deep unlit 0.03 ambient floor).
+ * Also reveals immediately adjacent solid boundary faces touching a lit tile so cave walls,
+ * surface ground, and the pure-black perimeter frame outline cleanly on the minimap.
+ */
+export function markLitTilesExplored(
+  world: WorldBuffers,
+  minTx: number,
+  maxTx: number,
+  minTy: number,
+  maxTy: number,
+  lightThreshold: number = 0.08
+) {
+  const { width, height, light, blocks } = world;
+  if (!world.explored || world.explored.length !== width * height) {
+    world.explored = new Uint8Array(width * height);
+  }
+  const explored = world.explored;
+
+  const x0 = Math.max(0, minTx);
+  const x1 = Math.min(width - 1, maxTx);
+  const y0 = Math.max(0, minTy);
+  const y1 = Math.min(height - 1, maxTy);
+
+  for (let ty = y0; ty <= y1; ty++) {
+    const rowBase = ty * width;
+    for (let tx = x0; tx <= x1; tx++) {
+      const idx = rowBase + tx;
+      if (light[idx] >= lightThreshold) {
+        explored[idx] = 1;
+
+        // Reveal adjacent solid boundary faces (walls, bedrock border bars, cavern ceilings/floors)
+        if (tx > 0) {
+          const lIdx = idx - 1;
+          if (explored[lIdx] === 0 && (blocks[lIdx] as BlockId) !== BlockId.AIR) {
+            explored[lIdx] = 1;
+          }
+        }
+        if (tx < width - 1) {
+          const rIdx = idx + 1;
+          if (explored[rIdx] === 0 && (blocks[rIdx] as BlockId) !== BlockId.AIR) {
+            explored[rIdx] = 1;
+          }
+        }
+        if (ty > 0) {
+          const uIdx = idx - width;
+          if (explored[uIdx] === 0 && (blocks[uIdx] as BlockId) !== BlockId.AIR) {
+            explored[uIdx] = 1;
+          }
+        }
+        if (ty < height - 1) {
+          const dIdx = idx + width;
+          if (explored[dIdx] === 0 && (blocks[dIdx] as BlockId) !== BlockId.AIR) {
+            explored[dIdx] = 1;
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Deterministic PRNG for procedural world generation */
+class SeededRandom {
+  private state: number;
+  constructor(seed: number) {
+    this.state = seed % 2147483647;
+    if (this.state <= 0) this.state += 2147483646;
+  }
+
+  next(): number {
+    this.state = (this.state * 16807) % 2147483647;
+    return (this.state - 1) / 2147483646;
+  }
+
+  range(min: number, max: number): number {
+    return min + this.next() * (max - min);
+  }
+
+  int(min: number, max: number): number {
+    return Math.floor(this.range(min, max + 1));
+  }
+}
+
+function hash2D(x: number, y: number, seed: number): number {
+  const n = Math.sin(x * 127.1 + y * 311.7 + seed * 74.7) * 43758.5453123;
+  return n - Math.floor(n);
+}
+
+function smoothNoise2D(x: number, y: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+
+  const a = hash2D(ix, iy, seed);
+  const b = hash2D(ix + 1, iy, seed);
+  const c = hash2D(ix, iy + 1, seed);
+  const d = hash2D(ix + 1, iy + 1, seed);
+
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+
+export function fbm2D(x: number, y: number, seed: number, octaves: number = 3): number {
+  let value = 0;
+  let amplitude = 0.5;
+  let frequency = 1;
+  let maxVal = 0;
+  for (let i = 0; i < octaves; i++) {
+    value += smoothNoise2D(x * frequency, y * frequency, seed + i * 101) * amplitude;
+    maxVal += amplitude;
+    amplitude *= 0.5;
+    frequency *= 2;
+  }
+  return value / maxVal;
+}
+
+const WORLD_NAME_ADJECTIVES: readonly string[] = [
+  'Verdant',
+  'Scorched',
+  'Sunken',
+  'Whispering',
+  'Obsidian',
+  'Shimmering',
+  'Ancient',
+  'Emerald',
+  'Crimson',
+  'Starlit',
+  'Forgotten',
+  'Runic',
+  'Shattered',
+  'Amber',
+  'Misty',
+  'Hollow',
+  'Ashen',
+  'Gilded',
+  'Radiant',
+  'Wild',
+  'Silent',
+  'Golden',
+  'Twilight',
+  'Deep',
+];
+
+const WORLD_NAME_NOUNS: readonly string[] = [
+  'Reach',
+  'Frontier',
+  'Hollow',
+  'Basin',
+  'Expanse',
+  'Sanctuary',
+  'Vale',
+  'Chasm',
+  'Ridge',
+  'Wilds',
+  'Bastion',
+  'Grotto',
+  'Depths',
+  'Horizon',
+  'Spire',
+  'Thicket',
+  'Caldera',
+  'Canyon',
+  'Mire',
+  'Abyss',
+  'Haven',
+  'Crag',
+  'Highlands',
+  'Outpost',
+];
+
+/** Rolls a fresh random 5-digit world seed (10000..99999) */
+export function rollRandomFiveDigitSeed(): number {
+  return Math.floor(Math.random() * 90000) + 10000;
+}
+
+/** Generates a random two-word world name consisting of one adjective and one noun */
+export function generateRandomWorldName(): string {
+  const adj =
+    WORLD_NAME_ADJECTIVES[Math.floor(Math.random() * WORLD_NAME_ADJECTIVES.length)];
+  const noun =
+    WORLD_NAME_NOUNS[Math.floor(Math.random() * WORLD_NAME_NOUNS.length)];
+  return `${adj} ${noun}`;
+}
+
+export function getOverworldFlankBiomes(seed: number = 0): {
+  west: BiomeId;
+  center: BiomeId;
+  east: BiomeId;
+} {
+  // 32-bit Murmur3 integer finalizer + parity mix guarantees an exact 50/50 split across all integer seeds
+  let h = (seed | 0) ^ 0x9e3779b9;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const desertOnWest = ((h ^ (seed | 0)) & 1) === 0;
+  return {
+    west: desertOnWest ? 'scorched_dunes' : 'verdant_frontier',
+    center: 'grasslands',
+    east: desertOnWest ? 'verdant_frontier' : 'scorched_dunes',
+  };
+}
+
+/** Determine active biome from tile coordinates (3 Overworld, 2 Underground, 1 Lowest Level) */
+export function getBiomeAtTile(
+  tx: number,
+  ty: number,
+  width: number = WORLD_WIDTH,
+  height: number = WORLD_HEIGHT,
+  seed: number = 0
+): BiomeId {
+  const underworldThreshold = Math.floor(height * 0.81);
+  const undergroundThreshold = Math.floor(height * 0.31);
+
+  if (ty >= underworldThreshold) {
+    return 'obsidian_underworld';
+  }
+
+  if (ty >= undergroundThreshold) {
+    const splitX = width * 0.5 + Math.sin(ty * 0.12) * 18;
+    if (ty >= Math.floor(height * 0.56) || tx >= splitX) {
+      return 'mycelial_abyss';
+    }
+    return 'crystal_grottos';
+  }
+
+  const flanks = getOverworldFlankBiomes(seed);
+  if (tx < width * 0.31) {
+    return flanks.west;
+  }
+  if (tx > width * 0.69) {
+    return flanks.east;
+  }
+  return flanks.center;
+}
+
+function isIntactSolidTile(world: WorldBuffers, tx: number, ty: number): boolean {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return false;
+  const idx = ty * world.width + tx;
+  const bId = world.blocks[idx] as BlockId;
+  if (bId === BlockId.AIR) return false;
+  return Boolean(BLOCK_REGISTRY[bId]?.solid) && world.destroyedPixelCounts[idx] === 0;
+}
+
+/**
+ * STAGE 1: Sculpt surface heightmap, spawn plateau, bedrock, and biome strata blocks/walls.
+ */
+export function createWorldStage1SculptTerrainAndStrata(
+  seedInput: number = Date.now() % 100000,
+  width: number = WORLD_WIDTH,
+  height: number = WORLD_HEIGHT
+): WorldBuffers {
+  const size = width * height;
+
+  const blocks = new Uint8Array(size);
+  const walls = new Uint8Array(size);
+  const pixelRows = new Uint16Array(size * PIXELS_PER_BLOCK_SIDE);
+  const destroyedPixelCounts = new Uint16Array(size);
+  const sandOverlayRows = new Uint8Array(size * PIXELS_PER_BLOCK_SIDE);
+  const sandOverlayCounts = new Uint8Array(size);
+  const fluidPixels = new Uint8Array(size * PIXELS_PER_FULL_BLOCK);
+  const fluids = new Float32Array(size);
+  const fluidTypes = new Uint8Array(size);
+  const floraMeta = new Uint8Array(size);
+  const light = new Float32Array(size);
+  const explored = new Uint8Array(size);
+  const surfaceHeights = new Int16Array(width);
+
+  const baseSurfaceY = Math.floor(height * 0.16);
+
+  const flanks = getOverworldFlankBiomes(seedInput);
+  const desertOnWest = flanks.west === 'scorched_dunes';
+  const westBoundaryX = Math.floor(width * 0.31);
+  const eastBoundaryX = Math.floor(width * 0.69);
+  const desertBoundaryX = desertOnWest ? westBoundaryX : eastBoundaryX;
+  const upperCavernLimitY = Math.floor(height * 0.56);
+
+  for (let x = 0; x < width; x++) {
+    const n1 = fbm2D(x * 0.032, 0, seedInput, 3);
+    const n2 = fbm2D(x * 0.1, 10, seedInput + 77, 2);
+    const standardOffset = (n1 - 0.5) * 22 + (n2 - 0.5) * 7;
+
+    // Sweeping wind-sculpted rolling dunes across Scorched Dunes (west or east depending on seed)
+    const duneBlend = desertOnWest
+      ? Math.max(0, Math.min(1, (westBoundaryX + 6 - x) / 14))
+      : Math.max(0, Math.min(1, (x - (eastBoundaryX - 6)) / 14));
+    const duneWave =
+      Math.sin(x * 0.048 + (seedInput % 31) * 0.4) * 4.4 +
+      Math.sin(x * 0.024 + 1.4) * 3.2 +
+      (fbm2D(x * 0.036, 5, seedInput + 313, 2) - 0.5) * 3.2;
+
+    const blendedOffset = Math.round(
+      standardOffset * (1 - duneBlend * 0.78) + duneWave * (duneBlend * 0.9)
+    );
+    surfaceHeights[x] = Math.max(18, Math.min(baseSurfaceY + 18, baseSurfaceY + blendedOffset));
+  }
+
+  const centerX = Math.floor(width * 0.5);
+  const spawnSurfaceY = surfaceHeights[centerX];
+  for (let x = centerX - 8; x <= centerX + 8; x++) {
+    if (x >= 0 && x < width) {
+      surfaceHeights[x] = spawnSurfaceY;
+    }
+  }
+
+  for (let x = 0; x < width; x++) {
+    const surfY = surfaceHeights[x];
+    // 14–20 tiles of deep loose desert sand, tapering organically at the interior frontier edge
+    const rawDesertSandDepth =
+      14 + Math.round(fbm2D(x * 0.055, 3, seedInput + 411, 2) * 6);
+    const distIntoDesert = desertOnWest ? desertBoundaryX - x : x - desertBoundaryX;
+    const edgeTaper =
+      distIntoDesert <= 7
+        ? Math.max(0, Math.min(1, (distIntoDesert + 2) / 9))
+        : 1;
+    const localSandDepth = Math.max(
+      4,
+      Math.round(rawDesertSandDepth * (0.35 + 0.65 * edgeTaper))
+    );
+    // Deeper loam soil layer in the central Grasslands biome (14–18 tiles)
+    const grasslandsDirtDepth =
+      14 + Math.round(fbm2D(x * 0.06, 7, seedInput + 517, 2) * 4);
+
+    for (let y = 0; y < height; y++) {
+      const idx = y * width + x;
+      // Background walls remain empty until after granular sand finishes settling into equilibrium
+      walls[idx] = WallId.NONE;
+
+      if (y === 0 || y === height - 1 || x === 0 || x === width - 1) {
+        blocks[idx] = BlockId.BEDROCK;
+        continue;
+      }
+
+      if (y < surfY) {
+        blocks[idx] = BlockId.AIR;
+        continue;
+      }
+
+      const depth = y - surfY;
+      const biome = getBiomeAtTile(x, y, width, height, seedInput);
+
+      // Organic noise-feathered interior edge for subterranean desert sandstone upper caverns
+      const desertSubEdgeX =
+        desertBoundaryX +
+        Math.round((fbm2D(x * 0.035, y * 0.045, seedInput + 619, 2) - 0.5) * 14);
+      const isUnderDesertUpperCavern = desertOnWest
+        ? x < desertSubEdgeX && y < upperCavernLimitY
+        : x > desertSubEdgeX && y < upperCavernLimitY;
+      const inSandDepthBand = desertOnWest
+        ? x < desertBoundaryX + 1 && depth < localSandDepth
+        : x > desertBoundaryX - 1 && depth < localSandDepth;
+
+      if (biome === 'scorched_dunes' || isUnderDesertUpperCavern) {
+        if (inSandDepthBand) {
+          blocks[idx] = BlockId.SAND;
+        } else {
+          blocks[idx] = BlockId.SANDSTONE;
+        }
+      } else if (biome === 'frostpeak_tundra') {
+        blocks[idx] = depth < 6 ? BlockId.SNOW : BlockId.PERMAFROST;
+      } else if (biome === 'grasslands') {
+        if (depth === 0) {
+          blocks[idx] = BlockId.GRASS;
+        } else if (depth < grasslandsDirtDepth) {
+          blocks[idx] = BlockId.DIRT;
+        } else {
+          blocks[idx] = BlockId.STONE;
+        }
+      } else if (biome === 'verdant_frontier') {
+        if (depth === 0) {
+          blocks[idx] = BlockId.GRASS;
+        } else if (depth < 7) {
+          blocks[idx] = BlockId.DIRT;
+        } else {
+          blocks[idx] = BlockId.STONE;
+        }
+      } else if (biome === 'crystal_grottos') {
+        blocks[idx] = BlockId.STONE;
+      } else if (biome === 'mycelial_abyss') {
+        const fungalNoise = fbm2D(x * 0.12, y * 0.12, seedInput + 303, 2);
+        blocks[idx] = fungalNoise > 0.42 ? BlockId.FUNGAL_SOIL : BlockId.STONE;
+      } else if (biome === 'obsidian_underworld') {
+        const obsNoise = fbm2D(x * 0.14, y * 0.14, seedInput + 505, 2);
+        blocks[idx] = obsNoise > 0.68 ? BlockId.OBSIDIAN : BlockId.BASALT;
+      }
+    }
+  }
+
+  // Reserve West & East map-edge portal zones for future biome-grouped realm teleporters
+  const westAnchorTx = Math.floor(MAP_EDGE_PORTAL_RESERVED_TILES * 0.5);
+  const eastAnchorTx = width - 1 - Math.floor(MAP_EDGE_PORTAL_RESERVED_TILES * 0.5);
+  const edgePortalReservations: [MapEdgePortalReservation, MapEdgePortalReservation] = [
+    {
+      side: 'west',
+      reservedMinTx: 0,
+      reservedMaxTx: MAP_EDGE_PORTAL_RESERVED_TILES - 1,
+      anchorSurfaceTy: surfaceHeights[westAnchorTx],
+      targetBiomeGroup: desertOnWest ? 'arid_badlands_cluster' : 'frontier_overworld_hub',
+      isGenerated: false,
+    },
+    {
+      side: 'east',
+      reservedMinTx: width - MAP_EDGE_PORTAL_RESERVED_TILES,
+      reservedMaxTx: width - 1,
+      anchorSurfaceTy: surfaceHeights[eastAnchorTx],
+      targetBiomeGroup: desertOnWest ? 'frontier_overworld_hub' : 'arid_badlands_cluster',
+      isGenerated: false,
+    },
+  ];
+
+  return {
+    width,
+    height,
+    seed: seedInput,
+    blocks,
+    walls,
+    pixelRows,
+    destroyedPixelCounts,
+    sandOverlayRows,
+    sandOverlayCounts,
+    fluidPixels,
+    fluids,
+    fluidTypes,
+    floraMeta,
+    light,
+    explored,
+    surfaceHeights,
+    spawnX: centerX * TILE_SIZE,
+    spawnY: (spawnSurfaceY - 4) * TILE_SIZE,
+    edgePortalReservations,
+  };
+}
+
+/**
+ * STAGE 2: Carve underground caverns, starter worm tunnel, and biome ore veins.
+ */
+export function runWorldStage2CarveCavernsAndOres(world: WorldBuffers) {
+  const { width, height, seed: seedInput, blocks, walls, surfaceHeights } = world;
+  const centerX = Math.floor(width * 0.5);
+
+  for (let x = 1; x < width - 1; x++) {
+    const surfY = surfaceHeights[x];
+    for (let y = surfY + 1; y < height - 1; y++) {
+      const idx = y * width + x;
+      const depth = y - surfY;
+      const biome = getBiomeAtTile(x, y, width, height, seedInput);
+
+      const currentBlock = blocks[idx] as BlockId;
+      // Preserve loose desert sand beds and a protective containment margin (3 tiles beneath
+      // and 2 tiles laterally across sandstone, dirt, or stone) so caves next to the desert
+      // never accidentally breach sideways and continuously drain the dunes on worldgen.
+      let nearLooseSandContainment = currentBlock === BlockId.SAND;
+      if (!nearLooseSandContainment) {
+        const minCheckX = Math.max(1, x - 2);
+        const maxCheckX = Math.min(width - 2, x + 2);
+        const minCheckY = Math.max(1, y - 3);
+        for (let cy = minCheckY; cy <= y && !nearLooseSandContainment; cy++) {
+          const checkRow = cy * width;
+          for (let cx = minCheckX; cx <= maxCheckX; cx++) {
+            if ((blocks[checkRow + cx] as BlockId) === BlockId.SAND) {
+              nearLooseSandContainment = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!nearLooseSandContainment && depth > 5) {
+        const caveNoise = fbm2D(x * 0.07, y * 0.08, seedInput + 999, 3);
+        const tunnelNoise = Math.abs(fbm2D(x * 0.042, y * 0.042, seedInput + 1337, 2) - 0.5);
+
+        let caveThreshold = 0.61;
+        if (biome === 'crystal_grottos' || biome === 'mycelial_abyss') caveThreshold = 0.57;
+        else if (biome === 'obsidian_underworld') caveThreshold = 0.52;
+
+        if (caveNoise > caveThreshold || (tunnelNoise < 0.044 && depth > 8)) {
+          blocks[idx] = BlockId.AIR;
+          continue;
+        }
+      }
+
+      // Never embed solid ore veins inside loose flowing SAND — ores generate in Sandstone & deep rock
+      if (blocks[idx] !== BlockId.AIR && blocks[idx] !== BlockId.SAND && depth > 3) {
+        const oreNoiseA = fbm2D(x * 0.18, y * 0.18, seedInput + 2020, 2);
+        const oreNoiseB = fbm2D(x * 0.21, y * 0.21, seedInput + 4040, 2);
+        const isDesertSandstone = (blocks[idx] as BlockId) === BlockId.SANDSTONE;
+
+        if (isDesertSandstone) {
+          if (oreNoiseA > 0.71) blocks[idx] = BlockId.COPPER_ORE;
+          else if (oreNoiseB > 0.73) blocks[idx] = BlockId.IRON_ORE;
+          else if (y > Math.floor(height * 0.34) && oreNoiseA < 0.25) blocks[idx] = BlockId.QUARTZ_CRYSTAL;
+        } else if (
+          biome === 'grasslands' ||
+          biome === 'verdant_frontier' ||
+          biome === 'scorched_dunes'
+        ) {
+          if (oreNoiseA > 0.71) blocks[idx] = BlockId.COPPER_ORE;
+          else if (depth > 13 && oreNoiseB > 0.73) blocks[idx] = BlockId.IRON_ORE;
+        } else if (biome === 'frostpeak_tundra') {
+          if (oreNoiseA > 0.71) blocks[idx] = BlockId.CRYO_ORE;
+          else if (oreNoiseB > 0.74) blocks[idx] = BlockId.IRON_ORE;
+        } else if (biome === 'crystal_grottos') {
+          if (oreNoiseA > 0.69) blocks[idx] = BlockId.QUARTZ_CRYSTAL;
+          else if (oreNoiseB > 0.73) blocks[idx] = BlockId.MYTHRIL_ORE;
+          else if (oreNoiseA < 0.26) blocks[idx] = BlockId.IRON_ORE;
+        } else if (biome === 'mycelial_abyss') {
+          if (oreNoiseA > 0.69) blocks[idx] = BlockId.SPORE_CAP;
+          else if (oreNoiseB > 0.73) blocks[idx] = BlockId.COBALT_ORE;
+          else if (oreNoiseA < 0.25) blocks[idx] = BlockId.MYTHRIL_ORE;
+        } else if (biome === 'obsidian_underworld') {
+          if (oreNoiseA > 0.71) blocks[idx] = BlockId.INFERNAL_ORE;
+          else if (oreNoiseB > 0.73) blocks[idx] = BlockId.OBSIDIAN;
+        }
+      }
+    }
+  }
+
+  // Starter cave entrance near spawn plateau (walls are applied cleanly after sand settles)
+  let wormX = centerX + 16;
+  let wormY = surfaceHeights[wormX];
+  for (let step = 0; step < 115; step++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        const tx = Math.floor(wormX + dx);
+        const ty = Math.floor(wormY + dy);
+        if (tx > 2 && tx < width - 2 && ty > 2 && ty < height - 5) {
+          blocks[ty * width + tx] = BlockId.AIR;
+        }
+      }
+    }
+    wormX += Math.sin(step * 0.25) * 1.4;
+    wormY += 0.85;
+  }
+
+  // Carve organic 8x8 pixel slopes, beveled cliff edges, and cavern wall contours (~65-75% of exposed edges)
+  carveOrganicPixelSlopesAndCliffs(world);
+}
+
+/**
+ * Carves random 8x8 pixel slopes, beveled cliff edges, and rugged cavern ceilings into ~65-75%
+ * of exposed solid blocks while keeping the spawn plateau flat and preserving ~25-35% square blocks.
+ */
+function carveOrganicPixelSlopesAndCliffs(world: WorldBuffers) {
+  const { width, height, seed: seedInput, blocks, surfaceHeights } = world;
+  const centerX = Math.floor(width * 0.5);
+
+  const isSolid = (tx: number, ty: number): boolean => {
+    if (tx < 0 || tx >= width || ty < 0 || ty >= height) return true;
+    const bId = blocks[ty * width + tx] as BlockId;
+    return bId !== BlockId.AIR && Boolean(BLOCK_REGISTRY[bId]?.solid);
+  };
+
+  for (let ty = 10; ty < height - 5; ty++) {
+    for (let tx = 3; tx < width - 3; tx++) {
+      const idx = ty * width + tx;
+      const bId = blocks[idx] as BlockId;
+      if (
+        bId === BlockId.AIR ||
+        bId === BlockId.BEDROCK ||
+        bId === BlockId.SAND ||
+        !BLOCK_REGISTRY[bId]?.solid
+      ) {
+        continue;
+      }
+
+      // Keep the immediate spawn plateau crisp and level for clean starting footing
+      const surfY = surfaceHeights[tx];
+      if (Math.abs(tx - centerX) <= 10 && ty <= surfY + 2) {
+        continue;
+      }
+
+      // Protect surface lake valley floor/rim columns so surface water basins stay watertight
+      if (
+        (Math.abs(tx - (centerX - 34)) <= 8 || Math.abs(tx - (centerX + 42)) <= 8) &&
+        ty >= surfY - 1 &&
+        ty <= surfY + 5
+      ) {
+        continue;
+      }
+
+      const topAir = !isSolid(tx, ty - 1);
+      const bottomAir = !isSolid(tx, ty + 1);
+      const leftAir = !isSolid(tx - 1, ty);
+      const rightAir = !isSolid(tx + 1, ty);
+
+      if (!topAir && !bottomAir && !leftAir && !rightAir) {
+        continue;
+      }
+
+      const roll = Math.floor(hash2D(tx, ty, seedInput + 8191) * 100);
+      const variant = Math.floor(hash2D(tx * 3, ty * 5, seedInput + 3137) * 3); // 0, 1, 2 slope styles
+
+      // 1. Top Exposed Surface / Ledge Corners -> Walkable Diagonal Pixel Slopes (~70% chance)
+      if (topAir) {
+        if (leftAir && !rightAir) {
+          if (roll < 72) {
+            for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+              // Carve upper-left triangle so right neighbor connects smoothly down to left ground
+              const jitter = ((tx + py * 3 + variant) & 1) === 0 ? 0 : 1;
+              const carveCols =
+                variant === 0
+                  ? Math.max(0, 7 - py) // clean 45-deg walkable diagonal
+                  : variant === 1
+                  ? Math.max(0, 6 - Math.floor(py * 0.85) + (py < 3 ? jitter : 0)) // weathered sandstone/cliff ramp
+                  : Math.max(0, 5 - Math.floor(py * 0.75)); // steeper beveled shoulder
+              for (let px = 0; px < Math.min(PIXELS_PER_BLOCK_SIDE, carveCols); px++) {
+                setBlockPixelDestroyed(world, idx, px, py);
+              }
+            }
+          }
+          continue;
+        }
+
+        if (rightAir && !leftAir) {
+          if (roll < 72) {
+            for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+              const jitter = ((tx + py * 3 + variant) & 1) === 0 ? 0 : 1;
+              const carveCols =
+                variant === 0
+                  ? Math.max(0, 7 - py)
+                  : variant === 1
+                  ? Math.max(0, 6 - Math.floor(py * 0.85) + (py < 3 ? jitter : 0))
+                  : Math.max(0, 5 - Math.floor(py * 0.75));
+              const startPx = PIXELS_PER_BLOCK_SIDE - Math.min(PIXELS_PER_BLOCK_SIDE, carveCols);
+              for (let px = startPx; px < PIXELS_PER_BLOCK_SIDE; px++) {
+                setBlockPixelDestroyed(world, idx, px, py);
+              }
+            }
+          }
+          continue;
+        }
+
+        if (leftAir && rightAir) {
+          // Isolated top pinnacle / ridge tip -> round off both shoulders (~70% chance)
+          if (roll < 70) {
+            for (let py = 0; py < 4; py++) {
+              const edgeCut = Math.max(1, 3 - py);
+              for (let px = 0; px < edgeCut; px++) {
+                setBlockPixelDestroyed(world, idx, px, py);
+                setBlockPixelDestroyed(world, idx, PIXELS_PER_BLOCK_SIDE - 1 - px, py);
+              }
+            }
+          }
+          continue;
+        }
+
+        // Flat top surface spanning between neighbors: occasionally chip 1px surface divot (~24%) for natural undulation
+        if (roll < 24 && Math.abs(tx - centerX) > 12) {
+          const startPx = 1 + (roll % 4);
+          const span = 2 + (variant % 3);
+          for (let px = startPx; px < Math.min(7, startPx + span); px++) {
+            setBlockPixelDestroyed(world, idx, px, 0);
+          }
+        }
+        continue;
+      }
+
+      // 2. Cave Ceilings & Overhang Undersides -> Diagonal Ceiling Bevels (~68% chance)
+      if (bottomAir) {
+        if (leftAir && !rightAir && roll < 68) {
+          for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+            const invPy = PIXELS_PER_BLOCK_SIDE - 1 - py;
+            const carveCols =
+              variant === 0
+                ? Math.max(0, 6 - invPy)
+                : Math.max(0, 5 - Math.floor(invPy * 0.75));
+            for (let px = 0; px < Math.min(PIXELS_PER_BLOCK_SIDE, carveCols); px++) {
+              setBlockPixelDestroyed(world, idx, px, py);
+            }
+          }
+          continue;
+        }
+
+        if (rightAir && !leftAir && roll < 68) {
+          for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+            const invPy = PIXELS_PER_BLOCK_SIDE - 1 - py;
+            const carveCols =
+              variant === 0
+                ? Math.max(0, 6 - invPy)
+                : Math.max(0, 5 - Math.floor(invPy * 0.75));
+            const startPx = PIXELS_PER_BLOCK_SIDE - Math.min(PIXELS_PER_BLOCK_SIDE, carveCols);
+            for (let px = startPx; px < PIXELS_PER_BLOCK_SIDE; px++) {
+              setBlockPixelDestroyed(world, idx, px, py);
+            }
+          }
+          continue;
+        }
+
+        if (leftAir && rightAir && roll < 70) {
+          for (let py = 4; py < PIXELS_PER_BLOCK_SIDE; py++) {
+            const edgeCut = Math.max(1, py - 4);
+            for (let px = 0; px < edgeCut; px++) {
+              setBlockPixelDestroyed(world, idx, px, py);
+              setBlockPixelDestroyed(world, idx, PIXELS_PER_BLOCK_SIDE - 1 - px, py);
+            }
+          }
+          continue;
+        }
+
+        // Rugged cavern ceiling notches (~42% of flat cave ceilings)
+        if (roll < 42) {
+          const notchLeft = (roll & 1) === 0;
+          const notchWidth = 2 + variant;
+          for (let i = 0; i < notchWidth; i++) {
+            const px = notchLeft ? i : PIXELS_PER_BLOCK_SIDE - 1 - i;
+            setBlockPixelDestroyed(world, idx, px, PIXELS_PER_BLOCK_SIDE - 1);
+            if (i === 0 && variant > 0) {
+              setBlockPixelDestroyed(world, idx, px, PIXELS_PER_BLOCK_SIDE - 2);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 3. Vertical Cliff Faces & Cave Walls -> Weathered Vertical Facets (~66% chance)
+      if ((leftAir || rightAir) && roll < 66) {
+        const carveLeft = leftAir && (!rightAir || (roll & 1) === 0);
+        const startRow = variant === 0 ? 0 : 2;
+        const endRow = variant === 1 ? 6 : 8;
+        for (let py = startRow; py < endRow; py++) {
+          const depthPx =
+            ((py + tx + variant) % 3 === 0 ? 2 : 1) +
+            (py === 0 || py === 7 ? 1 : 0);
+          for (let d = 0; d < Math.min(3, depthPx); d++) {
+            const px = carveLeft ? d : PIXELS_PER_BLOCK_SIDE - 1 - d;
+            setBlockPixelDestroyed(world, idx, px, py);
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Carves dedicated U-shaped sealed basin pockets into thick solid cavern floors and surface valleys
+ * so that alongside natural enclosed floor basins, every biome has well-formed fluid reservoirs
+ * bounded on left, right, and bottom by solid blocks with open air above.
+ */
+function carveDedicatedSealedBasinPockets(world: WorldBuffers, rng: SeededRandom) {
+  const { width, height, blocks, surfaceHeights } = world;
+  const centerX = Math.floor(width * 0.5);
+
+  const isSolidBlockId = (tx: number, ty: number): boolean => {
+    if (tx < 0 || tx >= width || ty < 0 || ty >= height) return false;
+    const bId = blocks[ty * width + tx] as BlockId;
+    return bId !== BlockId.AIR && Boolean(BLOCK_REGISTRY[bId]?.solid);
+  };
+
+  // 1. Carve 1-2 dedicated surface lake basins in Grasslands / Verdant Frontier (west/east of spawn plateau)
+  const surfaceLakeCandidates = [centerX - 34, centerX + 42];
+  for (const lakeCenterTx of surfaceLakeCandidates) {
+    if (lakeCenterTx < 24 || lakeCenterTx >= width - 24) continue;
+    const lakeBiome = getBiomeAtTile(
+      lakeCenterTx,
+      surfaceHeights[lakeCenterTx],
+      width,
+      height,
+      world.seed
+    );
+    if (lakeBiome !== 'grasslands' && lakeBiome !== 'verdant_frontier') {
+      continue;
+    }
+
+    const halfW = 5;
+    const leftTx = lakeCenterTx - halfW;
+    const rightTx = lakeCenterTx + halfW;
+    let rimTy = surfaceHeights[leftTx];
+    for (let tx = leftTx; tx <= rightTx; tx++) {
+      rimTy = Math.max(rimTy, surfaceHeights[tx]);
+    }
+    const basinDepth = 2;
+
+    // Ensure solid bounding walls at leftTx - 1, rightTx + 1 and solid floor at rimTy + basinDepth
+    let canCarveSurfaceBasin = true;
+    for (let ty = rimTy; ty <= rimTy + basinDepth + 1; ty++) {
+      for (let tx = leftTx - 2; tx <= rightTx + 2; tx++) {
+        if (!isSolidBlockId(tx, ty)) {
+          canCarveSurfaceBasin = false;
+          break;
+        }
+      }
+      if (!canCarveSurfaceBasin) break;
+    }
+
+    if (canCarveSurfaceBasin) {
+      for (let ty = rimTy - 3; ty < rimTy + basinDepth; ty++) {
+        if (ty < 2) continue;
+        for (let tx = leftTx; tx <= rightTx; tx++) {
+          const cIdx = ty * width + tx;
+          blocks[cIdx] = BlockId.AIR;
+          world.destroyedPixelCounts[cIdx] = 0;
+          const rowBase = cIdx * PIXELS_PER_BLOCK_SIDE;
+          for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+            world.pixelRows[rowBase + r] = 0;
+          }
+        }
+      }
+      // Guarantee basin walls and floor remain 100% intact for watertight lakes
+      for (let ty = rimTy; ty <= rimTy + basinDepth; ty++) {
+        resetBlockPixelsIntact(world, ty * width + (leftTx - 1));
+        resetBlockPixelsIntact(world, ty * width + (rightTx + 1));
+      }
+      for (let tx = leftTx - 1; tx <= rightTx + 1; tx++) {
+        resetBlockPixelsIntact(world, (rimTy + basinDepth) * width + tx);
+      }
+    }
+  }
+
+  // 2. Carve dedicated underground U-shaped basin pockets into thick solid cavern floors
+  const minUndergroundY = Math.floor(height * 0.33);
+  for (let ty = minUndergroundY; ty < height - 7; ty += 5) {
+    for (let tx = 14; tx < width - 14; tx += 9) {
+      // Look for an open cavern floor: air at (tx, ty - 1) and solid at (tx, ty)
+      if (blocks[(ty - 1) * width + tx] !== BlockId.AIR || !isSolidBlockId(tx, ty)) {
+        continue;
+      }
+
+      const halfW = rng.int(2, 4);
+      const basinDepth = rng.int(2, 3);
+      const leftTx = tx - halfW;
+      const rightTx = tx + halfW;
+
+      // Every tile above the carved pocket [leftTx .. rightTx] at ty - 1 must be open air
+      let hasOpenAirHeadspace = true;
+      for (let cx = leftTx; cx <= rightTx; cx++) {
+        if (blocks[(ty - 1) * width + cx] !== BlockId.AIR) {
+          hasOpenAirHeadspace = false;
+          break;
+        }
+      }
+      if (!hasOpenAirHeadspace) continue;
+
+      // Every tile in [leftTx - 2 .. rightTx + 2] x [ty .. ty + basinDepth + 1] must be solid rock
+      let hasSolidContainer = true;
+      for (let cy = ty; cy <= ty + basinDepth + 1; cy++) {
+        for (let cx = leftTx - 2; cx <= rightTx + 2; cx++) {
+          if (!isSolidBlockId(cx, cy)) {
+            hasSolidContainer = false;
+            break;
+          }
+        }
+        if (!hasSolidContainer) break;
+      }
+      if (!hasSolidContainer) continue;
+
+      // Carve the interior [leftTx .. rightTx] x [ty .. ty + basinDepth - 1] to open air
+      for (let cy = ty; cy < ty + basinDepth; cy++) {
+        for (let cx = leftTx; cx <= rightTx; cx++) {
+          const cIdx = cy * width + cx;
+          blocks[cIdx] = BlockId.AIR;
+          world.destroyedPixelCounts[cIdx] = 0;
+          const rowBase = cIdx * PIXELS_PER_BLOCK_SIDE;
+          for (let r = 0; r < PIXELS_PER_BLOCK_SIDE; r++) {
+            world.pixelRows[rowBase + r] = 0;
+          }
+        }
+      }
+      // Guarantee basin side walls and floor are intact (0 carved pixels) so basins never leak
+      for (let cy = ty; cy <= ty + basinDepth; cy++) {
+        resetBlockPixelsIntact(world, cy * width + (leftTx - 1));
+        resetBlockPixelsIntact(world, cy * width + (rightTx + 1));
+      }
+      for (let cx = leftTx - 1; cx <= rightTx + 1; cx++) {
+        resetBlockPixelsIntact(world, (ty + basinDepth) * width + cx);
+      }
+      tx = rightTx + 6;
+    }
+  }
+}
+
+/**
+ * Fills enclosed floor basins bottom-up row-by-row (combining natural enclosed cave/surface floor basins
+ * and dedicated carved basin pockets) and enforces the strict neighbor context rule:
+ * - Every fluid cell must neighbor an intact solid block or same-type fluid on its left, right, and bottom.
+ * - Empty air is allowed ONLY above the flat top surface of the fluid pool.
+ */
+function fillEnclosedFluidBasinsBottomUp(world: WorldBuffers) {
+  const { width, height, seed: seedInput, blocks, fluids, fluidTypes, surfaceHeights } = world;
+  const centerX = Math.floor(width * 0.5);
+
+  // Bottom-up row scan so lower rows of a basin are filled before upper rows
+  for (let ty = height - 2; ty >= 14; ty--) {
+    let tx = 1;
+    while (tx < width - 1) {
+      const idx = ty * width + tx;
+      if (blocks[idx] !== BlockId.AIR || fluids[idx] > 0) {
+        tx++;
+        continue;
+      }
+
+      // Must be bounded on the left by an intact solid block
+      if (!isIntactSolidTile(world, tx - 1, ty)) {
+        while (tx < width - 1 && blocks[ty * width + tx] === BlockId.AIR) {
+          tx++;
+        }
+        continue;
+      }
+
+      const leftTx = tx;
+      while (tx < width - 1 && blocks[ty * width + tx] === BlockId.AIR && fluids[ty * width + tx] === 0) {
+        tx++;
+      }
+      const rightTx = tx - 1;
+      const spanWidth = rightTx - leftTx + 1;
+
+      // Must be bounded on the right by an intact solid block
+      if (!isIntactSolidTile(world, rightTx + 1, ty) || spanWidth < 2 || spanWidth > 28) {
+        continue;
+      }
+
+      // Check 1 (Bottom Support): Every cell in [leftTx .. rightTx] at ty + 1 must be intact solid OR already filled fluid
+      let bottomSupported = true;
+      let inheritedFluidType: FluidType = FluidType.NONE;
+      let allSolidBelow = true;
+
+      for (let cx = leftTx; cx <= rightTx; cx++) {
+        const belowIdx = (ty + 1) * width + cx;
+        const belowFluidVol = fluids[belowIdx];
+        if (belowFluidVol >= 0.99) {
+          allSolidBelow = false;
+          const bType = fluidTypes[belowIdx] as FluidType;
+          if (inheritedFluidType === FluidType.NONE) {
+            inheritedFluidType = bType;
+          } else if (inheritedFluidType !== bType) {
+            bottomSupported = false;
+            break;
+          }
+        } else if (!isIntactSolidTile(world, cx, ty + 1)) {
+          bottomSupported = false;
+          break;
+        }
+      }
+      if (!bottomSupported) continue;
+
+      // Check 2 (Empty Air Strictly On Top): Every cell in [leftTx .. rightTx] at ty - 1 must be empty air
+      let topIsPureAir = true;
+      for (let cx = leftTx; cx <= rightTx; cx++) {
+        const aboveIdx = (ty - 1) * width + cx;
+        if (blocks[aboveIdx] !== BlockId.AIR || fluids[aboveIdx] > 0) {
+          topIsPureAir = false;
+          break;
+        }
+      }
+      if (!topIsPureAir) continue;
+
+      // Measure current fluid depth below this row
+      const midTx = (leftTx + rightTx) >> 1;
+      let existingDepth = 0;
+      for (let dy = 1; dy <= 6 && ty + dy < height - 3; dy++) {
+        if (fluids[(ty + dy) * width + midTx] >= 0.99) {
+          existingDepth++;
+        } else {
+          break;
+        }
+      }
+
+      const surfY = surfaceHeights[midTx];
+      const biome = getBiomeAtTile(midTx, ty, width, height, seedInput);
+      let targetFluid: FluidType = FluidType.NONE;
+      let maxBasinDepth = 0;
+
+      if (ty <= surfY + 2) {
+        // Surface lake basin in Grasslands / Verdant Frontier (away from spawn plateau and starter cave entrance)
+        if (
+          (biome === 'grasslands' || biome === 'verdant_frontier') &&
+          Math.abs(midTx - centerX) > 18 &&
+          Math.abs(midTx - (centerX + 16)) > 8
+        ) {
+          targetFluid = FluidType.WATER;
+          maxBasinDepth = 2;
+        }
+      } else {
+        // Underground basin
+        const basinHash = hash2D(leftTx, ty + existingDepth, seedInput + 707);
+        if (biome === 'obsidian_underworld' && ty > Math.floor(height * 0.85)) {
+          if ( !allSolidBelow || basinHash > 0.18 ) {
+            targetFluid = FluidType.MAGMA;
+            maxBasinDepth = 3;
+          }
+        } else if (biome === 'mycelial_abyss' && ty > Math.floor(height * 0.54)) {
+          if ( !allSolidBelow || basinHash > 0.35 ) {
+            targetFluid = FluidType.ACID;
+            maxBasinDepth = 3;
+          }
+        } else if (biome === 'crystal_grottos' && ty > surfY + 8) {
+          if ( !allSolidBelow || basinHash > 0.32 ) {
+            targetFluid = FluidType.WATER;
+            maxBasinDepth = 3;
+          }
+        }
+      }
+
+      if (inheritedFluidType !== FluidType.NONE) {
+        targetFluid = inheritedFluidType;
+      }
+
+      if (targetFluid === FluidType.NONE || existingDepth >= maxBasinDepth) {
+        continue;
+      }
+
+      // Fill entire enclosed horizontal span [leftTx .. rightTx] with 1.0 (64/64 sub-pixels)
+      for (let cx = leftTx; cx <= rightTx; cx++) {
+        const fIdx = ty * width + cx;
+        fluids[fIdx] = 1.0;
+        fluidTypes[fIdx] = targetFluid;
+      }
+    }
+  }
+}
+
+/**
+ * Strictly validates that every generated fluid tile in the world satisfies:
+ * 1. Bottom neighbor (ty + 1) is an intact solid block OR same-type fluid (volume === 1.0).
+ * 2. Left (tx - 1) and Right (tx + 1) neighbors are intact solid blocks OR same-type fluid (volume === 1.0).
+ * 3. Top neighbor (ty - 1) is same-type fluid (volume === 1.0) OR empty air (BlockId.AIR with volume === 0).
+ * 4. If any tile in a horizontal fluid span has empty air on top (ty - 1), every tile in that connected
+ *    horizontal span must also have empty air on top (flat hydrostatic water table).
+ */
+export function enforceStrictFluidContextOnGeneration(world: WorldBuffers) {
+  const { width, height, blocks, fluids, fluidTypes } = world;
+  let changed = true;
+  let guard = 0;
+
+  while (changed && guard < 32) {
+    changed = false;
+    guard++;
+
+    for (let ty = 1; ty < height - 1; ty++) {
+      let tx = 1;
+      while (tx < width - 1) {
+        const idx = ty * width + tx;
+        const fType = fluidTypes[idx] as FluidType;
+        if (fluids[idx] <= 0 || fType === FluidType.NONE) {
+          tx++;
+          continue;
+        }
+
+        // Find connected horizontal fluid span [leftTx .. rightTx] of fType on row ty
+        const leftTx = tx;
+        while (
+          tx < width - 1 &&
+          fluids[ty * width + tx] > 0 &&
+          (fluidTypes[ty * width + tx] as FluidType) === fType
+        ) {
+          tx++;
+        }
+        const rightTx = tx - 1;
+
+        let spanValid = true;
+
+        // Rule A: Left boundary (leftTx - 1, ty) and Right boundary (rightTx + 1, ty) must be intact solid blocks
+        if (!isIntactSolidTile(world, leftTx - 1, ty) || !isIntactSolidTile(world, rightTx + 1, ty)) {
+          spanValid = false;
+        }
+
+        let hasAirAbove = false;
+        let hasFluidAbove = false;
+
+        for (let cx = leftTx; cx <= rightTx && spanValid; cx++) {
+          const cIdx = ty * width + cx;
+          // Must not overlap a non-air block
+          if (blocks[cIdx] !== BlockId.AIR) {
+            spanValid = false;
+            break;
+          }
+
+          // Rule B: Bottom neighbor (cx, ty + 1) must be intact solid block OR same-type fluid
+          const belowIdx = (ty + 1) * width + cx;
+          const belowIsSameFluid =
+            fluids[belowIdx] >= 0.99 && (fluidTypes[belowIdx] as FluidType) === fType;
+          if (!belowIsSameFluid && !isIntactSolidTile(world, cx, ty + 1)) {
+            spanValid = false;
+            break;
+          }
+
+          // Rule C: Top neighbor (cx, ty - 1) must be same-type fluid OR empty air (never solid ceiling or other fluid)
+          const aboveIdx = (ty - 1) * width + cx;
+          const aboveIsSameFluid =
+            fluids[aboveIdx] >= 0.99 && (fluidTypes[aboveIdx] as FluidType) === fType;
+          const aboveIsEmptyAir =
+            blocks[aboveIdx] === BlockId.AIR && fluids[aboveIdx] === 0;
+
+          if (aboveIsSameFluid) {
+            hasFluidAbove = true;
+          } else if (aboveIsEmptyAir) {
+            hasAirAbove = true;
+          } else {
+            spanValid = false;
+            break;
+          }
+        }
+
+        // Rule D: A horizontal fluid span cannot partially have fluid above and partially have air above
+        // unless the fluid above is itself bounded by a solid block wall at the step boundary
+        if (spanValid && hasAirAbove && hasFluidAbove) {
+          for (let cx = leftTx; cx <= rightTx; cx++) {
+            const aboveIdx = (ty - 1) * width + cx;
+            const aboveIsEmptyAir =
+              blocks[aboveIdx] === BlockId.AIR && fluids[aboveIdx] === 0;
+            if (!aboveIsEmptyAir) {
+              // The fluid tile at (cx, ty - 1) will be checked on row ty - 1; if it lacks a solid wall next to the air, row ty - 1 will clear it
+            }
+          }
+        }
+
+        if (!spanValid) {
+          for (let cx = leftTx; cx <= rightTx; cx++) {
+            const cIdx = ty * width + cx;
+            fluids[cIdx] = 0;
+            fluidTypes[cIdx] = FluidType.NONE;
+          }
+          changed = true;
+        } else {
+          // Ensure exact 1.0 full-tile volume so 64/64 sub-pixels fill cleanly with zero internal air gaps
+          for (let cx = leftTx; cx <= rightTx; cx++) {
+            const cIdx = ty * width + cx;
+            fluids[cIdx] = 1.0;
+            fluidTypes[cIdx] = fType;
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * STAGE 3: Carve dedicated sealed fluid basins, fill enclosed floor basins bottom-up,
+ * enforce strict neighbor context (solid/fluid on bottom & sides, empty air only on top),
+ * plant branching natural trees, roots, shrubs, and fallen logs across Overworld biomes,
+ * and populate the 8x8 `fluidPixels` array.
+ */
+export function runWorldStage3PopulateContextValidFluidBasins(world: WorldBuffers) {
+  const rng = new SeededRandom(world.seed + 4099);
+
+  carveDedicatedSealedBasinPockets(world, rng);
+  fillEnclosedFluidBasinsBottomUp(world);
+  enforceStrictFluidContextOnGeneration(world);
+  populateWorldFloraAndGroves(world);
+  populateDesertCacti(world);
+  stampWorldBorderFrame(world, false);
+  syncAllTileFluidPixelsFromVolumes(world);
+}
+
+/**
+ * STAGE 2.5 (Post-Sand-Settle Background Wall Pass):
+ * Refreshes settled desert sand surfaceHeights and applies all biome background walls
+ * strictly AFTER granular sand has finished settling to equilibrium — preventing any
+ * background wall from peeking above settled dune crests or slopes.
+ */
+export function applyWorldBackgroundWallsAfterSandSettle(world: WorldBuffers) {
+  const { width, height, seed: seedInput, blocks, walls, destroyedPixelCounts, surfaceHeights } = world;
+  const flanks = getOverworldFlankBiomes(seedInput);
+  const desertOnWest = flanks.west === 'scorched_dunes';
+  const desertBoundaryX = desertOnWest
+    ? Math.floor(width * 0.31)
+    : Math.floor(width * 0.69);
+  const upperCavernLimitY = Math.floor(height * 0.56);
+
+  // 1. Re-sync surfaceHeights across desert & frontier-transition columns to match settled sand crests
+  const sandScanMinX = desertOnWest ? 1 : Math.max(1, desertBoundaryX - 12);
+  const sandScanMaxX = desertOnWest
+    ? Math.min(width - 2, desertBoundaryX + 12)
+    : width - 2;
+  for (let x = sandScanMinX; x <= sandScanMaxX; x++) {
+    for (let y = 1; y < height - 1; y++) {
+      const idx = y * width + x;
+      const bId = blocks[idx] as BlockId;
+      if (bId !== BlockId.AIR && BLOCK_REGISTRY[bId]?.solid) {
+        surfaceHeights[x] = y;
+        break;
+      }
+    }
+  }
+
+  // 2. Paint biome background walls cleanly behind settled terrain and subterranean caverns
+  for (let x = 0; x < width; x++) {
+    const surfY = surfaceHeights[x];
+    const leftSurfY = x > 1 ? surfaceHeights[x - 1] : surfY;
+    const rightSurfY = x < width - 2 ? surfaceHeights[x + 1] : surfY;
+    const grasslandsDirtDepth =
+      14 + Math.round(fbm2D(x * 0.06, 7, seedInput + 517, 2) * 4);
+
+    for (let y = 0; y < height; y++) {
+      const idx = y * width + x;
+      if (y === 0 || y === height - 1 || x === 0 || x === width - 1 || y < surfY) {
+        walls[idx] = WallId.NONE;
+        continue;
+      }
+
+      const depth = y - surfY;
+      const bId = blocks[idx] as BlockId;
+      const biome = getBiomeAtTile(x, y, width, height, seedInput);
+
+      const desertSubEdgeX =
+        desertBoundaryX +
+        Math.round((fbm2D(x * 0.035, y * 0.045, seedInput + 619, 2) - 0.5) * 14);
+      const isUnderDesertUpperCavern = desertOnWest
+        ? x < desertSubEdgeX && y < upperCavernLimitY
+        : x > desertSubEdgeX && y < upperCavernLimitY;
+
+      if (biome === 'scorched_dunes' || isUnderDesertUpperCavern) {
+        // Keep top dune crests, partially settled sand slopes, and side-exposed sand edges sky-clean
+        const safeBelowNeighbors = y >= leftSurfY + 2 && y >= rightSurfY + 2;
+        if (bId === BlockId.SAND) {
+          const isIntactBuriedSand =
+            depth > 2 && safeBelowNeighbors && destroyedPixelCounts[idx] === 0;
+          walls[idx] = isIntactBuriedSand ? WallId.SANDSTONE_WALL : WallId.NONE;
+        } else {
+          walls[idx] = depth > 2 && safeBelowNeighbors ? WallId.SANDSTONE_WALL : WallId.NONE;
+        }
+      } else if (biome === 'frostpeak_tundra') {
+        walls[idx] = depth > 1 ? WallId.ICE_WALL : WallId.NONE;
+      } else if (biome === 'grasslands') {
+        if (depth === 0) {
+          walls[idx] = WallId.NONE;
+        } else if (bId === BlockId.AIR && depth <= 2) {
+          walls[idx] = WallId.NONE;
+        } else if (depth < grasslandsDirtDepth) {
+          walls[idx] = bId === BlockId.AIR ? WallId.STONE_WALL : WallId.DIRT_WALL;
+        } else {
+          walls[idx] = WallId.STONE_WALL;
+        }
+      } else if (biome === 'verdant_frontier') {
+        if (depth === 0) {
+          walls[idx] = WallId.NONE;
+        } else if (bId === BlockId.AIR && depth <= 2) {
+          walls[idx] = WallId.NONE;
+        } else if (depth < 7) {
+          walls[idx] = bId === BlockId.AIR ? WallId.STONE_WALL : WallId.DIRT_WALL;
+        } else {
+          walls[idx] = WallId.STONE_WALL;
+        }
+      } else if (biome === 'crystal_grottos') {
+        walls[idx] = WallId.CRYSTAL_WALL;
+      } else if (biome === 'mycelial_abyss') {
+        walls[idx] = WallId.FUNGAL_WALL;
+      } else if (biome === 'obsidian_underworld') {
+        walls[idx] = WallId.BASALT_WALL;
+      } else {
+        walls[idx] = WallId.NONE;
+      }
+    }
+  }
+}
+
+export function generateProceduralWorld(
+  seedInput: number = Date.now() % 100000,
+  width: number = WORLD_WIDTH,
+  height: number = WORLD_HEIGHT
+): WorldBuffers {
+  const world = createWorldStage1SculptTerrainAndStrata(seedInput, width, height);
+  runWorldStage2CarveCavernsAndOres(world);
+  applyWorldBackgroundWallsAfterSandSettle(world);
+  runWorldStage3PopulateContextValidFluidBasins(world);
+  updateWorldLighting(world, 0, width - 1, 0, height - 1, 1.0);
+  return world;
+}
+
+/**
+ * Rolls a 1 in 5 (20%) chance at the start of a new day cycle (6:00 AM dawn) for every
+ * harvested/empty Meadow Berry Bush to regrow ripe berries.
+ */
+export function respawnGrasslandsBerryBushes(world: WorldBuffers): {
+  regrownCount: number;
+  minTx: number;
+  maxTx: number;
+  minTy: number;
+  maxTy: number;
+} {
+  const { width, height, blocks, floraMeta } = world;
+  if (!floraMeta) {
+    return { regrownCount: 0, minTx: 0, maxTx: 0, minTy: 0, maxTy: 0 };
+  }
+
+  let regrownCount = 0;
+  let minTx = width;
+  let maxTx = -1;
+  let minTy = height;
+  let maxTy = -1;
+  const visited = new Uint8Array(width * height);
+
+  for (let ty = 1; ty < height - 1; ty++) {
+    const rowBase = ty * width;
+    for (let tx = 1; tx < width - 1; tx++) {
+      const idx = rowBase + tx;
+      if (visited[idx]) continue;
+      if ((blocks[idx] as BlockId) !== BlockId.BERRY_BUSH) continue;
+
+      const bushGroup = resolveConnectedBushTiles(world, tx, ty);
+      for (const tile of bushGroup.tiles) {
+        visited[tile.idx] = 1;
+      }
+
+      if (bushGroup.isRipe) continue; // Already has ripe berries
+
+      if (Math.random() < 0.25) {
+        for (const tile of bushGroup.tiles) {
+          floraMeta[tile.idx] = floraMeta[tile.idx] | BUSH_RIPE_BIT;
+          if (tile.tx < minTx) minTx = tile.tx;
+          if (tile.tx > maxTx) maxTx = tile.tx;
+          if (tile.ty < minTy) minTy = tile.ty;
+          if (tile.ty > maxTy) maxTy = tile.ty;
+        }
+        regrownCount++;
+      }
+    }
+  }
+
+  return { regrownCount, minTx, maxTx, minTy, maxTy };
+}
+
+/**
+ * Returns the highest solid tile Y in column `tx` at or above `surfaceHeights[tx]`.
+ * Overworld weather particles (rain, snow, sandstorm, ashfall) stop at this roof/surface boundary
+ * and never penetrate underground or beneath solid roofs/overhangs.
+ */
+export function getColumnWeatherRoofTileY(world: WorldBuffers, tx: number): number {
+  const clampedTx = Math.max(0, Math.min(world.width - 1, tx));
+  const surfY = world.surfaceHeights[clampedTx];
+  const { width, blocks } = world;
+  // Start at y = 1 so the y = 0 pure-black world border frame never blocks sky weather
+  for (let y = 1; y <= surfY; y++) {
+    const bId = blocks[y * width + clampedTx] as BlockId;
+    if (bId !== BlockId.AIR && BLOCK_REGISTRY[bId]?.solid) {
+      return y;
+    }
+  }
+  return surfY;
+}
+
+/**
+ * Determines whether a tile `(tx, ty)` is exposed to Overworld weather.
+ * Returns false if the tile is:
+ * - Below the local surface terrain horizon (`ty > surfaceHeights[tx]`),
+ * - In an Underground or Lowest Level biome stratum (`crystal_grottos`, `mycelial_abyss`, `obsidian_underworld`),
+ * - Inside a cave or player-built shelter with a background wall (`walls[idx] !== WallId.NONE`), or
+ * - Underneath a solid roof or overhang (`ty >= getColumnWeatherRoofTileY(world, tx)`).
+ */
+export function isTileExposedToOverworldWeather(
+  world: WorldBuffers,
+  tx: number,
+  ty: number
+): boolean {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return false;
+  const surfY = world.surfaceHeights[tx];
+  if (ty > surfY) return false;
+
+  const biome = getBiomeAtTile(tx, ty, world.width, world.height, world.seed);
+  if (
+    biome === 'crystal_grottos' ||
+    biome === 'mycelial_abyss' ||
+    biome === 'obsidian_underworld'
+  ) {
+    return false;
+  }
+
+  const idx = ty * world.width + tx;
+  if (world.walls[idx] !== WallId.NONE) return false;
+
+  const roofY = getColumnWeatherRoofTileY(world, tx);
+  if (ty >= roofY) return false;
+
+  return true;
+}
+
+/**
+ * Spawns a physical 2x2px FluidType.WATER pixel in the open sky above column `tx` during Monsoon Downpours.
+ * Only spawns in columns whose surface biome allows `monsoon_rain`, above `getColumnWeatherRoofTileY(world, tx)`,
+ * and outside any background-walled shelter. The spawned water pixel then falls through the air via
+ * `stepFluidSimulation` and physically interacts with roofs, slopes, and surface basins.
+ */
+export function addRainPixelToColumn(
+  world: WorldBuffers,
+  tx: number,
+  skySpawnTopTy?: number
+): boolean {
+  if (tx <= 2 || tx >= world.width - 2) return false;
+  const surfY = world.surfaceHeights[tx];
+  const colBiome = getBiomeAtTile(tx, surfY, world.width, world.height, world.seed);
+  if (!isWeatherAllowedInBiome('monsoon_rain', colBiome)) return false;
+
+  const roofY = getColumnWeatherRoofTileY(world, tx);
+  const landTy = roofY - 1;
+  if (landTy <= 2 || landTy > surfY) return false;
+
+  const landTileIdx = landTy * world.width + tx;
+  if (world.walls[landTileIdx] !== WallId.NONE) return false;
+  if (world.fluids[landTileIdx] >= 0.35) return false;
+
+  const candidateTopTy =
+    skySpawnTopTy !== undefined
+      ? Math.max(2, Math.min(landTy, skySpawnTopTy + Math.floor(Math.random() * 3)))
+      : Math.max(2, roofY - 10);
+  const dropTy = candidateTopTy < roofY ? candidateTopTy : landTy;
+  if (dropTy <= 1 || dropTy >= roofY) return false;
+
+  const tileIdx = dropTy * world.width + tx;
+  if ((world.blocks[tileIdx] as BlockId) !== BlockId.AIR) return false;
+  if (world.walls[tileIdx] !== WallId.NONE) return false;
+  if (world.fluids[tileIdx] >= 4 / PIXELS_PER_FULL_BLOCK) return false;
+
+  const px = Math.floor(Math.random() * PIXELS_PER_BLOCK_SIDE);
+  const py = Math.floor(Math.random() * PIXELS_PER_BLOCK_SIDE);
+  if (isSubPixelBlockedBySolidBlock(world, tileIdx, px, py)) return false;
+
+  const fpIdx = (tileIdx << 6) | (py << 3) | px;
+  if (world.fluidPixels[fpIdx] !== FluidType.NONE) return false;
+
+  world.fluidPixels[fpIdx] = FluidType.WATER;
+  world.fluids[tileIdx] = Math.min(1, world.fluids[tileIdx] + 1 / PIXELS_PER_FULL_BLOCK);
+  world.fluidTypes[tileIdx] = FluidType.WATER;
+  return true;
+}
+
+/**
+ * Helper to move or react a single 2x2px fluid pixel from `srcFpIdx` in `srcTileIdx`
+ * into global sub-pixel coordinates `(dstGx, dstGy)`.
+ * Returns:
+ * - 0 if blocked or already occupied by same fluid
+ * - 1 if moved to `(dstGx, dstGy)`
+ * - 2 if water/acid contacted magma and crystallized `dstTileIdx` into Obsidian
+ */
+function tryMoveOrReactFluidPixel(
+  world: WorldBuffers,
+  srcTileIdx: number,
+  srcFpIdx: number,
+  fType: FluidType,
+  dstGx: number,
+  dstGy: number
+): 0 | 1 | 2 {
+  const { width, height, blocks, fluidPixels, fluids, fluidTypes } = world;
+  const dstTx = dstGx >> 3;
+  const dstTy = dstGy >> 3;
+  if (dstTx < 1 || dstTx >= width - 1 || dstTy < 1 || dstTy >= height - 1) {
+    return 0;
+  }
+
+  const dstPx = dstGx & 7;
+  const dstPy = dstGy & 7;
+  const dstTileIdx = dstTy * width + dstTx;
+
+  if (isSubPixelBlockedBySolidBlock(world, dstTileIdx, dstPx, dstPy)) {
+    return 0;
+  }
+
+  const dstFpIdx = (dstTileIdx << 6) | (dstPy << 3) | dstPx;
+  const dstFluid = fluidPixels[dstFpIdx] as FluidType;
+
+  if (dstFluid === FluidType.NONE) {
+    fluidPixels[dstFpIdx] = fType;
+    fluidPixels[srcFpIdx] = FluidType.NONE;
+    if (dstTileIdx !== srcTileIdx) {
+      const nextSrcVol = fluids[srcTileIdx] - 1 / PIXELS_PER_FULL_BLOCK;
+      if (nextSrcVol < 0.008) {
+        fluids[srcTileIdx] = 0;
+        fluidTypes[srcTileIdx] = FluidType.NONE;
+      } else {
+        fluids[srcTileIdx] = nextSrcVol;
+      }
+      fluids[dstTileIdx] = Math.min(1, fluids[dstTileIdx] + 1 / PIXELS_PER_FULL_BLOCK);
+      fluidTypes[dstTileIdx] = fType;
+    }
+    return 1;
+  }
+
+  // Magma + Water/Acid contact crystallizes into a solid 8x8 Obsidian block
+  if (
+    dstFluid !== fType &&
+    (dstFluid === FluidType.MAGMA || fType === FluidType.MAGMA)
+  ) {
+    evictOverlaySandFromTile(world, dstTileIdx);
+    blocks[dstTileIdx] = BlockId.OBSIDIAN;
+    resetBlockPixelsIntact(world, dstTileIdx);
+    fluidPixels[srcFpIdx] = FluidType.NONE;
+    const nextSrcVol = fluids[srcTileIdx] - 1 / PIXELS_PER_FULL_BLOCK;
+    if (nextSrcVol < 0.008) {
+      fluids[srcTileIdx] = 0;
+      fluidTypes[srcTileIdx] = FluidType.NONE;
+    } else {
+      fluids[srcTileIdx] = nextSrcVol;
+    }
+    return 2;
+  }
+
+  return 0;
+}
+
+let fluidStepParity = 0;
+
+/**
+ * Recomputes tile-level `fluids[idx]` and `fluidTypes[idx]` directly from the 8x8 `fluidPixels` array
+ * across the entire map so no tile with remaining fluid pixels can ever be skipped due to float drift.
+ */
+export function recomputeAllTileFluidVolumesFromPixels(world: WorldBuffers) {
+  const { width, height, fluidPixels, fluids, fluidTypes } = world;
+  if (!fluidPixels) return;
+  const totalTiles = width * height;
+
+  for (let idx = 0; idx < totalTiles; idx++) {
+    const base = idx << 6;
+    let count = 0;
+    let dominantType: FluidType = FluidType.NONE;
+    for (let i = 0; i < PIXELS_PER_FULL_BLOCK; i++) {
+      const f = fluidPixels[base | i] as FluidType;
+      if (f !== FluidType.NONE) {
+        count++;
+        dominantType = f;
+      }
+    }
+    if (count === 0) {
+      fluids[idx] = 0;
+      fluidTypes[idx] = FluidType.NONE;
+    } else {
+      fluids[idx] = count / PIXELS_PER_FULL_BLOCK;
+      fluidTypes[idx] = dominantType;
+    }
+  }
+}
+
+/**
+ * Moves a fluid pixel into `(dstGx, startGy)`.
+ * - During live 60FPS gameplay (`isSettlingPass === false`), moves 1 sub-pixel (`startGy`) for smooth waterfalls.
+ * - During pre-spawn settling (`isSettlingPass === true`), traces straight down column `dstGx` to the lowest
+ *   unblocked sub-pixel above the cavern/basin floor so floating underground patches drop to the floor in 1 pass.
+ */
+function tryFluidVerticalDrop(
+  world: WorldBuffers,
+  srcTileIdx: number,
+  srcFpIdx: number,
+  fType: FluidType,
+  dstGx: number,
+  startGy: number,
+  isSettlingPass: boolean
+): 0 | 1 | 2 {
+  const { width, height, fluidPixels, fluids, blocks, surfaceHeights } = world;
+  const dstTx = dstGx >> 3;
+  const startTy = startGy >> 3;
+  if (dstTx < 1 || dstTx >= width - 1 || startTy < 1 || startTy >= height - 1) {
+    return 0;
+  }
+
+  if (!isSettlingPass) {
+    // Allow airborne open-sky raindrop water sub-pixels to free-fall up to 3 sub-pixels per step
+    // until they contact a roof, tree canopy, terrain block, or surface water pool
+    const isAirborneRainDrop =
+      fType === FluidType.WATER &&
+      startTy <= surfaceHeights[dstTx] &&
+      (blocks[srcTileIdx] as BlockId) === BlockId.AIR &&
+      fluids[srcTileIdx] <= 6 / PIXELS_PER_FULL_BLOCK;
+
+    if (!isAirborneRainDrop) {
+      return tryMoveOrReactFluidPixel(world, srcTileIdx, srcFpIdx, fType, dstGx, startGy);
+    }
+
+    const dstPx = dstGx & 7;
+    const firstPy = startGy & 7;
+    const firstTileIdx = startTy * width + dstTx;
+    if (isSubPixelBlockedBySolidBlock(world, firstTileIdx, dstPx, firstPy)) {
+      return 0;
+    }
+    const firstFpIdx = (firstTileIdx << 6) | (firstPy << 3) | dstPx;
+    if (fluidPixels[firstFpIdx] !== FluidType.NONE) {
+      return 0;
+    }
+
+    let bestGy = startGy;
+    const maxAirDropGy = Math.min(((height - 1) << 3) - 1, startGy + 2);
+    for (let testGy = startGy + 1; testGy <= maxAirDropGy; testGy++) {
+      const testTy = testGy >> 3;
+      const testPy = testGy & 7;
+      const testTileIdx = testTy * width + dstTx;
+      if (isSubPixelBlockedBySolidBlock(world, testTileIdx, dstPx, testPy)) {
+        break;
+      }
+      const testFpIdx = (testTileIdx << 6) | (testPy << 3) | dstPx;
+      if (fluidPixels[testFpIdx] !== FluidType.NONE) {
+        break;
+      }
+      bestGy = testGy;
+    }
+    return tryMoveOrReactFluidPixel(world, srcTileIdx, srcFpIdx, fType, dstGx, bestGy);
+  }
+
+  const dstPx = dstGx & 7;
+  const startPy = startGy & 7;
+  const startTileIdx = startTy * width + dstTx;
+
+  if (isSubPixelBlockedBySolidBlock(world, startTileIdx, dstPx, startPy)) {
+    return 0;
+  }
+
+  const startFpIdx = (startTileIdx << 6) | (startPy << 3) | dstPx;
+  const startFluid = fluidPixels[startFpIdx] as FluidType;
+
+  if (startFluid !== FluidType.NONE) {
+    if (
+      startFluid !== fType &&
+      (startFluid === FluidType.MAGMA || fType === FluidType.MAGMA)
+    ) {
+      return tryMoveOrReactFluidPixel(world, srcTileIdx, srcFpIdx, fType, dstGx, startGy);
+    }
+    return 0;
+  }
+
+  // Scan straight down column dstGx to find the lowest open sub-pixel above the floor or existing pool
+  let bestGy = startGy;
+  const maxGy = ((height - 1) << 3) - 1;
+
+  for (let testGy = startGy + 1; testGy <= maxGy; testGy++) {
+    const testTy = testGy >> 3;
+    const testPy = testGy & 7;
+    const testTileIdx = testTy * width + dstTx;
+
+    if (isSubPixelBlockedBySolidBlock(world, testTileIdx, dstPx, testPy)) {
+      break;
+    }
+
+    const testFpIdx = (testTileIdx << 6) | (testPy << 3) | dstPx;
+    const testFluid = fluidPixels[testFpIdx] as FluidType;
+
+    if (testFluid === FluidType.NONE) {
+      bestGy = testGy;
+    } else if (
+      testFluid !== fType &&
+      (testFluid === FluidType.MAGMA || fType === FluidType.MAGMA)
+    ) {
+      return tryMoveOrReactFluidPixel(world, srcTileIdx, srcFpIdx, fType, dstGx, testGy);
+    } else {
+      break;
+    }
+  }
+
+  return tryMoveOrReactFluidPixel(world, srcTileIdx, srcFpIdx, fType, dstGx, bestGy);
+}
+
+/**
+ * Scans left and right along sub-pixel row `gy` from `(gx, gy)` to find the nearest lower drop-off
+ * `(dropOffGx, gy + 1)` where fluid can flow off a raised block/shelf or level down into a basin.
+ * Transmits hydrostatic pressure through contiguous same-type fluid pixels on row `gy` and never oscillates
+ * horizontally on an already-flat pool surface.
+ */
+function seekHorizontalFluidFlow(
+  world: WorldBuffers,
+  srcTileIdx: number,
+  srcFpIdx: number,
+  fType: FluidType,
+  gx: number,
+  gy: number,
+  preferDir: -1 | 1,
+  isSettlingPass: boolean
+): 0 | 1 | 2 {
+  const { width, height, fluidPixels } = world;
+  const maxSeek = isSettlingPass
+    ? 640
+    : fType === FluidType.MAGMA
+    ? 64
+    : 160;
+  const py = gy & 7;
+  const ty = gy >> 3;
+  const downGy = gy + 1;
+  const downTy = downGy >> 3;
+  const downPy = downGy & 7;
+  const canCheckDown = downTy < height - 1;
+  if (!canCheckDown) return 0;
+
+  const down2Gy = gy + 2;
+  const down2Ty = down2Gy >> 3;
+  const down2Py = down2Gy & 7;
+  const canCheckDown2 = down2Ty < height - 1;
+
+  let leftDropGx = -1;
+  let leftDropDist = 9999;
+  let leftEmptyGx = -1;
+  let leftEmptyDist = 9999;
+
+  for (let step = 1; step <= maxSeek; step++) {
+    const nx = gx - step;
+    const tx = nx >> 3;
+    if (tx < 1) break;
+    const px = nx & 7;
+    const rowTileIdx = ty * width + tx;
+
+    if (isSubPixelBlockedBySolidBlock(world, rowTileIdx, px, py)) {
+      break;
+    }
+
+    const cellFpIdx = (rowTileIdx << 6) | (py << 3) | px;
+    const cellFluid = fluidPixels[cellFpIdx] as FluidType;
+    const isCellOpenOrReactive =
+      cellFluid === FluidType.NONE ||
+      (cellFluid !== fType && (cellFluid === FluidType.MAGMA || fType === FluidType.MAGMA));
+
+    if (isCellOpenOrReactive && leftEmptyGx === -1) {
+      leftEmptyGx = nx;
+      leftEmptyDist = step;
+    }
+
+    const downTileIdx = downTy * width + tx;
+    const isDownSolid = isSubPixelBlockedBySolidBlock(world, downTileIdx, px, downPy);
+    if (!isDownSolid) {
+      const downFpIdx = (downTileIdx << 6) | (downPy << 3) | px;
+      const downFluid = fluidPixels[downFpIdx] as FluidType;
+      if (
+        downFluid === FluidType.NONE ||
+        (downFluid !== fType && (downFluid === FluidType.MAGMA || fType === FluidType.MAGMA))
+      ) {
+        leftDropGx = nx;
+        leftDropDist = step;
+        break;
+      }
+
+      // During live gameplay, if we stepped off a cliff into empty air on row gy and the droplet at gy+1
+      // is falling in mid-air (unsupported at gy+2), stop here instead of spraying horizontally into mid-air
+      if (!isSettlingPass && cellFluid === FluidType.NONE && canCheckDown2) {
+        const down2TileIdx = down2Ty * width + tx;
+        if (!isSubPixelBlockedBySolidBlock(world, down2TileIdx, px, down2Py)) {
+          const down2FpIdx = (down2TileIdx << 6) | (down2Py << 3) | px;
+          if (fluidPixels[down2FpIdx] === FluidType.NONE) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  let rightDropGx = -1;
+  let rightDropDist = 9999;
+  let rightEmptyGx = -1;
+  let rightEmptyDist = 9999;
+
+  for (let step = 1; step <= maxSeek; step++) {
+    const nx = gx + step;
+    const tx = nx >> 3;
+    if (tx >= width - 1) break;
+    const px = nx & 7;
+    const rowTileIdx = ty * width + tx;
+
+    if (isSubPixelBlockedBySolidBlock(world, rowTileIdx, px, py)) {
+      break;
+    }
+
+    const cellFpIdx = (rowTileIdx << 6) | (py << 3) | px;
+    const cellFluid = fluidPixels[cellFpIdx] as FluidType;
+    const isCellOpenOrReactive =
+      cellFluid === FluidType.NONE ||
+      (cellFluid !== fType && (cellFluid === FluidType.MAGMA || fType === FluidType.MAGMA));
+
+    if (isCellOpenOrReactive && rightEmptyGx === -1) {
+      rightEmptyGx = nx;
+      rightEmptyDist = step;
+    }
+
+    const downTileIdx = downTy * width + tx;
+    const isDownSolid = isSubPixelBlockedBySolidBlock(world, downTileIdx, px, downPy);
+    if (!isDownSolid) {
+      const downFpIdx = (downTileIdx << 6) | (downPy << 3) | px;
+      const downFluid = fluidPixels[downFpIdx] as FluidType;
+      if (
+        downFluid === FluidType.NONE ||
+        (downFluid !== fType && (downFluid === FluidType.MAGMA || fType === FluidType.MAGMA))
+      ) {
+        rightDropGx = nx;
+        rightDropDist = step;
+        break;
+      }
+
+      if (!isSettlingPass && cellFluid === FluidType.NONE && canCheckDown2) {
+        const down2TileIdx = down2Ty * width + tx;
+        if (!isSubPixelBlockedBySolidBlock(world, down2TileIdx, px, down2Py)) {
+          const down2FpIdx = (down2TileIdx << 6) | (down2Py << 3) | px;
+          if (fluidPixels[down2FpIdx] === FluidType.NONE) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // If a lower drop-off exists off the edge of the raised block(s) or into an unfilled lower row of a basin,
+  // flow unidirectionally toward and into the closer drop-off until completely drained/leveled.
+  if (leftDropGx !== -1 || rightDropGx !== -1) {
+    const goLeft =
+      leftDropGx !== -1 &&
+      (rightDropGx === -1 ||
+        leftDropDist < rightDropDist ||
+        (leftDropDist === rightDropDist && preferDir === -1));
+
+    const dropGx = goLeft ? leftDropGx : rightDropGx;
+    const dropDist = goLeft ? leftDropDist : rightDropDist;
+    const emptyGx = goLeft ? leftEmptyGx : rightEmptyGx;
+    const emptyDist = goLeft ? leftEmptyDist : rightEmptyDist;
+
+    if (isSettlingPass || emptyGx === -1 || emptyDist >= dropDist) {
+      // Contiguous fluid bridges to the ledge (or full-map settling): spill into dropGx and fall!
+      return tryFluidVerticalDrop(
+        world,
+        srcTileIdx,
+        srcFpIdx,
+        fType,
+        dropGx,
+        downGy,
+        isSettlingPass
+      );
+    }
+
+    // Live gameplay stream across an open raised shelf: advance toward dropGx without ever reversing
+    const stepGx = goLeft
+      ? Math.max(dropGx, gx - Math.min(3, emptyDist))
+      : Math.min(dropGx, gx + Math.min(3, emptyDist));
+    const stepRes =
+      stepGx === dropGx
+        ? tryFluidVerticalDrop(world, srcTileIdx, srcFpIdx, fType, dropGx, downGy, false)
+        : tryMoveOrReactFluidPixel(world, srcTileIdx, srcFpIdx, fType, stepGx, gy);
+    if (stepRes !== 0) return stepRes;
+
+    const emptyRes =
+      emptyGx === dropGx
+        ? tryFluidVerticalDrop(world, srcTileIdx, srcFpIdx, fType, dropGx, downGy, false)
+        : tryMoveOrReactFluidPixel(world, srcTileIdx, srcFpIdx, fType, emptyGx, gy);
+    if (emptyRes !== 0) return emptyRes;
+
+    return tryFluidVerticalDrop(world, srcTileIdx, srcFpIdx, fType, dropGx, downGy, false);
+  }
+
+  return 0;
+}
+
+/**
+ * 8x8 Sub-Tile Cellular Pixel Fluid Simulation with Equilibrium Telemetry:
+ * Returns both `obsidianFormed` and `movedPixels` so whole-map settling on generation/load
+ * can detect exact hydrostatic equilibrium (`movedPixels === 0`).
+ */
+export function stepFluidSimulationWithStats(
+  world: WorldBuffers,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  isSettlingPass: boolean = false
+): { obsidianFormed: boolean; movedPixels: number } {
+  if (!world.fluidPixels) {
+    world.fluidPixels = new Uint8Array(world.width * world.height * PIXELS_PER_FULL_BLOCK);
+    syncAllTileFluidPixelsFromVolumes(world);
+  }
+
+  const { width, height, fluidPixels, fluids, fluidTypes } = world;
+  const x0 = Math.max(1, minX);
+  const x1 = Math.min(width - 2, maxX);
+  const y0 = Math.max(1, minY);
+  const y1 = Math.min(height - 2, maxY);
+
+  let obsidianFormed = false;
+  let movedPixels = 0;
+
+  const subStepCount = isSettlingPass ? 1 : 2;
+
+  for (let subStep = 0; subStep < subStepCount; subStep++) {
+    fluidStepParity = (fluidStepParity + 1) & 1;
+    const scanRight = fluidStepParity === 0;
+    const preferDir: -1 | 1 = scanRight ? -1 : 1;
+
+    for (let ty = y1; ty >= y0; ty--) {
+      const rowBase = ty * width;
+
+      // Fast check if any tile in this row has fluid pixels
+      let rowHasFluid = false;
+      for (let tx = x0; tx <= x1; tx++) {
+        if (fluids[rowBase + tx] > 0) {
+          rowHasFluid = true;
+          break;
+        }
+      }
+      if (!rowHasFluid) continue;
+
+      for (let py = PIXELS_PER_BLOCK_SIDE - 1; py >= 0; py--) {
+        const gy = (ty << 3) | py;
+
+        for (
+          let tx = scanRight ? x0 : x1;
+          scanRight ? tx <= x1 : tx >= x0;
+          tx += scanRight ? 1 : -1
+        ) {
+          const srcTileIdx = rowBase + tx;
+          if (fluids[srcTileIdx] <= 0) continue;
+
+          const tileFpBase = (srcTileIdx << 6) | (py << 3);
+
+          for (let i = 0; i < PIXELS_PER_BLOCK_SIDE; i++) {
+            const px = scanRight ? i : PIXELS_PER_BLOCK_SIDE - 1 - i;
+            const srcFpIdx = tileFpBase | px;
+            const fType = fluidPixels[srcFpIdx] as FluidType;
+            if (fType === FluidType.NONE) continue;
+
+            // If a solid block pixel occupies this sub-pixel, clear the trapped fluid pixel
+            if (isSubPixelBlockedBySolidBlock(world, srcTileIdx, px, py)) {
+              fluidPixels[srcFpIdx] = FluidType.NONE;
+              const nextVol = fluids[srcTileIdx] - 1 / PIXELS_PER_FULL_BLOCK;
+              if (nextVol < 0.008) {
+                fluids[srcTileIdx] = 0;
+                fluidTypes[srcTileIdx] = FluidType.NONE;
+              } else {
+                fluids[srcTileIdx] = nextVol;
+              }
+              continue;
+            }
+
+            const gx = (tx << 3) | px;
+
+            // 1. Fall Straight Down (gy + 1, or full column drop during settling)
+            const downRes = tryFluidVerticalDrop(
+              world,
+              srcTileIdx,
+              srcFpIdx,
+              fType,
+              gx,
+              gy + 1,
+              isSettlingPass
+            );
+            if (downRes !== 0) {
+              movedPixels++;
+              if (downRes === 2) obsidianFormed = true;
+              continue;
+            }
+
+            // 2. Diagonal Down Flow (gx ± 1, gy + 1)
+            const diagDir = ((gx + gy + subStep) & 1) === 0 ? 1 : -1;
+            const diagARes = tryFluidVerticalDrop(
+              world,
+              srcTileIdx,
+              srcFpIdx,
+              fType,
+              gx + diagDir,
+              gy + 1,
+              isSettlingPass
+            );
+            if (diagARes !== 0) {
+              movedPixels++;
+              if (diagARes === 2) obsidianFormed = true;
+              continue;
+            }
+
+            const diagBRes = tryFluidVerticalDrop(
+              world,
+              srcTileIdx,
+              srcFpIdx,
+              fType,
+              gx - diagDir,
+              gy + 1,
+              isSettlingPass
+            );
+            if (diagBRes !== 0) {
+              movedPixels++;
+              if (diagBRes === 2) obsidianFormed = true;
+              continue;
+            }
+
+            // 3. Pressure-Transmitting Drop-Off & Basin Leveling Horizon Seeking
+            if (!isSettlingPass && fType === FluidType.MAGMA && subStep === 1) continue;
+            const horizRes = seekHorizontalFluidFlow(
+              world,
+              srcTileIdx,
+              srcFpIdx,
+              fType,
+              gx,
+              gy,
+              preferDir,
+              isSettlingPass
+            );
+            if (horizRes !== 0) {
+              movedPixels++;
+              if (horizRes === 2) obsidianFormed = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { obsidianFormed, movedPixels };
+}
+
+/**
+ * Standard viewport fluid simulation wrapper used during live 60FPS gameplay.
+ */
+export function stepFluidSimulation(
+  world: WorldBuffers,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number
+): boolean {
+  return stepFluidSimulationWithStats(world, minX, maxX, minY, maxY, false).obsidianFormed;
+}
+
+/**
+ * Computes per-block light attenuation:
+ * - A full solid 8x8 block (64/64 intact pixels) lowers light by exactly 0.10 (10%) per block,
+ *   allowing light to penetrate 10 full blocks deep with lowered levels through each block!
+ * - Partially destroyed blocks attenuate light proportionally to their remaining intact pixel ratio
+ *   (between 0.042 for open air/backwall and 0.10 for a 100% intact solid block), so carving
+ *   pixels out of blocks lets ambient light dynamically bleed deeper through the gaps!
+ */
+function getTileLightDecay(
+  world: WorldBuffers,
+  idx: number
+): number {
+  const bId = world.blocks[idx] as BlockId;
+  if (bId === BlockId.AIR || bId === BlockId.GLASS) {
+    // Open air or glass radiates light outward with gentle atmospheric falloff
+    return world.walls[idx] === WallId.NONE ? 0.038 : 0.055;
+  }
+
+  const overlayCount = world.sandOverlayCounts ? world.sandOverlayCounts[idx] : 0;
+  const meta = BLOCK_REGISTRY[bId];
+  if (!meta || !meta.solid) {
+    // Foliage, tree trunks, platforms, stations allow filtered ambient radiation (plus any settled overlay sand)
+    const intactRatio =
+      (PIXELS_PER_FULL_BLOCK - world.destroyedPixelCounts[idx] + overlayCount) /
+      PIXELS_PER_FULL_BLOCK;
+    return 0.045 + 0.025 * Math.max(0, Math.min(1, intactRatio));
+  }
+
+  // Solid block: full block = 0.10 decay (penetrates 10 full blocks deep: 1.0 -> 0.9 -> ... -> 0.0)
+  // Partially carved block reduces decay proportionally to remaining host + overlay sand pixels
+  const intactRatio =
+    (PIXELS_PER_FULL_BLOCK - world.destroyedPixelCounts[idx] + overlayCount) /
+    PIXELS_PER_FULL_BLOCK;
+  return 0.042 + 0.058 * Math.max(0, Math.min(1, intactRatio));
+}
+
+/**
+ * Computes consistent time-of-day ambient sunlight brightness (0.22..1.0)
+ * shared by both the main simulation loop and all immediate block-harvest/place lighting updates.
+ */
+export function computeSunBrightness(worldTime: number): number {
+  return Math.max(
+    0.22,
+    Math.min(1.0, Math.sin(worldTime * Math.PI * 2) * 0.55 + 0.65)
+  );
+}
+
+/**
+ * Dynamic 10-Block Deep Radiating Ambient & Emissive Lighting Solver:
+ * - Seeds sky ambient light, vertical open-air daylight shafts, glowing blocks/fluids, and optional player lantern light.
+ * - Preserves a 2-tile outer boundary ring on partial updates and traces sky shafts from y = 0 so local harvest updates never flash.
+ * - Propagates light outward in all 8 directions (cardinal step = 1.0x decay, diagonal step = √2 * decay)
+ *   across 12 bidirectional wavefront sweeps so light radiates outward circularly and penetrates 10 full blocks deep.
+ */
+export function updateWorldLighting(
+  world: WorldBuffers,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  sunBrightness: number,
+  playerTileX?: number,
+  playerTileY?: number
+) {
+  const {
+    width,
+    height,
+    blocks,
+    walls,
+    destroyedPixelCounts,
+    fluids,
+    fluidTypes,
+    light,
+    surfaceHeights,
+  } = world;
+  const margin = 14; // 14-tile margin ensures full 10-block light penetration from outside bounds
+  const x0 = Math.max(0, minX - margin);
+  const x1 = Math.min(width - 1, maxX + margin);
+  const y0 = Math.max(0, minY - margin);
+  const y1 = Math.min(height - 1, maxY + margin);
+
+  // Preserve a 2-tile outer ring of existing light values on partial window updates
+  // so incoming ambient light from outside the local box never drops or flashes at the boundary.
+  const seedX0 = x0 > 0 ? Math.min(x1, x0 + 2) : 0;
+  const seedX1 = x1 < width - 1 ? Math.max(seedX0, x1 - 2) : width - 1;
+  const seedY0 = y0 > 0 ? Math.min(y1, y0 + 2) : 0;
+  const seedY1 = y1 < height - 1 ? Math.max(seedY0, y1 - 2) : height - 1;
+
+  // 1. Seed direct sky light, open vertical shafts, emissive blocks, fluids, and player lantern
+  for (let x = seedX0; x <= seedX1; x++) {
+    let skyColumnOpen = true;
+    // Trace from y = 1 down to seedY0 - 1 (skipping the y = 0 pure-black world border frame)
+    for (let preY = 1; preY < seedY0; preY++) {
+      const preBId = blocks[preY * width + x] as BlockId;
+      const preMeta = BLOCK_REGISTRY[preBId];
+      if (preMeta?.solid && preBId !== BlockId.GLASS) {
+        skyColumnOpen = false;
+        break;
+      }
+    }
+
+    for (let y = seedY0; y <= seedY1; y++) {
+      const idx = y * width + x;
+      // Keep the 1-tile pure-black perimeter frame unlit and non-occluding for top skylight shafts
+      if (y === 0 || y === height - 1 || x === 0 || x === width - 1) {
+        light[idx] = 0;
+        continue;
+      }
+      const bId = blocks[idx] as BlockId;
+      const meta = BLOCK_REGISTRY[bId];
+
+      let baseLight = 0.03; // Deep underground residual ambient floor
+
+      // Open sky, foliage/trunks without backwalls, and open vertical shafts receive direct ambient sky radiation
+      if (walls[idx] === WallId.NONE && skyColumnOpen) {
+        if (!meta?.solid || bId === BlockId.GLASS) {
+          baseLight = Math.max(baseLight, sunBrightness);
+        } else {
+          // Solid block at the top of an open sky column: allow carved sub-pixels (not plugged by overlay sand) to admit proportional skylight
+          const overlayCount = world.sandOverlayCounts ? world.sandOverlayCounts[idx] : 0;
+          const openRatio = Math.max(0, destroyedPixelCounts[idx] - overlayCount) / PIXELS_PER_FULL_BLOCK;
+          if (openRatio > 0) {
+            baseLight = Math.max(baseLight, sunBrightness * (0.25 + 0.75 * openRatio));
+          }
+          skyColumnOpen = false;
+        }
+      } else if (meta?.solid && bId !== BlockId.GLASS) {
+        skyColumnOpen = false;
+      }
+
+      // Emissive blocks (Torches, Furnaces, Quartz, Spores, Mythril, Cobalt, Infernal Ore)
+      if (meta?.lightEmission) {
+        const lum = Math.max(meta.lightEmission[0], meta.lightEmission[1], meta.lightEmission[2]);
+        baseLight = Math.max(baseLight, lum);
+      }
+
+      // Glowing Fluids (Magma & Acid) & Water Sky Reflection
+      if (fluids[idx] > 0.08) {
+        if (fluidTypes[idx] === FluidType.MAGMA) {
+          baseLight = Math.max(baseLight, 0.98);
+        } else if (fluidTypes[idx] === FluidType.ACID) {
+          baseLight = Math.max(baseLight, 0.62);
+        } else if (fluidTypes[idx] === FluidType.WATER && y <= surfaceHeights[x] + 2) {
+          baseLight = Math.max(baseLight, sunBrightness * 0.88);
+        }
+      }
+
+      light[idx] = baseLight;
+    }
+  }
+
+  // Player carries an expedition miner's lantern that radiates light outward (10 blocks deep into rock)
+  if (
+    playerTileX !== undefined &&
+    playerTileY !== undefined &&
+    playerTileX >= seedX0 &&
+    playerTileX <= seedX1 &&
+    playerTileY >= seedY0 &&
+    playerTileY <= seedY1
+  ) {
+    const pIdx = playerTileY * width + playerTileX;
+    light[pIdx] = Math.max(light[pIdx], 0.92);
+  }
+
+  const SQRT2 = 1.41421356;
+  const relaxX0 = Math.max(1, seedX0);
+  const relaxX1 = Math.min(width - 2, seedX1);
+  const relaxY0 = Math.max(1, seedY0);
+  const relaxY1 = Math.min(height - 2, seedY1);
+
+  // 2. 12-Pass 8-Way Euclidean Wavefront Relaxation (Cardinal + Diagonal Radial Outward Propagation)
+  for (let pass = 0; pass < 6; pass++) {
+    // Forward Sweep (Top-Left to Bottom-Right)
+    for (let y = relaxY0; y <= relaxY1; y++) {
+      const rowOffset = y * width;
+      for (let x = relaxX0; x <= relaxX1; x++) {
+        const idx = rowOffset + x;
+        const decay = getTileLightDecay(world, idx);
+        const diagDecay = decay * SQRT2;
+
+        let best = light[idx];
+        const fromLeft = light[idx - 1] - decay;
+        if (fromLeft > best) best = fromLeft;
+
+        const fromTop = light[idx - width] - decay;
+        if (fromTop > best) best = fromTop;
+
+        const fromTopLeft = light[idx - width - 1] - diagDecay;
+        if (fromTopLeft > best) best = fromTopLeft;
+
+        const fromTopRight = light[idx - width + 1] - diagDecay;
+        if (fromTopRight > best) best = fromTopRight;
+
+        light[idx] = best;
+      }
+    }
+
+    // Backward Sweep (Bottom-Right to Top-Left)
+    for (let y = relaxY1; y >= relaxY0; y--) {
+      const rowOffset = y * width;
+      for (let x = relaxX1; x >= relaxX0; x--) {
+        const idx = rowOffset + x;
+        const decay = getTileLightDecay(world, idx);
+        const diagDecay = decay * SQRT2;
+
+        let best = light[idx];
+        const fromRight = light[idx + 1] - decay;
+        if (fromRight > best) best = fromRight;
+
+        const fromBottom = light[idx + width] - decay;
+        if (fromBottom > best) best = fromBottom;
+
+        const fromBottomRight = light[idx + width + 1] - diagDecay;
+        if (fromBottomRight > best) best = fromBottomRight;
+
+        const fromBottomLeft = light[idx + width - 1] - diagDecay;
+        if (fromBottomLeft > best) best = fromBottomLeft;
+
+        light[idx] = best;
+      }
+    }
+  }
+}
+

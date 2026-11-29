@@ -1,0 +1,818 @@
+import {
+  CharacterAnimationState,
+  CharacterCustomization,
+  CharacterPartSlotId,
+  CharacterSpriteArchetype,
+  PaletteRamp4,
+} from '../types/game';
+
+/**
+ * Unified 60-frame sprite sheet geometry (768x896 = 12 cols x 7 rows of 64x128 4x-scaled cells).
+ * Native sprite pixel resolution per cell is 16x32 with feet grounded on y = 123 (baseline 124).
+ */
+export const CHAR_SHEET_COLS = 12;
+export const CHAR_SHEET_ROWS = 7;
+export const CHAR_CELL_W = 64;
+export const CHAR_CELL_H = 128;
+export const CHAR_SHEET_W = CHAR_SHEET_COLS * CHAR_CELL_W; // 768
+export const CHAR_SHEET_H = CHAR_SHEET_ROWS * CHAR_CELL_H; // 896
+export const CHAR_FOOT_BASELINE_Y = 124;
+
+export interface AnimationRowSpec {
+  id: CharacterAnimationState;
+  label: string;
+  row: number;
+  frames: number;
+  fps: number;
+  loop: boolean;
+}
+
+export const CHARACTER_ANIMATIONS: Record<CharacterAnimationState, AnimationRowSpec> = {
+  idle: { id: 'idle', label: 'Idle', row: 0, frames: 8, fps: 7, loop: true },
+  walk: { id: 'walk', label: 'Walk', row: 1, frames: 12, fps: 14, loop: true },
+  slash: { id: 'slash', label: 'Slash', row: 2, frames: 8, fps: 18, loop: false },
+  jump: { id: 'jump', label: 'Jump', row: 3, frames: 8, fps: 12, loop: false },
+  crouch: { id: 'crouch', label: 'Crouch', row: 4, frames: 8, fps: 7, loop: true },
+  dash: { id: 'dash', label: 'Dash', row: 5, frames: 8, fps: 16, loop: true },
+  hit_defeat: {
+    id: 'hit_defeat',
+    label: 'Hit',
+    row: 6,
+    frames: 8,
+    fps: 11,
+    loop: false,
+  },
+};
+
+export const CHARACTER_ANIMATION_ORDER: CharacterAnimationState[] = [
+  'idle',
+  'walk',
+  'slash',
+  'jump',
+  'crouch',
+  'dash',
+  'hit_defeat',
+];
+
+/**
+ * Master sprite sheet URLs for the 3 core uploaded character rigs.
+ * Heroic and Slender parts are decomposed into clean 60-frame LUT layers at load time;
+ * Chibi parts load directly from the 10 dedicated indexed-LUT layer PNGs.
+ */
+export const MASTER_SPRITE_URLS: Record<CharacterSpriteArchetype, string> = {
+  heroic: '/assets/aistudio/heroic_master_60f_4x_21b4702f.png',
+  slender: '/assets/aistudio/slender_master_60f_4x_fc99d6e0.png',
+  chibi: '/assets/aistudio/chibi_master_60f_4x_58a25265.png',
+};
+
+/**
+ * Measured 4x-pixel vertical joint landmarks (inside 64x128 idle cell, ground baseline = 124)
+ * used to seamlessly anchor mixed parts across Heroic, Slender, and Chibi skeletons.
+ */
+export interface SpriteJointLandmarks {
+  crownY: number;
+  neckY: number;
+  shoulderY: number;
+  waistY: number;
+  hipY: number;
+}
+
+export const ARCHETYPE_JOINTS: Record<CharacterSpriteArchetype, SpriteJointLandmarks> = {
+  chibi: {
+    crownY: 20,
+    neckY: 52,
+    shoulderY: 52,
+    waistY: 72,
+    hipY: 84,
+  },
+  heroic: {
+    crownY: 12,
+    neckY: 32,
+    shoulderY: 36,
+    waistY: 64,
+    hipY: 76,
+  },
+  slender: {
+    crownY: 8,
+    neckY: 24,
+    shoulderY: 28,
+    waistY: 60,
+    hipY: 72,
+  },
+};
+
+export type PartAnchorGroup =
+  | 'ground'
+  | 'hip'
+  | 'waist'
+  | 'shoulder'
+  | 'neck'
+  | 'crown'
+  | 'fx';
+
+export interface CharacterPartVariant {
+  id: string;
+  name: string;
+  /** Which sprite archetype this piece originates from (for joint alignment & UI badge) */
+  archetype?: CharacterSpriteArchetype;
+  /** Native dedicated indexed grayscale LUT 60-frame sheet (768x896) */
+  lutUrl?: string;
+  /** Optional color sheet fallback */
+  colorUrl?: string;
+  /** If set, this variant is extracted cleanly at load time from the archetype's master sheet */
+  extractFromMaster?: CharacterSpriteArchetype;
+}
+
+export interface CharacterPartSlotSpec {
+  id: CharacterPartSlotId;
+  order: number;
+  label: string;
+  optional: boolean;
+  anchorGroup: PartAnchorGroup;
+  /** Armor equipment slot that dynamically overrides this layer's palette during gameplay */
+  armorSlotBinding?: 'head' | 'chest' | 'legs';
+  variants: CharacterPartVariant[];
+}
+
+/**
+ * Extensible 10-layer Z-ordered piece catalog offering choices across Heroic, Slender, and Chibi.
+ * Future uploaded part sheets drop directly into any slot's `variants` array via `lutUrl`.
+ */
+export const CHARACTER_PART_SLOTS: CharacterPartSlotSpec[] = [
+  {
+    id: 'cloak_back',
+    order: 1,
+    label: 'Cloak Back',
+    optional: true,
+    anchorGroup: 'shoulder',
+    armorSlotBinding: 'chest',
+    variants: [
+      {
+        id: 'heroic_cloak',
+        name: 'Heroic Mantle',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_cloak',
+        name: 'Slender Cape',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_cloak',
+        name: 'Chibi Cloak',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/01_cloak_back_60f_4x_29474c48.png',
+        lutUrl: '/assets/aistudio/01_cloak_back_indexed_lut_60f_4x_696070bc.png',
+      },
+      { id: 'none', name: 'None' },
+    ],
+  },
+  {
+    id: 'tail',
+    order: 2,
+    label: 'Tail',
+    optional: true,
+    anchorGroup: 'hip',
+    variants: [
+      {
+        id: 'heroic_tail',
+        name: 'Heroic Tail',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_tail',
+        name: 'Slender Whip',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_tail',
+        name: 'Chibi Tuft',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/02_tail_60f_4x_e3db3110.png',
+        lutUrl: '/assets/aistudio/02_tail_indexed_lut_60f_4x_e75a0899.png',
+      },
+      { id: 'none', name: 'None' },
+    ],
+  },
+  {
+    id: 'body_limbs',
+    order: 3,
+    label: 'Body & Limbs',
+    optional: false,
+    anchorGroup: 'ground',
+    variants: [
+      {
+        id: 'heroic_body',
+        name: 'Heroic Frame',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_body',
+        name: 'Slender Frame',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_body',
+        name: 'Chibi Frame',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/03_body_limbs_60f_4x_34efa55e.png',
+        lutUrl: '/assets/aistudio/03_body_limbs_indexed_lut_60f_4x_2273f9f6.png',
+      },
+    ],
+  },
+  {
+    id: 'head_snout_eye',
+    order: 4,
+    label: 'Head & Snout',
+    optional: false,
+    anchorGroup: 'neck',
+    variants: [
+      {
+        id: 'heroic_head',
+        name: 'Heroic Head',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_head',
+        name: 'Slender Head',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_head',
+        name: 'Chibi Head',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/04_head_snout_eye_60f_4x_8f9429ac.png',
+        lutUrl: '/assets/aistudio/04_head_snout_eye_indexed_lut_60f_4x_1fb634b1.png',
+      },
+    ],
+  },
+  {
+    id: 'horns_crest',
+    order: 5,
+    label: 'Horns & Crest',
+    optional: true,
+    anchorGroup: 'crown',
+    armorSlotBinding: 'head',
+    variants: [
+      {
+        id: 'heroic_horns',
+        name: 'Heroic Crest',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_horns',
+        name: 'Slender Horns',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_horns',
+        name: 'Chibi Ridge',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/05_horns_crest_60f_4x_c2402846.png',
+        lutUrl: '/assets/aistudio/05_horns_crest_indexed_lut_60f_4x_fc54de54.png',
+      },
+      { id: 'none', name: 'None' },
+    ],
+  },
+  {
+    id: 'markings_scars',
+    order: 6,
+    label: 'Markings & Scars',
+    optional: true,
+    anchorGroup: 'neck',
+    variants: [
+      { id: 'none', name: 'None' },
+      {
+        id: 'markings_slot_01',
+        name: 'Markings Layer',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/06_markings_scars_60f_4x_c6ba7cec.png',
+        lutUrl: '/assets/aistudio/06_markings_scars_indexed_lut_60f_4x_c6ba7cec.png',
+      },
+    ],
+  },
+  {
+    id: 'greaves_boots',
+    order: 7,
+    label: 'Greaves & Boots',
+    optional: true,
+    anchorGroup: 'ground',
+    armorSlotBinding: 'legs',
+    variants: [
+      {
+        id: 'heroic_greaves',
+        name: 'Heroic Greaves',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_greaves',
+        name: 'Slender Boots',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_greaves',
+        name: 'Chibi Greaves',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/07_greaves_boots_60f_4x_8356ffb6.png',
+        lutUrl: '/assets/aistudio/07_greaves_boots_indexed_lut_60f_4x_0384e7c9.png',
+      },
+      { id: 'none', name: 'Barefoot' },
+    ],
+  },
+  {
+    id: 'torso_kilt_collar',
+    order: 8,
+    label: 'Torso & Kilt',
+    optional: true,
+    anchorGroup: 'waist',
+    armorSlotBinding: 'chest',
+    variants: [
+      {
+        id: 'heroic_torso',
+        name: 'Heroic Kilt',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_torso',
+        name: 'Slender Tunic',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_torso',
+        name: 'Chibi Tunic',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/08_torso_kilt_collar_60f_4x_2fb2a31b.png',
+        lutUrl: '/assets/aistudio/08_torso_kilt_collar_indexed_lut_60f_4x_2f347cfb.png',
+      },
+      { id: 'none', name: 'None' },
+    ],
+  },
+  {
+    id: 'pauldron_bracers',
+    order: 9,
+    label: 'Pauldron & Bracers',
+    optional: true,
+    anchorGroup: 'shoulder',
+    armorSlotBinding: 'chest',
+    variants: [
+      {
+        id: 'heroic_pauldron',
+        name: 'Heroic Pauldron',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_pauldron',
+        name: 'Slender Guard',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_pauldron',
+        name: 'Chibi Pauldron',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/09_pauldron_bracers_60f_4x_677d04bb.png',
+        lutUrl: '/assets/aistudio/09_pauldron_bracers_indexed_lut_60f_4x_5ef693c8.png',
+      },
+      { id: 'none', name: 'None' },
+    ],
+  },
+  {
+    id: 'weapons_offhand_fx',
+    order: 10,
+    label: 'Aura & Weapon FX',
+    optional: true,
+    anchorGroup: 'fx',
+    variants: [
+      {
+        id: 'heroic_fx',
+        name: 'Heroic Sparks',
+        archetype: 'heroic',
+        extractFromMaster: 'heroic',
+      },
+      {
+        id: 'slender_fx',
+        name: 'Slender Motes',
+        archetype: 'slender',
+        extractFromMaster: 'slender',
+      },
+      {
+        id: 'chibi_fx',
+        name: 'Chibi Sparks',
+        archetype: 'chibi',
+        colorUrl: '/assets/aistudio/10_weapons_offhand_fx_60f_4x_044c1ead.png',
+        lutUrl: '/assets/aistudio/10_weapons_offhand_fx_indexed_lut_60f_4x_37e11c1f.png',
+      },
+      { id: 'none', name: 'None' },
+    ],
+  },
+];
+
+export interface NamedPalettePreset {
+  id: string;
+  name: string;
+  ramp: PaletteRamp4;
+}
+
+export const FUR_PALETTES: NamedPalettePreset[] = [
+  {
+    id: 'golden_sun',
+    name: 'Golden Sun',
+    ramp: { outline: '#241708', dark: '#854D0E', mid: '#CA8A04', light: '#FACC15' },
+  },
+  {
+    id: 'russet_fox',
+    name: 'Russet Ember',
+    ramp: { outline: '#27110B', dark: '#7C2D12', mid: '#C2410C', light: '#FB923C' },
+  },
+  {
+    id: 'obsidian_wolf',
+    name: 'Ash Slate',
+    ramp: { outline: '#111318', dark: '#334155', mid: '#64748B', light: '#CBD5E1' },
+  },
+  {
+    id: 'frost_mane',
+    name: 'Frost Pelt',
+    ramp: { outline: '#182433', dark: '#4B6B8A', mid: '#93B4D1', light: '#E6F2FA' },
+  },
+  {
+    id: 'moss_warden',
+    name: 'Verdant Scale',
+    ramp: { outline: '#102114', dark: '#1E5631', mid: '#3F8F4F', light: '#86D48A' },
+  },
+  {
+    id: 'chestnut_bear',
+    name: 'Chestnut Hide',
+    ramp: { outline: '#21130D', dark: '#5C3422', mid: '#8C5338', light: '#C78A68' },
+  },
+  {
+    id: 'dusk_panther',
+    name: 'Dusk Indigo',
+    ramp: { outline: '#161224', dark: '#3B2E66', mid: '#634EA3', light: '#A594E0' },
+  },
+];
+
+export const CLOTH_PALETTES: NamedPalettePreset[] = [
+  {
+    id: 'crimson_guard',
+    name: 'Crimson Wax',
+    ramp: { outline: '#210B0E', dark: '#571B23', mid: '#822733', light: '#AD3B49' },
+  },
+  {
+    id: 'forest_cloak',
+    name: 'Pine Weave',
+    ramp: { outline: '#0B1F14', dark: '#1B4D32', mid: '#2D734C', light: '#4EA372' },
+  },
+  {
+    id: 'cobalt_banner',
+    name: 'Cobalt Linen',
+    ramp: { outline: '#0D192E', dark: '#1D3E73', mid: '#2E5FA8', light: '#5C92DB' },
+  },
+  {
+    id: 'ochre_nomad',
+    name: 'Desert Ochre',
+    ramp: { outline: '#241809', dark: '#6E4A16', mid: '#A37024', light: '#D6A14B' },
+  },
+  {
+    id: 'amethyst_robe',
+    name: 'Royal Plum',
+    ramp: { outline: '#1C0D26', dark: '#4C2166', mid: '#743699', light: '#A663CC' },
+  },
+  {
+    id: 'charcoal_scout',
+    name: 'Shadow Cloth',
+    ramp: { outline: '#121010', dark: '#2E2927', mid: '#4D4542', light: '#756A65' },
+  },
+  {
+    id: 'parchment_tunic',
+    name: 'Ivory Wool',
+    ramp: { outline: '#2E2318', dark: '#78624B', mid: '#B09679', light: '#E6D3B8' },
+  },
+];
+
+export const ARMOR_PALETTES: NamedPalettePreset[] = [
+  {
+    id: 'forged_steel',
+    name: 'Forged Steel',
+    ramp: { outline: '#18181B', dark: '#52525B', mid: '#8E8E99', light: '#D4D4D8' },
+  },
+  {
+    id: 'burnished_bronze',
+    name: 'Copper Plate',
+    ramp: { outline: '#261409', dark: '#783B18', mid: '#B8622A', light: '#E89D63' },
+  },
+  {
+    id: 'gilded_plate',
+    name: 'Gilded Brass',
+    ramp: { outline: '#241B07', dark: '#7A5912', mid: '#BA8E23', light: '#F2D06B' },
+  },
+  {
+    id: 'mythril_weave',
+    name: 'Mythril Sheen',
+    ramp: { outline: '#0C2629', dark: '#1D6B70', mid: '#38B2AC', light: '#A8F5EC' },
+  },
+  {
+    id: 'obsidian_mail',
+    name: 'Obsidian Plate',
+    ramp: { outline: '#0F0B1A', dark: '#2E1F4D', mid: '#56398A', light: '#9975D1' },
+  },
+  {
+    id: 'cobalt_iron',
+    name: 'Cobalt Plate',
+    ramp: { outline: '#0C162B', dark: '#21407A', mid: '#3B6EC2', light: '#93BFF7' },
+  },
+  {
+    id: 'infernal_slag',
+    name: 'Infernal Forged',
+    ramp: { outline: '#210A08', dark: '#6E1E16', mid: '#B53826', light: '#F58556' },
+  },
+];
+
+export const FX_PALETTES: NamedPalettePreset[] = [
+  {
+    id: 'solar_gold',
+    name: 'Solar Spark',
+    ramp: { outline: '#92400E', dark: '#FBBF24', mid: '#FDE68A', light: '#FFFBEB' },
+  },
+  {
+    id: 'arcane_cyan',
+    name: 'Arcane Frost',
+    ramp: { outline: '#0E4E6E', dark: '#0EA5E9', mid: '#7DD3FC', light: '#F0F9FF' },
+  },
+  {
+    id: 'emerald_wisp',
+    name: 'Verdant Wisp',
+    ramp: { outline: '#14532D', dark: '#10B981', mid: '#6EE7B7', light: '#ECFDF5' },
+  },
+  {
+    id: 'crimson_ember',
+    name: 'Ember Flare',
+    ramp: { outline: '#7F1D1D', dark: '#EF4444', mid: '#FCA5A5', light: '#FEF2F2' },
+  },
+  {
+    id: 'violet_rift',
+    name: 'Aether Violet',
+    ramp: { outline: '#4C1D95', dark: '#8B5CF6', mid: '#C4B5FD', light: '#F5F3FF' },
+  },
+  {
+    id: 'moonlight_silver',
+    name: 'Moonlit Mist',
+    ramp: { outline: '#334155', dark: '#94A3B8', mid: '#E2E8F0', light: '#FFFFFF' },
+  },
+];
+
+export function buildArchetypePartsPreset(
+  archetype: CharacterSpriteArchetype
+): Record<CharacterPartSlotId, string> {
+  return {
+    cloak_back: `${archetype}_cloak`,
+    tail: `${archetype}_tail`,
+    body_limbs: `${archetype}_body`,
+    head_snout_eye: `${archetype}_head`,
+    horns_crest: `${archetype}_horns`,
+    markings_scars: 'none',
+    greaves_boots: `${archetype}_greaves`,
+    torso_kilt_collar: `${archetype}_torso`,
+    pauldron_bracers: `${archetype}_pauldron`,
+    weapons_offhand_fx: `${archetype}_fx`,
+  };
+}
+
+export const DEFAULT_CHARACTER_CUSTOMIZATION: CharacterCustomization = {
+  furPaletteId: 'golden_sun',
+  clothPaletteId: 'crimson_guard',
+  armorPaletteId: 'forged_steel',
+  fxPaletteId: 'solar_gold',
+  parts: buildArchetypePartsPreset('heroic'),
+};
+
+/** Legacy variant ID migration map so older saved profiles upgrade seamlessly */
+const LEGACY_VARIANT_TO_CHIBI: Record<string, string> = {
+  tattered_cloak: 'chibi_cloak',
+  default_tail: 'chibi_tail',
+  base_body: 'chibi_body',
+  base_head: 'chibi_head',
+  crest_horns: 'chibi_horns',
+  plated_greaves: 'chibi_greaves',
+  vanguard_kilt: 'chibi_torso',
+  iron_pauldron: 'chibi_pauldron',
+  solar_sparks: 'chibi_fx',
+};
+
+function clampByte(n: number): number {
+  return Math.max(0, Math.min(255, Math.round(n)));
+}
+
+export function hexToRgbTuple(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '').trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return [180, 140, 80];
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+export function rgbTupleToHex(r: number, g: number, b: number): string {
+  return (
+    '#' +
+    [clampByte(r), clampByte(g), clampByte(b)]
+      .map((v) => v.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+/**
+ * Generates an artist-grade 4-stop pixel-art shading ramp (outline, dark, mid, light)
+ * from any user-picked base color.
+ */
+export function deriveRampFromBaseHex(baseHex: string): PaletteRamp4 {
+  const [r, g, b] = hexToRgbTuple(baseHex);
+  const outline = rgbTupleToHex(r * 0.2, g * 0.18, b * 0.22);
+  const dark = rgbTupleToHex(r * 0.62, g * 0.58, b * 0.64);
+  const mid = rgbTupleToHex(r, g, b);
+  const light = rgbTupleToHex(
+    r + (255 - r) * 0.44,
+    g + (255 - g) * 0.42,
+    b + (255 - b) * 0.36
+  );
+  return { outline, dark, mid, light };
+}
+
+/**
+ * Generates a bright luminous 4-stop FX ramp from a custom hex color.
+ */
+export function deriveFxRampFromBaseHex(baseHex: string): PaletteRamp4 {
+  const [r, g, b] = hexToRgbTuple(baseHex);
+  return {
+    outline: rgbTupleToHex(r * 0.45, g * 0.45, b * 0.45),
+    dark: rgbTupleToHex(r, g, b),
+    mid: rgbTupleToHex(
+      r + (255 - r) * 0.52,
+      g + (255 - g) * 0.52,
+      b + (255 - b) * 0.52
+    ),
+    light: rgbTupleToHex(
+      r + (255 - r) * 0.88,
+      g + (255 - g) * 0.88,
+      b + (255 - b) * 0.88
+    ),
+  };
+}
+
+/**
+ * Derives a metallic 4-stop armor ramp from an equipped armor item's iconColor and iconAccent.
+ */
+export function deriveArmorMaterialRamp(
+  iconColor: string,
+  iconAccent: string
+): PaletteRamp4 {
+  const [r, g, b] = hexToRgbTuple(iconColor);
+  const [ar, ag, ab] = hexToRgbTuple(iconAccent);
+  return {
+    outline: rgbTupleToHex(r * 0.2, g * 0.19, b * 0.22),
+    dark: rgbTupleToHex(r * 0.58, g * 0.56, b * 0.62),
+    mid: rgbTupleToHex(r, g, b),
+    light: rgbTupleToHex(
+      ar * 0.72 + Math.min(255, r + 65) * 0.28,
+      ag * 0.72 + Math.min(255, g + 65) * 0.28,
+      ab * 0.72 + Math.min(255, b + 65) * 0.28
+    ),
+  };
+}
+
+export function resolveCharacterPalettes(custom: CharacterCustomization): {
+  fur: PaletteRamp4;
+  cloth: PaletteRamp4;
+  armor: PaletteRamp4;
+  fx: PaletteRamp4;
+} {
+  const fur =
+    custom.furPaletteId === 'custom' && custom.customFurHex
+      ? deriveRampFromBaseHex(custom.customFurHex)
+      : (FUR_PALETTES.find((p) => p.id === custom.furPaletteId) ?? FUR_PALETTES[0]).ramp;
+
+  const cloth =
+    custom.clothPaletteId === 'custom' && custom.customClothHex
+      ? deriveRampFromBaseHex(custom.customClothHex)
+      : (CLOTH_PALETTES.find((p) => p.id === custom.clothPaletteId) ?? CLOTH_PALETTES[0]).ramp;
+
+  const armor =
+    custom.armorPaletteId === 'custom' && custom.customArmorHex
+      ? deriveRampFromBaseHex(custom.customArmorHex)
+      : (ARMOR_PALETTES.find((p) => p.id === custom.armorPaletteId) ?? ARMOR_PALETTES[0]).ramp;
+
+  const fx =
+    custom.fxPaletteId === 'custom' && custom.customFxHex
+      ? deriveFxRampFromBaseHex(custom.customFxHex)
+      : (FX_PALETTES.find((p) => p.id === custom.fxPaletteId) ?? FX_PALETTES[0]).ramp;
+
+  return { fur, cloth, armor, fx };
+}
+
+export function sanitizeCharacterCustomization(
+  raw: Partial<CharacterCustomization> | null | undefined
+): CharacterCustomization {
+  // If migrating an older profile that stored bodyBuild ('heroic'/'slender') with legacy Chibi-only part IDs
+  const legacyBuild =
+    raw?.bodyBuild === 'heroic' ||
+    raw?.bodyBuild === 'slender' ||
+    raw?.bodyBuild === 'chibi'
+      ? raw.bodyBuild
+      : undefined;
+
+  const isLegacyPartSchema =
+    raw?.parts &&
+    Object.values(raw.parts).some((val) => val in LEGACY_VARIANT_TO_CHIBI);
+
+  const baseParts: Record<CharacterPartSlotId, string> =
+    legacyBuild && isLegacyPartSchema
+      ? buildArchetypePartsPreset(legacyBuild)
+      : { ...DEFAULT_CHARACTER_CUSTOMIZATION.parts };
+
+  if (raw?.parts) {
+    for (const slot of CHARACTER_PART_SLOTS) {
+      let candidate = raw.parts[slot.id];
+      if (!candidate) continue;
+
+      // Preserve explicit 'none' choices from older Chibi saves
+      if (isLegacyPartSchema && legacyBuild && legacyBuild !== 'chibi') {
+        if (candidate === 'none') {
+          baseParts[slot.id] = 'none';
+        }
+        continue;
+      }
+
+      if (candidate in LEGACY_VARIANT_TO_CHIBI) {
+        candidate = LEGACY_VARIANT_TO_CHIBI[candidate];
+      }
+      if (slot.variants.some((v) => v.id === candidate)) {
+        baseParts[slot.id] = candidate;
+      }
+    }
+  }
+
+  return {
+    furPaletteId: raw?.furPaletteId || DEFAULT_CHARACTER_CUSTOMIZATION.furPaletteId,
+    clothPaletteId: raw?.clothPaletteId || DEFAULT_CHARACTER_CUSTOMIZATION.clothPaletteId,
+    armorPaletteId: raw?.armorPaletteId || DEFAULT_CHARACTER_CUSTOMIZATION.armorPaletteId,
+    fxPaletteId: raw?.fxPaletteId || DEFAULT_CHARACTER_CUSTOMIZATION.fxPaletteId,
+    customFurHex: raw?.customFurHex,
+    customClothHex: raw?.customClothHex,
+    customArmorHex: raw?.customArmorHex,
+    customFxHex: raw?.customFxHex,
+    parts: baseParts,
+  };
+}
+
+/**
+ * Randomly mixes individual parts across Heroic, Slender, and Chibi alongside LUT palettes.
+ */
+export function randomizeCharacterCustomization(): CharacterCustomization {
+  const pick = <T,>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)];
+
+  const parts: Record<CharacterPartSlotId, string> = {
+    ...DEFAULT_CHARACTER_CUSTOMIZATION.parts,
+  };
+
+  for (const slot of CHARACTER_PART_SLOTS) {
+    if (slot.id === 'markings_scars') {
+      parts[slot.id] = 'none';
+      continue;
+    }
+    const nonEmpty = slot.variants.filter((v) => v.id !== 'none');
+    if (slot.optional && nonEmpty.length > 0) {
+      // Favor equipping pieces ~80% of the time for rich silhouettes while allowing bare variations
+      parts[slot.id] =
+        Math.random() < 0.8 ? pick(nonEmpty).id : 'none';
+    } else if (nonEmpty.length > 0) {
+      parts[slot.id] = pick(nonEmpty).id;
+    }
+  }
+
+  return {
+    furPaletteId: pick(FUR_PALETTES).id,
+    clothPaletteId: pick(CLOTH_PALETTES).id,
+    armorPaletteId: pick(ARMOR_PALETTES).id,
+    fxPaletteId: pick(FX_PALETTES).id,
+    parts,
+  };
+}

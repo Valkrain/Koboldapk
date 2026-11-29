@@ -1,0 +1,1508 @@
+import {
+  FURNITURE_PROP_URLS,
+  getFurnitureFootprint,
+  getFurnitureItemSpriteUrl,
+  PropSpriteVariantKey,
+  woodKeyToSpecies,
+  woodSpeciesToKey,
+  WoodStyleKey,
+} from '../constants/furnitureRegistry';
+import { BLOCK_REGISTRY } from '../constants/registry';
+import {
+  BlockId,
+  PIXELS_PER_BLOCK_SIDE,
+  WoodSpecies,
+} from '../types/game';
+import { TILE_SIZE, WorldBuffers } from './worldGen';
+
+export {
+  FURNITURE_PROP_URLS,
+  getFurnitureFootprint,
+  getFurnitureItemSpriteUrl,
+  woodKeyToSpecies,
+  woodSpeciesToKey,
+};
+export type { PropSpriteVariantKey, WoodStyleKey };
+
+// ============================================================================
+// BIT-PACKED TILE METADATA HELPERS (Reuses upper bits of world.floraMeta)
+// ============================================================================
+export const TILE_META_SPECIES_MASK = 0x03;
+export const TILE_META_ROOT_MASK = 0x0c;
+export const TILE_META_PROP_DX_SHIFT = 2;
+export const TILE_META_PROP_DX_MASK = 0x0c;
+export const TILE_META_PLAYER_PLACED = 0x10;
+export const TILE_META_DOOR_OPEN = 0x20;
+export const TILE_META_DOOR_PART_SHIFT = 6;
+export const TILE_META_DOOR_PART_MASK = 0xc0;
+export const TILE_META_PROP_DY_SHIFT = 6;
+export const TILE_META_PROP_DY_MASK = 0xc0;
+
+export function getTileWoodSpecies(meta: number): WoodSpecies {
+  const s = meta & TILE_META_SPECIES_MASK;
+  if (s === 1) return 1;
+  if (s === 2) return 2;
+  return 0;
+}
+
+export function isTilePlayerPlaced(meta: number): boolean {
+  return (meta & TILE_META_PLAYER_PLACED) !== 0;
+}
+
+export function isDoorTileOpen(meta: number): boolean {
+  return (meta & TILE_META_DOOR_OPEN) !== 0;
+}
+
+export function getDoorTilePart(meta: number): 0 | 1 | 2 {
+  const part = (meta & TILE_META_DOOR_PART_MASK) >>> TILE_META_DOOR_PART_SHIFT;
+  if (part === 1) return 1;
+  if (part === 2) return 2;
+  return 0;
+}
+
+export function getPropTileDx(meta: number): number {
+  return (meta & TILE_META_PROP_DX_MASK) >>> TILE_META_PROP_DX_SHIFT;
+}
+
+export function getPropTileDy(meta: number): number {
+  return (meta & TILE_META_PROP_DY_MASK) >>> TILE_META_PROP_DY_SHIFT;
+}
+
+export function packPlayerPlacedMeta(species: WoodSpecies = 0): number {
+  return (species & TILE_META_SPECIES_MASK) | TILE_META_PLAYER_PLACED;
+}
+
+export function packMultiTileFurnitureMeta(
+  species: WoodSpecies,
+  dx: number,
+  dy: number
+): number {
+  return (
+    (species & TILE_META_SPECIES_MASK) |
+    ((dx & 0x03) << TILE_META_PROP_DX_SHIFT) |
+    TILE_META_PLAYER_PLACED |
+    ((dy & 0x03) << TILE_META_PROP_DY_SHIFT)
+  );
+}
+
+export function packDoorTileMeta(
+  species: WoodSpecies,
+  isOpen: boolean,
+  part: 0 | 1 | 2
+): number {
+  return (
+    (species & TILE_META_SPECIES_MASK) |
+    TILE_META_PLAYER_PLACED |
+    (isOpen ? TILE_META_DOOR_OPEN : 0) |
+    ((part & 0x03) << TILE_META_DOOR_PART_SHIFT)
+  );
+}
+
+/**
+ * Given any tile `(tx, ty)` belonging to a placed multi-tile furniture prop, door, or crafting station,
+ * resolves its bottom-left anchor `(originTx, originTy)` and active footprint `{ width, height }`.
+ * Gracefully falls back to `{ width: 1, height: 1 }` for legacy 1x1 props from older saves.
+ */
+export function resolvePropOriginTile(
+  world: WorldBuffers,
+  tx: number,
+  ty: number
+): {
+  originTx: number;
+  originTy: number;
+  width: number;
+  height: number;
+  blockId: BlockId;
+  species: WoodSpecies;
+  meta: number;
+} {
+  const idx = ty * world.width + tx;
+  const blockId = world.blocks[idx] as BlockId;
+  const meta = world.floraMeta ? world.floraMeta[idx] : 0;
+  const species = getTileWoodSpecies(meta);
+  const fp = getFurnitureFootprint(blockId);
+
+  if (fp.width <= 1 && fp.height <= 1) {
+    return {
+      originTx: tx,
+      originTy: ty,
+      width: 1,
+      height: 1,
+      blockId,
+      species,
+      meta,
+    };
+  }
+
+  const dx = blockId === BlockId.DOOR ? 0 : getPropTileDx(meta);
+  const dy = blockId === BlockId.DOOR ? getDoorTilePart(meta) : getPropTileDy(meta);
+  const candOriginTx = tx - dx;
+  const candOriginTy = ty + dy;
+
+  // Verify whether adjacent tiles in the multi-tile footprint match blockId (protects legacy 1x1 saves)
+  let matchingTiles = 0;
+  for (let py = 0; py < fp.height; py++) {
+    const checkY = candOriginTy - py;
+    if (checkY < 0 || checkY >= world.height) continue;
+    for (let px = 0; px < fp.width; px++) {
+      const checkX = candOriginTx + px;
+      if (checkX < 0 || checkX >= world.width) continue;
+      if ((world.blocks[checkY * world.width + checkX] as BlockId) === blockId) {
+        matchingTiles++;
+      }
+    }
+  }
+
+  if (matchingTiles <= 1 && (fp.width > 1 || fp.height > 1)) {
+    return {
+      originTx: tx,
+      originTy: ty,
+      width: 1,
+      height: 1,
+      blockId,
+      species,
+      meta,
+    };
+  }
+
+  return {
+    originTx: candOriginTx,
+    originTy: candOriginTy,
+    width: fp.width,
+    height: fp.height,
+    blockId,
+    species,
+    meta,
+  };
+}
+
+// ============================================================================
+// PLATFORM END ANGLED SUPPORT PIXEL EXTENSION
+// ============================================================================
+/**
+ * Extends the 45-degree diagonal angled brace on `platform_left` and `platform_right`
+ * all the way to the outer tile seam (x=15 on left end, x=0 on right end) and lower
+ * corner (y=15), sampling exact RGBA highlight/mid/shadow/outline tones from the
+ * sprite's own existing strut rows so the brace extends to the exact same distance
+ * as the platform deck proper.
+ */
+function buildExtendedPlatformEndCanvas(
+  sourceImg: HTMLImageElement,
+  side: 'left' | 'right'
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 16;
+  canvas.height = 16;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(sourceImg, 0, 0, 16, 16);
+
+  const imgData = ctx.getImageData(0, 0, 16, 16);
+  const d = imgData.data;
+
+  const getPx = (x: number, y: number): [number, number, number, number] => {
+    const o = (y * 16 + x) * 4;
+    return [d[o], d[o + 1], d[o + 2], d[o + 3]];
+  };
+  const setPx = (x: number, y: number, rgba: [number, number, number, number]) => {
+    if (x < 0 || x >= 16 || y < 0 || y >= 16) return;
+    const o = (y * 16 + x) * 4;
+    d[o] = rgba[0];
+    d[o + 1] = rgba[1];
+    d[o + 2] = rgba[2];
+    d[o + 3] = rgba[3];
+  };
+  const clearPx = (x: number, y: number) => {
+    if (x < 0 || x >= 16 || y < 0 || y >= 16) return;
+    const o = (y * 16 + x) * 4;
+    d[o] = 0;
+    d[o + 1] = 0;
+    d[o + 2] = 0;
+    d[o + 3] = 0;
+  };
+
+  // Sample exact 6-pixel diagonal brace profile from row y=8 of the original sprite
+  const sampleStartX = side === 'left' ? 6 : 4;
+  const profile: [number, number, number, number][] = [];
+  for (let i = 0; i < 6; i++) {
+    profile.push(getPx(sampleStartX + i, 8));
+  }
+  const outlineRgba = profile[0][3] > 128 ? profile[0] : ([38, 22, 14, 255] as [number, number, number, number]);
+
+  // Clear the prematurely stopped tip region (rows 10..15) so no old dark cap pixels remain inside
+  for (let y = 10; y < 16; y++) {
+    for (let x = 0; x < 16; x++) {
+      clearPx(x, y);
+    }
+  }
+
+  // Continue the diagonal 45-degree brace cleanly through rows 10..15 right to the tile seam!
+  for (let y = 10; y < 16; y++) {
+    const startX = side === 'left' ? y - 2 : 12 - y;
+    for (let i = 0; i < 6; i++) {
+      const px = startX + i;
+      if (px < 0 || px >= 16) continue;
+      if (y === 15) {
+        // Crisp dark outline seal along the bottom contact row
+        setPx(px, y, outlineRgba);
+      } else {
+        setPx(px, y, profile[i]);
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
+}
+
+/**
+ * Synthesizes a standalone 1-tile capped platform by cleanly joining the left cap of
+ * `platform_left` and right cap of `platform_right` when a platform has no horizontal neighbors.
+ */
+function buildSingleTilePlatformCanvas(
+  leftImg: HTMLImageElement,
+  rightImg: HTMLImageElement
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 16;
+  canvas.height = 16;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(leftImg, 0, 0, 8, 16, 0, 0, 8, 16);
+  ctx.drawImage(rightImg, 8, 0, 8, 16, 8, 0, 8, 16);
+  return canvas;
+}
+
+// ============================================================================
+// CRAFTED PLAYER-PLACED BLOCK PIXEL-ART GENERATOR
+// Matches the exact dark-outlined, top-left lit, riveted pixel-art style of
+// the 45 uploaded furniture props so player-placed blocks never look like wild logs.
+// ============================================================================
+
+interface CraftedBlockPalette {
+  outline: string;
+  seam: string;
+  highlight: string;
+  mid: string;
+  midAlt: string;
+  shadow: string;
+  rivet?: string;
+  pattern: 'planks' | 'masonry' | 'tamped_earth' | 'cut_ice' | 'framed_ore' | 'glass_pane' | 'trimmed_hedge';
+}
+
+const WOOD_PLANK_PALETTES: Record<WoodSpecies, CraftedBlockPalette> = {
+  // Oak: warm golden-chestnut with espresso outline & wrought-iron nail rivets
+  0: {
+    outline: '#341B0E',
+    seam: '#5B3117',
+    highlight: '#E6AE68',
+    mid: '#B66F36',
+    midAlt: '#A35E2B',
+    shadow: '#7D411A',
+    rivet: '#5E758C',
+    pattern: 'planks',
+  },
+  // Birch: pale cream-ivory with dark umber outline & steel rivets
+  1: {
+    outline: '#382315',
+    seam: '#7C5D41',
+    highlight: '#F7EFE0',
+    mid: '#DDD0B5',
+    midAlt: '#CFC0A1',
+    shadow: '#AE9A77',
+    rivet: '#60778E',
+    pattern: 'planks',
+  },
+  // Ironwood: cool slate-steel timber with deep navy-iron outline & brass rivets
+  2: {
+    outline: '#18212C',
+    seam: '#313E4D',
+    highlight: '#A9BACB',
+    mid: '#6E8093',
+    midAlt: '#5D6E80',
+    shadow: '#435161',
+    rivet: '#E4C07B',
+    pattern: 'planks',
+  },
+};
+
+function getCraftedBlockPalette(
+  blockId: BlockId,
+  species: WoodSpecies
+): CraftedBlockPalette {
+  if (blockId === BlockId.WOOD_PLANK || blockId === BlockId.WOOD) {
+    return WOOD_PLANK_PALETTES[species];
+  }
+
+  switch (blockId) {
+    case BlockId.DIRT:
+    case BlockId.GRASS:
+      return {
+        outline: '#2D1A10',
+        seam: '#4B2E1E',
+        highlight: '#9B7152',
+        mid: '#765138',
+        midAlt: '#65432D',
+        shadow: '#4E3220',
+        rivet: blockId === BlockId.GRASS ? '#4ADE80' : '#8A6347',
+        pattern: 'tamped_earth',
+      };
+    case BlockId.STONE:
+    case BlockId.STONE_BRICK:
+      return {
+        outline: '#1B222D',
+        seam: '#334155',
+        highlight: '#A3B3C6',
+        mid: '#738498',
+        midAlt: '#64748B',
+        shadow: '#475569',
+        pattern: 'masonry',
+      };
+    case BlockId.SAND:
+    case BlockId.SANDSTONE:
+      return {
+        outline: '#3D1F0B',
+        seam: '#743D15',
+        highlight: '#F6CB7A',
+        mid: '#CC8A3A',
+        midAlt: '#B77328',
+        shadow: '#8E5218',
+        pattern: 'masonry',
+      };
+    case BlockId.SNOW:
+    case BlockId.PERMAFROST:
+      return {
+        outline: '#1C3554',
+        seam: '#4E7AA8',
+        highlight: '#F2FAFF',
+        mid: blockId === BlockId.SNOW ? '#D5E9F8' : '#7BC8F6',
+        midAlt: blockId === BlockId.SNOW ? '#BFD8EE' : '#53AEE8',
+        shadow: blockId === BlockId.SNOW ? '#8DB2D3' : '#2E7DBB',
+        pattern: 'cut_ice',
+      };
+    case BlockId.BASALT:
+      return {
+        outline: '#111318',
+        seam: '#262A34',
+        highlight: '#687082',
+        mid: '#3F4552',
+        midAlt: '#333844',
+        shadow: '#222630',
+        pattern: 'masonry',
+      };
+    case BlockId.OBSIDIAN:
+      return {
+        outline: '#11091C',
+        seam: '#331A52',
+        highlight: '#9D6CE0',
+        mid: '#4C2875',
+        midAlt: '#3A1D5C',
+        shadow: '#23103A',
+        rivet: '#C084FC',
+        pattern: 'framed_ore',
+      };
+    case BlockId.GLASS:
+      return {
+        outline: '#1E3A52',
+        seam: '#4C7A9C',
+        highlight: '#F0F9FF',
+        mid: '#BAE6FD',
+        midAlt: '#7DD3FC',
+        shadow: '#38BDF8',
+        pattern: 'glass_pane',
+      };
+    case BlockId.LEAVES:
+      return {
+        outline: '#14321D',
+        seam: '#1D4D2B',
+        highlight: '#6EE792',
+        mid: '#2EA352',
+        midAlt: '#248743',
+        shadow: '#1A6130',
+        pattern: 'trimmed_hedge',
+      };
+    default: {
+      const meta = BLOCK_REGISTRY[blockId];
+      return {
+        outline: '#1B222D',
+        seam: meta?.secondaryColor || '#334155',
+        highlight: meta?.accentColor || '#E2E8F0',
+        mid: meta?.primaryColor || '#64748B',
+        midAlt: meta?.secondaryColor || '#475569',
+        shadow: '#273140',
+        rivet: meta?.accentColor || '#FDE68A',
+        pattern: 'framed_ore',
+      };
+    }
+  }
+}
+
+function renderCraftedBlockTileCanvas(palette: CraftedBlockPalette): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = 16;
+  c.height = 16;
+  const ctx = c.getContext('2d');
+  if (!ctx) return c;
+  ctx.imageSmoothingEnabled = false;
+
+  // Base fill
+  ctx.fillStyle = palette.mid;
+  ctx.fillRect(0, 0, 16, 16);
+
+  if (palette.pattern === 'planks') {
+    // 3 horizontal milled planks (rows 1..4, 6..9, 11..14) with crisp grain, bevel highlights & rivets
+    const bands = [
+      { y: 1, h: 4, jointX: 10 },
+      { y: 6, h: 4, jointX: 5 },
+      { y: 11, h: 4, jointX: 12 },
+    ];
+    for (let i = 0; i < bands.length; i++) {
+      const b = bands[i];
+      ctx.fillStyle = i % 2 === 0 ? palette.mid : palette.midAlt;
+      ctx.fillRect(1, b.y, 14, b.h);
+      // Warm top-left highlight bevel on each plank
+      ctx.fillStyle = palette.highlight;
+      ctx.fillRect(1, b.y, 13, 1);
+      // Bottom underside shadow of each plank
+      ctx.fillStyle = palette.shadow;
+      ctx.fillRect(1, b.y + b.h - 1, 14, 1);
+      // Horizontal dark seam between planks
+      if (b.y + b.h < 15) {
+        ctx.fillStyle = palette.seam;
+        ctx.fillRect(1, b.y + b.h, 14, 1);
+      }
+      // Staggered vertical plank butt-joint + tiny rivet nails
+      ctx.fillStyle = palette.seam;
+      ctx.fillRect(b.jointX, b.y, 1, b.h);
+      ctx.fillStyle = palette.highlight;
+      ctx.fillRect(b.jointX + 1, b.y + 1, 1, b.h - 2);
+      if (palette.rivet) {
+        ctx.fillStyle = palette.rivet;
+        ctx.fillRect(Math.max(2, b.jointX - 2), b.y + 1, 1, 1);
+        ctx.fillRect(Math.min(13, b.jointX + 2), b.y + 2, 1, 1);
+      }
+    }
+  } else if (palette.pattern === 'masonry') {
+    // Dressed 2-course cut ashlar stone bricks matching furniture outline grammar
+    ctx.fillStyle = palette.seam;
+    ctx.fillRect(1, 1, 14, 14);
+    const drawBrick = (x: number, y: number, w: number, h: number, alt: boolean) => {
+      ctx.fillStyle = alt ? palette.midAlt : palette.mid;
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = palette.highlight;
+      ctx.fillRect(x, y, w - 1, 1);
+      ctx.fillRect(x, y, 1, h - 1);
+      ctx.fillStyle = palette.shadow;
+      ctx.fillRect(x + 1, y + h - 1, w - 1, 1);
+      ctx.fillRect(x + w - 1, y + 1, 1, h - 1);
+    };
+    drawBrick(1, 1, 7, 6, false);
+    drawBrick(9, 1, 6, 6, true);
+    drawBrick(1, 8, 4, 7, true);
+    drawBrick(6, 8, 9, 7, false);
+  } else if (palette.pattern === 'tamped_earth') {
+    // Packed timber-framed terrace loam block
+    ctx.fillStyle = palette.mid;
+    ctx.fillRect(1, 1, 14, 14);
+    ctx.fillStyle = palette.highlight;
+    ctx.fillRect(1, 1, 14, 2);
+    ctx.fillStyle = palette.midAlt;
+    ctx.fillRect(1, 6, 14, 3);
+    ctx.fillStyle = palette.shadow;
+    ctx.fillRect(1, 12, 14, 3);
+    ctx.fillStyle = palette.seam;
+    ctx.fillRect(1, 5, 14, 1);
+    ctx.fillRect(1, 10, 14, 1);
+    // Subtle corner wood/pebble pegs
+    ctx.fillStyle = palette.rivet || palette.highlight;
+    ctx.fillRect(2, 2, 2, 1);
+    ctx.fillRect(11, 2, 2, 1);
+    ctx.fillRect(5, 7, 3, 1);
+    ctx.fillRect(9, 12, 3, 1);
+  } else if (palette.pattern === 'cut_ice') {
+    // Dressed faceted glacial blocks
+    ctx.fillStyle = palette.mid;
+    ctx.fillRect(1, 1, 14, 14);
+    ctx.fillStyle = palette.highlight;
+    ctx.fillRect(1, 1, 13, 2);
+    ctx.fillRect(1, 1, 2, 13);
+    ctx.fillStyle = palette.midAlt;
+    ctx.fillRect(3, 5, 11, 6);
+    ctx.fillStyle = palette.shadow;
+    ctx.fillRect(2, 13, 13, 2);
+    ctx.fillRect(13, 2, 2, 13);
+    // Diagonal specular crystal glint
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(4, 4, 2, 1);
+    ctx.fillRect(3, 5, 1, 2);
+    ctx.fillRect(9, 8, 2, 1);
+  } else if (palette.pattern === 'glass_pane') {
+    // Leaded artisan window glass pane
+    ctx.clearRect(0, 0, 16, 16);
+    ctx.fillStyle = 'rgba(186, 230, 253, 0.36)';
+    ctx.fillRect(1, 1, 14, 14);
+    ctx.fillStyle = palette.seam;
+    ctx.fillRect(7, 1, 2, 14);
+    ctx.fillRect(1, 7, 14, 2);
+    ctx.fillStyle = palette.highlight;
+    ctx.fillRect(2, 2, 3, 1);
+    ctx.fillRect(2, 3, 1, 2);
+    ctx.fillRect(10, 10, 2, 1);
+    ctx.fillRect(10, 11, 1, 2);
+  } else if (palette.pattern === 'trimmed_hedge') {
+    // Neatly manicured garden hedge block
+    ctx.fillStyle = palette.mid;
+    ctx.fillRect(1, 1, 14, 14);
+    ctx.fillStyle = palette.highlight;
+    ctx.fillRect(2, 2, 4, 2);
+    ctx.fillRect(9, 2, 4, 2);
+    ctx.fillRect(4, 7, 4, 2);
+    ctx.fillStyle = palette.midAlt;
+    ctx.fillRect(1, 9, 14, 3);
+    ctx.fillStyle = palette.shadow;
+    ctx.fillRect(1, 12, 14, 3);
+    ctx.fillRect(12, 3, 2, 11);
+  } else {
+    // Framed forged ingot / crystal block with beveled plate & corner rivets
+    ctx.fillStyle = palette.shadow;
+    ctx.fillRect(1, 1, 14, 14);
+    ctx.fillStyle = palette.mid;
+    ctx.fillRect(2, 2, 12, 12);
+    ctx.fillStyle = palette.highlight;
+    ctx.fillRect(2, 2, 11, 2);
+    ctx.fillRect(2, 2, 2, 11);
+    ctx.fillStyle = palette.midAlt;
+    ctx.fillRect(4, 4, 8, 8);
+    ctx.fillStyle = palette.seam;
+    ctx.fillRect(4, 11, 9, 1);
+    ctx.fillRect(11, 4, 1, 8);
+    // Corner bolts matching the crate/chest metallic aesthetic
+    ctx.fillStyle = palette.rivet || palette.highlight;
+    ctx.fillRect(2, 2, 1, 1);
+    ctx.fillRect(13, 2, 1, 1);
+    ctx.fillRect(2, 13, 1, 1);
+    ctx.fillRect(13, 13, 1, 1);
+  }
+
+  // Crisp 1px perimeter pixel-art outline
+  ctx.fillStyle = palette.outline;
+  ctx.fillRect(0, 0, 16, 1);
+  ctx.fillRect(0, 15, 16, 1);
+  ctx.fillRect(0, 0, 1, 16);
+  ctx.fillRect(15, 0, 1, 16);
+
+  return c;
+}
+
+const VARIANT_BLOCK_ID_MAP: Partial<Record<PropSpriteVariantKey, BlockId>> = {
+  workbench: BlockId.WORKBENCH,
+  table: BlockId.TABLE,
+  chair: BlockId.CHAIR,
+  bench: BlockId.BENCH,
+  bed: BlockId.BED,
+  bookshelf: BlockId.BOOKSHELF,
+  chest: BlockId.CHEST,
+  crate: BlockId.CRATE,
+  barrel: BlockId.BARREL,
+};
+
+/**
+ * Scales a 16x16 pixel-art furniture sprite cleanly onto its proportional multi-tile
+ * canvas (e.g. 32x32 for 2x2 tables/chests/workbenches, 48x32 for 3x2 beds, 32x48 for 2x3 bookshelves,
+ * 16x32 for 1x2 chairs) using nearest-neighbor integer pixel mapping so adjacent tiles join with zero seams.
+ */
+function buildMultiTilePropCanvas(
+  sourceImg: HTMLImageElement,
+  tilesW: number,
+  tilesH: number
+): HTMLCanvasElement {
+  const targetW = tilesW * 16;
+  const targetH = tilesH * 16;
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(sourceImg, 0, 0, 16, 16, 0, 0, targetW, targetH);
+  return canvas;
+}
+
+/**
+ * Generates a cohesive 32x32 (2x2 tiles) dark-outlined, top-left lit pixel-art sprite
+ * for non-wood crafting stations (Smelting Furnace, Forgemaster Anvil, Runic Forge, Boss Altar).
+ */
+function renderStationMultiTileCanvas(blockId: BlockId): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = 32;
+  c.height = 32;
+  const ctx = c.getContext('2d');
+  if (!ctx) return c;
+  ctx.imageSmoothingEnabled = false;
+
+  if (blockId === BlockId.FURNACE) {
+    // 2x2 Stone Brick Smelting Furnace with domed kiln arch & glowing molten hearth
+    ctx.fillStyle = '#1B222D';
+    ctx.fillRect(2, 4, 28, 28);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(3, 5, 26, 26);
+    // Chimney flue at top
+    ctx.fillStyle = '#1B222D';
+    ctx.fillRect(9, 0, 14, 5);
+    ctx.fillStyle = '#64748B';
+    ctx.fillRect(10, 1, 12, 4);
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(10, 1, 11, 1);
+    // Top-left masonry highlights & mortar seams
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(3, 5, 25, 2);
+    ctx.fillRect(3, 5, 2, 25);
+    ctx.fillStyle = '#334155';
+    for (let y = 11; y <= 27; y += 5) {
+      ctx.fillRect(3, y, 26, 1);
+    }
+    // Arched firebox opening
+    ctx.fillStyle = '#111827';
+    ctx.fillRect(8, 14, 16, 15);
+    ctx.fillRect(10, 12, 12, 2);
+    // Glowing molten coal bed & ember core
+    ctx.fillStyle = '#DC2626';
+    ctx.fillRect(9, 17, 14, 11);
+    ctx.fillStyle = '#EA580C';
+    ctx.fillRect(10, 18, 12, 9);
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(11, 20, 10, 6);
+    ctx.fillStyle = '#FEF08A';
+    ctx.fillRect(13, 22, 6, 3);
+    // Heavy stone hearth base slab
+    ctx.fillStyle = '#1B222D';
+    ctx.fillRect(1, 28, 30, 4);
+    ctx.fillStyle = '#64748B';
+    ctx.fillRect(2, 29, 28, 2);
+  } else if (blockId === BlockId.ANVIL) {
+    // 2x2 Forgemaster Iron Anvil on a heavy iron-banded timber block
+    // Timber anvil stump base (lower tile y=18..31)
+    ctx.fillStyle = '#24170F';
+    ctx.fillRect(6, 19, 20, 13);
+    ctx.fillStyle = '#7D411A';
+    ctx.fillRect(7, 20, 18, 11);
+    ctx.fillStyle = '#B66F36';
+    ctx.fillRect(7, 20, 12, 11);
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(6, 24, 20, 3);
+    // Forged steel anvil foot & waist (y=12..19)
+    ctx.fillStyle = '#1B222D';
+    ctx.fillRect(8, 14, 16, 6);
+    ctx.fillRect(11, 10, 10, 5);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(9, 15, 14, 4);
+    ctx.fillRect(12, 11, 8, 4);
+    // Heavy anvil face & tapered horn (y=4..11)
+    ctx.fillStyle = '#1B222D';
+    ctx.fillRect(1, 5, 30, 6);
+    ctx.fillRect(3, 4, 24, 2);
+    ctx.fillStyle = '#64748B';
+    ctx.fillRect(2, 6, 28, 4);
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(4, 5, 22, 3);
+    ctx.fillStyle = '#E2E8F0';
+    ctx.fillRect(4, 5, 22, 1);
+  } else if (blockId === BlockId.RUNIC_FORGE) {
+    // 2x2 Runic Mythril Forge
+    ctx.fillStyle = '#042F2E';
+    ctx.fillRect(2, 3, 28, 29);
+    ctx.fillStyle = '#0F766E';
+    ctx.fillRect(3, 4, 26, 27);
+    ctx.fillStyle = '#2DD4BF';
+    ctx.fillRect(4, 5, 24, 2);
+    ctx.fillRect(9, 11, 14, 14);
+    ctx.fillStyle = '#CCFBF1';
+    ctx.fillRect(12, 14, 8, 8);
+  } else {
+    // 2x2 Titan Resonance Boss Altar
+    ctx.fillStyle = '#1F091D';
+    ctx.fillRect(2, 4, 28, 28);
+    ctx.fillStyle = '#4C1D4B';
+    ctx.fillRect(3, 5, 26, 26);
+    ctx.fillStyle = '#F43F5E';
+    ctx.fillRect(7, 8, 18, 4);
+    ctx.fillRect(12, 14, 8, 12);
+    ctx.fillStyle = '#FDA4AF';
+    ctx.fillRect(14, 16, 4, 8);
+  }
+
+  return c;
+}
+
+// ============================================================================
+// FURNITURE & CRAFTED BLOCK ATLAS MANAGER
+// ============================================================================
+class FurnitureAtlasManager {
+  public ready: boolean = false;
+  public version: number = 1;
+
+  private rawImages = new Map<string, HTMLImageElement>();
+  private multiTilePropCanvases = new Map<string, HTMLCanvasElement>();
+  private stationCanvases = new Map<BlockId, HTMLCanvasElement>();
+  private extendedPlatformEnds = new Map<string, HTMLCanvasElement>();
+  private singlePlatforms = new Map<WoodStyleKey, HTMLCanvasElement>();
+  private craftedBlockCanvases = new Map<string, { canvas: HTMLCanvasElement; palette: CraftedBlockPalette }>();
+  private loadPromise: Promise<void> | null = null;
+  private loadedCount = 0;
+  private readonly totalCount = 45;
+
+  private damageScratch: HTMLCanvasElement | null = null;
+  private damageScratchCtx: CanvasRenderingContext2D | null = null;
+
+  public getLoadProgress(): { loaded: number; total: number } {
+    return { loaded: this.loadedCount, total: this.totalCount };
+  }
+
+  public ensureReady(): Promise<void> {
+    if (this.ready) return Promise.resolve();
+    if (this.loadPromise) return this.loadPromise;
+    if (typeof window === 'undefined') {
+      this.ready = true;
+      return Promise.resolve();
+    }
+
+    const woods: WoodStyleKey[] = ['oak', 'birch', 'ironwood'];
+    const variants = Object.keys(FURNITURE_PROP_URLS.oak) as PropSpriteVariantKey[];
+    const promises: Promise<void>[] = [];
+
+    for (const wood of woods) {
+      for (const variant of variants) {
+        const key = `${wood}:${variant}`;
+        const url = FURNITURE_PROP_URLS[wood][variant];
+        promises.push(
+          new Promise<void>((resolve) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => {
+              this.rawImages.set(key, img);
+              this.loadedCount++;
+              resolve();
+            };
+            img.onerror = () => {
+              this.loadedCount++;
+              resolve();
+            };
+            img.src = url;
+          })
+        );
+      }
+    }
+
+    this.loadPromise = Promise.all(promises).then(() => {
+      // Build the 6 brace-extended platform end canvases + 3 single-tile platform canvases
+      // + proportional multi-tile furniture canvases
+      for (const wood of woods) {
+        const leftImg = this.rawImages.get(`${wood}:platform_left`);
+        const rightImg = this.rawImages.get(`${wood}:platform_right`);
+        if (leftImg) {
+          this.extendedPlatformEnds.set(
+            `${wood}:platform_left`,
+            buildExtendedPlatformEndCanvas(leftImg, 'left')
+          );
+        }
+        if (rightImg) {
+          this.extendedPlatformEnds.set(
+            `${wood}:platform_right`,
+            buildExtendedPlatformEndCanvas(rightImg, 'right')
+          );
+        }
+        if (leftImg && rightImg) {
+          this.singlePlatforms.set(wood, buildSingleTilePlatformCanvas(leftImg, rightImg));
+        }
+
+        for (const [variantKey, blockId] of Object.entries(VARIANT_BLOCK_ID_MAP)) {
+          if (!blockId) continue;
+          const srcImg = this.rawImages.get(`${wood}:${variantKey}`);
+          if (!srcImg) continue;
+          const fp = getFurnitureFootprint(blockId);
+          this.multiTilePropCanvases.set(
+            `${wood}:${variantKey}`,
+            buildMultiTilePropCanvas(srcImg, fp.width, fp.height)
+          );
+        }
+      }
+      this.ready = true;
+      this.version++;
+    });
+
+    return this.loadPromise;
+  }
+
+  public getPropDrawable(
+    wood: WoodStyleKey,
+    variant: PropSpriteVariantKey | 'platform_single'
+  ): CanvasImageSource | null {
+    if (variant === 'platform_single') {
+      return (
+        this.singlePlatforms.get(wood) ||
+        this.rawImages.get(`${wood}:platform_center`) ||
+        null
+      );
+    }
+    if (variant === 'platform_left' || variant === 'platform_right') {
+      return (
+        this.extendedPlatformEnds.get(`${wood}:${variant}`) ||
+        this.rawImages.get(`${wood}:${variant}`) ||
+        null
+      );
+    }
+    return this.rawImages.get(`${wood}:${variant}`) || null;
+  }
+
+  public getMultiTilePropDrawable(
+    wood: WoodStyleKey,
+    variant: PropSpriteVariantKey
+  ): CanvasImageSource | null {
+    return (
+      this.multiTilePropCanvases.get(`${wood}:${variant}`) ||
+      this.rawImages.get(`${wood}:${variant}`) ||
+      null
+    );
+  }
+
+  public getStationMultiTileDrawable(blockId: BlockId): HTMLCanvasElement {
+    let c = this.stationCanvases.get(blockId);
+    if (!c) {
+      c = renderStationMultiTileCanvas(blockId);
+      this.stationCanvases.set(blockId, c);
+    }
+    return c;
+  }
+
+  public getCraftedBlockEntry(
+    blockId: BlockId,
+    species: WoodSpecies
+  ): { canvas: HTMLCanvasElement; palette: CraftedBlockPalette } {
+    const key =
+      blockId === BlockId.WOOD_PLANK || blockId === BlockId.WOOD
+        ? `plank_${species}`
+        : `blk_${blockId}`;
+    let entry = this.craftedBlockCanvases.get(key);
+    if (!entry) {
+      const palette = getCraftedBlockPalette(blockId, species);
+      entry = {
+        canvas: renderCraftedBlockTileCanvas(palette),
+        palette,
+      };
+      this.craftedBlockCanvases.set(key, entry);
+    }
+    return entry;
+  }
+
+  public getDamageScratch(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+    if (typeof document === 'undefined') return null;
+    if (!this.damageScratch) {
+      this.damageScratch = document.createElement('canvas');
+      this.damageScratch.width = 16;
+      this.damageScratch.height = 16;
+      this.damageScratchCtx = this.damageScratch.getContext('2d');
+    }
+    if (!this.damageScratchCtx) return null;
+    return { canvas: this.damageScratch, ctx: this.damageScratchCtx };
+  }
+}
+
+export const furnitureAtlas = new FurnitureAtlasManager();
+
+export function ensureFurnitureAtlasReady(): Promise<void> {
+  return furnitureAtlas.ensureReady();
+}
+
+// ============================================================================
+// RENDERING HELPERS FOR CHUNK BAKING & PLACEMENT GHOST PREVIEW
+// ============================================================================
+
+/**
+ * Draws any sprite (16x16 or partial region) with optional 8x8 per-pixel carving destruction mask.
+ */
+function drawSpriteWithCarveMask(
+  ctx: CanvasRenderingContext2D,
+  sprite: CanvasImageSource,
+  world: WorldBuffers,
+  tileIdx: number,
+  destroyedCount: number,
+  wx: number,
+  wy: number,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number
+) {
+  if (destroyedCount <= 0) {
+    ctx.drawImage(sprite, sx, sy, sw, sh, dx, dy, dw, dh);
+    return;
+  }
+
+  const scratch = furnitureAtlas.getDamageScratch();
+  if (!scratch) {
+    ctx.drawImage(sprite, sx, sy, sw, sh, dx, dy, dw, dh);
+    return;
+  }
+  const { canvas: sCan, ctx: sCtx } = scratch;
+  sCtx.clearRect(0, 0, 16, 16);
+  sCtx.imageSmoothingEnabled = false;
+  sCtx.drawImage(sprite, sx, sy, sw, sh, dx - wx, dy - wy, dw, dh);
+
+  const pRowBase = tileIdx * PIXELS_PER_BLOCK_SIDE;
+  for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+    const rowBits = world.pixelRows[pRowBase + py];
+    if ((rowBits & 0xff) === 0) continue;
+    for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+      if ((rowBits & (1 << px)) !== 0) {
+        sCtx.clearRect(px * 2, py * 2, 2, 2);
+      }
+    }
+  }
+  ctx.drawImage(sCan, wx, wy);
+}
+
+/**
+ * Determines whether a platform tile at `(tx, ty)` acts as a Left End, Center, Right End, or Single tile.
+ */
+export function resolvePlatformVariantAt(
+  world: WorldBuffers,
+  tx: number,
+  ty: number
+): 'platform_left' | 'platform_center' | 'platform_right' | 'platform_single' {
+  const rowBase = ty * world.width;
+  const hasLeft =
+    tx > 0 && (world.blocks[rowBase + tx - 1] as BlockId) === BlockId.WOOD_PLATFORM;
+  const hasRight =
+    tx < world.width - 1 &&
+    (world.blocks[rowBase + tx + 1] as BlockId) === BlockId.WOOD_PLATFORM;
+
+  if (hasLeft && hasRight) return 'platform_center';
+  if (!hasLeft && hasRight) return 'platform_left';
+  if (hasLeft && !hasRight) return 'platform_right';
+  return 'platform_single';
+}
+
+const MAX_PLATFORM_BEAM_DROP = 6;
+
+/**
+ * Shared layout rule deciding whether platform column `(tx, platTy)` should carry
+ * an auto-generated vertical support beam directly underneath its deck.
+ */
+function shouldPlatformColumnHaveBeam(
+  world: WorldBuffers,
+  tx: number,
+  platTy: number
+): boolean {
+  const rowBase = platTy * world.width;
+  if ((world.blocks[rowBase + tx] as BlockId) !== BlockId.WOOD_PLATFORM) {
+    return false;
+  }
+
+  let spanLeft = tx;
+  while (
+    spanLeft > 0 &&
+    (world.blocks[rowBase + spanLeft - 1] as BlockId) === BlockId.WOOD_PLATFORM
+  ) {
+    spanLeft--;
+  }
+  let spanRight = tx;
+  while (
+    spanRight < world.width - 1 &&
+    (world.blocks[rowBase + spanRight + 1] as BlockId) === BlockId.WOOD_PLATFORM
+  ) {
+    spanRight++;
+  }
+
+  const spanLen = spanRight - spanLeft + 1;
+  const relX = tx - spanLeft;
+
+  if (spanLen === 1) return true;
+  if (spanLen === 2) return relX === 0;
+  if (spanLen <= 4) return relX === 1 || relX === spanLen - 2;
+  return (
+    relX === 1 ||
+    relX === spanLen - 2 ||
+    (relX > 1 && relX < spanLen - 2 && (relX - 1) % 4 === 0)
+  );
+}
+
+/**
+ * Checks whether a vertical beam beneath `(tx, platTy)` reaches a solid block or lower platform
+ * within MAX_PLATFORM_BEAM_DROP tiles below the platform.
+ */
+function isPlatformBeamGrounded(
+  world: WorldBuffers,
+  tx: number,
+  platTy: number
+): boolean {
+  const maxCheckY = Math.min(world.height - 1, platTy + MAX_PLATFORM_BEAM_DROP + 1);
+  for (let checkY = platTy + 1; checkY <= maxCheckY; checkY++) {
+    const bBelow = world.blocks[checkY * world.width + tx] as BlockId;
+    if (bBelow !== BlockId.AIR) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Draws the upper beam capital & connector directly inside the platform tile (`y=5..15`),
+ * flush against the bottom of the horizontal platform deck (`y=0..5`) so there is zero air gap
+ * between the platform and its vertical support pillar.
+ */
+function drawPlatformUndersideBeamCap(
+  ctx: CanvasRenderingContext2D,
+  world: WorldBuffers,
+  tx: number,
+  platTy: number,
+  wx: number,
+  wy: number,
+  wood: WoodStyleKey
+) {
+  if (!shouldPlatformColumnHaveBeam(world, tx, platTy)) return;
+  const beamImg = furnitureAtlas.getPropDrawable(wood, 'platform_beam');
+  if (!beamImg) return;
+
+  const belowId =
+    platTy + 1 < world.height
+      ? (world.blocks[(platTy + 1) * world.width + tx] as BlockId)
+      : BlockId.STONE;
+  const continuesDown =
+    belowId === BlockId.AIR && isPlatformBeamGrounded(world, tx, platTy);
+
+  if (continuesDown) {
+    // Draw flared capital (y=0..6) + 4px of seamless 6px shaft (y=7..10) from wy+5..wy+15
+    ctx.drawImage(beamImg, 0, 0, 16, 11, wx, wy + 5, 16, 11);
+  } else if (belowId !== BlockId.AIR) {
+    // Platform sits 1 tile directly above a floor or lower platform:
+    // draw capital + short shaft (y=0..8 at wy+5..13) + wide base footer (y=14..15 at wy+14..15)
+    ctx.drawImage(beamImg, 0, 0, 16, 9, wx, wy + 5, 16, 9);
+    ctx.drawImage(beamImg, 0, 14, 16, 2, wx, wy + 14, 16, 2);
+  } else {
+    // High floating skybridge (>6 tiles above ground): tuck a clean finished corbel bracket
+    // directly under the deck without dangling an ungrounded pillar in midair
+    ctx.drawImage(beamImg, 0, 0, 16, 7, wx, wy + 5, 16, 7);
+    ctx.drawImage(beamImg, 0, 14, 16, 2, wx, wy + 12, 16, 2);
+  }
+}
+
+/**
+ * Determines whether an AIR tile at `(tx, ty)` should automatically render the continuous
+ * vertical shaft (and grounded base plinth) of a `platform-beam` descending directly from
+ * the underside capital of a `WOOD_PLATFORM` above it.
+ */
+export function drawAutoPlatformSupportBeamIfNeeded(
+  ctx: CanvasRenderingContext2D,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number
+): boolean {
+  let platTy = -1;
+
+  for (let d = 1; d <= MAX_PLATFORM_BEAM_DROP; d++) {
+    const checkY = ty - d;
+    if (checkY < 0) break;
+    const bId = world.blocks[checkY * world.width + tx] as BlockId;
+    if (bId === BlockId.WOOD_PLATFORM) {
+      platTy = checkY;
+      break;
+    }
+    if (bId !== BlockId.AIR) {
+      return false;
+    }
+  }
+
+  if (platTy < 0) return false;
+  if (!shouldPlatformColumnHaveBeam(world, tx, platTy)) return false;
+  if (!isPlatformBeamGrounded(world, tx, platTy)) return false;
+
+  const rowBase = platTy * world.width;
+  const platMeta = world.floraMeta ? world.floraMeta[rowBase + tx] : 0;
+  const wood = woodSpeciesToKey(platMeta);
+  const beamImg = furnitureAtlas.getPropDrawable(wood, 'platform_beam');
+  if (!beamImg) return false;
+
+  const belowId =
+    ty + 1 < world.height
+      ? (world.blocks[(ty + 1) * world.width + tx] as BlockId)
+      : BlockId.STONE;
+  const isBottomSegment =
+    belowId !== BlockId.AIR || ty >= platTy + MAX_PLATFORM_BEAM_DROP;
+
+  // 1:1 native pixel-art vertical shaft continuation (rows 7..13 of platform_beam)
+  // seamlessly joins wy+15 of the platform tile's underside capital straight down to ground!
+  ctx.drawImage(beamImg, 0, 7, 16, 7, wx, wy, 16, 7);
+  ctx.drawImage(beamImg, 0, 7, 16, 7, wx, wy + 7, 16, 7);
+  if (isBottomSegment) {
+    // Crisp flared base plinth resting flush on the floor or lower platform
+    ctx.drawImage(beamImg, 0, 14, 16, 2, wx, wy + 14, 16, 2);
+  } else {
+    ctx.drawImage(beamImg, 0, 7, 16, 2, wx, wy + 14, 16, 2);
+  }
+
+  return true;
+}
+
+/**
+ * Renders any crafted multi-tile furniture prop, wooden workbench, crafting station,
+ * auto-connecting platform, or 1x3 door segment.
+ */
+export function drawFurnitureOrPlatformTile(
+  ctx: CanvasRenderingContext2D,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number,
+  blockId: BlockId,
+  destroyedCount: number,
+  tileIdx: number
+): boolean {
+  const meta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+  const wood = woodSpeciesToKey(meta);
+
+  if (blockId === BlockId.WOOD_PLATFORM) {
+    const variant = resolvePlatformVariantAt(world, tx, ty);
+    const img = furnitureAtlas.getPropDrawable(wood, variant);
+    if (!img) return false;
+
+    // Layer the connected underside beam capital & upper shaft directly behind the deck
+    // so vertical support beams join flush into the platform with zero gap!
+    if (destroyedCount === 0) {
+      drawPlatformUndersideBeamCap(ctx, world, tx, ty, wx, wy, wood);
+    }
+
+    drawSpriteWithCarveMask(
+      ctx,
+      img,
+      world,
+      tileIdx,
+      destroyedCount,
+      wx,
+      wy,
+      0,
+      0,
+      16,
+      16,
+      wx,
+      wy,
+      TILE_SIZE,
+      TILE_SIZE
+    );
+    return true;
+  }
+
+  if (blockId === BlockId.DOOR) {
+    const isOpen = isDoorTileOpen(meta);
+    const part = getDoorTilePart(meta); // 0 = bottom, 1 = middle, 2 = top
+    const img = furnitureAtlas.getPropDrawable(
+      wood,
+      isOpen ? 'door_open' : 'door_closed'
+    );
+    if (!img) return false;
+
+    // Slice the 16px-tall door sprite cleanly across the 3 vertical tiles (top, middle, bottom)
+    // so the doorway fills the full 1x3 player height with crisp pixel-art trim & hinges!
+    const srcW = isOpen ? 16 : 8;
+    const dstX = isOpen ? wx : wx + 4;
+    const dstW = isOpen ? TILE_SIZE : 8;
+
+    let srcY = 0;
+    let srcH = 6;
+    if (part === 2) {
+      // Top of doorway (header + upper hinge)
+      srcY = 0;
+      srcH = 6;
+    } else if (part === 1) {
+      // Middle of doorway (handle / doorknob)
+      srcY = 5;
+      srcH = 6;
+    } else {
+      // Bottom of doorway (lower hinge + threshold)
+      srcY = 10;
+      srcH = 6;
+    }
+
+    drawSpriteWithCarveMask(
+      ctx,
+      img,
+      world,
+      tileIdx,
+      destroyedCount,
+      wx,
+      wy,
+      0,
+      srcY,
+      srcW,
+      srcH,
+      dstX,
+      wy,
+      dstW,
+      TILE_SIZE
+    );
+    return true;
+  }
+
+  // Non-wood 2x2 Crafting Stations (Furnace, Anvil, Runic Forge, Boss Altar)
+  if (
+    blockId === BlockId.FURNACE ||
+    blockId === BlockId.ANVIL ||
+    blockId === BlockId.RUNIC_FORGE ||
+    blockId === BlockId.BOSS_ALTAR
+  ) {
+    const stationCanvas = furnitureAtlas.getStationMultiTileDrawable(blockId);
+    const resolved = resolvePropOriginTile(world, tx, ty);
+    if (resolved.width === 1 && resolved.height === 1) {
+      drawSpriteWithCarveMask(
+        ctx,
+        stationCanvas,
+        world,
+        tileIdx,
+        destroyedCount,
+        wx,
+        wy,
+        0,
+        0,
+        32,
+        32,
+        wx,
+        wy,
+        TILE_SIZE,
+        TILE_SIZE
+      );
+      return true;
+    }
+    const dx = Math.max(0, Math.min(resolved.width - 1, tx - resolved.originTx));
+    const dy = Math.max(0, Math.min(resolved.height - 1, resolved.originTy - ty));
+    const rowFromTop = resolved.height - 1 - dy;
+    drawSpriteWithCarveMask(
+      ctx,
+      stationCanvas,
+      world,
+      tileIdx,
+      destroyedCount,
+      wx,
+      wy,
+      dx * 16,
+      rowFromTop * 16,
+      16,
+      16,
+      wx,
+      wy,
+      TILE_SIZE,
+      TILE_SIZE
+    );
+    return true;
+  }
+
+  let variant: PropSpriteVariantKey | null = null;
+  switch (blockId) {
+    case BlockId.WORKBENCH:
+      variant = 'workbench';
+      break;
+    case BlockId.TABLE:
+      variant = 'table';
+      break;
+    case BlockId.CHAIR:
+      variant = 'chair';
+      break;
+    case BlockId.BENCH:
+      variant = 'bench';
+      break;
+    case BlockId.BED:
+      variant = 'bed';
+      break;
+    case BlockId.BOOKSHELF:
+      variant = 'bookshelf';
+      break;
+    case BlockId.CHEST:
+      variant = 'chest';
+      break;
+    case BlockId.CRATE:
+      variant = 'crate';
+      break;
+    case BlockId.BARREL:
+      variant = 'barrel';
+      break;
+    default:
+      return false;
+  }
+
+  const resolved = resolvePropOriginTile(world, tx, ty);
+  if (resolved.width === 1 && resolved.height === 1) {
+    const rawImg = furnitureAtlas.getPropDrawable(wood, variant);
+    if (!rawImg) return false;
+    drawSpriteWithCarveMask(
+      ctx,
+      rawImg,
+      world,
+      tileIdx,
+      destroyedCount,
+      wx,
+      wy,
+      0,
+      0,
+      16,
+      16,
+      wx,
+      wy,
+      TILE_SIZE,
+      TILE_SIZE
+    );
+    return true;
+  }
+
+  const multiCanvas = furnitureAtlas.getMultiTilePropDrawable(wood, variant);
+  if (!multiCanvas) return false;
+
+  const dx = Math.max(0, Math.min(resolved.width - 1, tx - resolved.originTx));
+  const dy = Math.max(0, Math.min(resolved.height - 1, resolved.originTy - ty));
+  const rowFromTop = resolved.height - 1 - dy;
+
+  drawSpriteWithCarveMask(
+    ctx,
+    multiCanvas,
+    world,
+    tileIdx,
+    destroyedCount,
+    wx,
+    wy,
+    dx * 16,
+    rowFromTop * 16,
+    16,
+    16,
+    wx,
+    wy,
+    TILE_SIZE,
+    TILE_SIZE
+  );
+  return true;
+}
+
+/**
+ * Checks whether two adjacent tiles should soften their shared dark perimeter outline
+ * into a cohesive interior masonry/plank seam.
+ */
+function isMatchingCraftedNeighbor(
+  world: WorldBuffers,
+  nx: number,
+  ny: number,
+  blockId: BlockId,
+  species: WoodSpecies
+): boolean {
+  if (nx < 0 || nx >= world.width || ny < 0 || ny >= world.height) return false;
+  const nIdx = ny * world.width + nx;
+  const nb = world.blocks[nIdx] as BlockId;
+  if (nb !== blockId) return false;
+  if (world.destroyedPixelCounts[nIdx] > 0) return false;
+
+  const nMeta = world.floraMeta ? world.floraMeta[nIdx] : 0;
+  const nIsCrafted =
+    isTilePlayerPlaced(nMeta) ||
+    nb === BlockId.WOOD_PLANK ||
+    nb === BlockId.STONE_BRICK ||
+    nb === BlockId.GLASS;
+  if (!nIsCrafted) return false;
+
+  if (blockId === BlockId.WOOD_PLANK || blockId === BlockId.WOOD) {
+    return getTileWoodSpecies(nMeta) === species;
+  }
+  return true;
+}
+
+/**
+ * Draws any player-placed solid block (or crafted Wood Plank / Stone Brick / Glass)
+ * using the dark-outlined, top-left lit crafted pixel-art atlas, softening shared inner
+ * borders between matching neighbors for clean architectural walls & floors.
+ */
+export function drawCraftedPlayerBlockTile(
+  ctx: CanvasRenderingContext2D,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number,
+  blockId: BlockId,
+  destroyedCount: number,
+  tileIdx: number
+): boolean {
+  const meta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+  const species = getTileWoodSpecies(meta);
+  const { canvas, palette } = furnitureAtlas.getCraftedBlockEntry(blockId, species);
+
+  const scratch = furnitureAtlas.getDamageScratch();
+  if (!scratch) {
+    ctx.drawImage(canvas, wx, wy);
+    return true;
+  }
+
+  const { canvas: sCan, ctx: sCtx } = scratch;
+  sCtx.clearRect(0, 0, 16, 16);
+  sCtx.imageSmoothingEnabled = false;
+  sCtx.drawImage(canvas, 0, 0);
+
+  // Soften shared interior dark borders between adjacent matching player-placed blocks
+  if (palette.pattern !== 'glass_pane') {
+    const sameLeft = isMatchingCraftedNeighbor(world, tx - 1, ty, blockId, species);
+    const sameRight = isMatchingCraftedNeighbor(world, tx + 1, ty, blockId, species);
+    const sameUp = isMatchingCraftedNeighbor(world, tx, ty - 1, blockId, species);
+    const sameDown = isMatchingCraftedNeighbor(world, tx, ty + 1, blockId, species);
+
+    if (sameLeft) {
+      sCtx.fillStyle = palette.mid;
+      sCtx.fillRect(0, sameUp ? 0 : 1, 1, sameDown ? 16 : 15);
+      if (palette.pattern === 'planks') {
+        sCtx.fillStyle = palette.seam;
+        sCtx.fillRect(0, 5, 1, 1);
+        sCtx.fillRect(0, 10, 1, 1);
+        sCtx.fillStyle = palette.highlight;
+        sCtx.fillRect(0, 1, 1, 1);
+        sCtx.fillRect(0, 6, 1, 1);
+        sCtx.fillRect(0, 11, 1, 1);
+      }
+    }
+    if (sameRight) {
+      sCtx.fillStyle = palette.midAlt;
+      sCtx.fillRect(15, sameUp ? 0 : 1, 1, sameDown ? 16 : 15);
+      if (palette.pattern === 'planks') {
+        sCtx.fillStyle = palette.seam;
+        sCtx.fillRect(15, 5, 1, 1);
+        sCtx.fillRect(15, 10, 1, 1);
+      }
+    }
+    if (sameUp) {
+      sCtx.fillStyle = palette.seam;
+      sCtx.fillRect(sameLeft ? 0 : 1, 0, sameRight ? 16 : 15, 1);
+    }
+    if (sameDown) {
+      sCtx.fillStyle = palette.seam;
+      sCtx.fillRect(sameLeft ? 0 : 1, 15, sameRight ? 16 : 15, 1);
+    }
+  }
+
+  // Apply 8x8 per-pixel carving destruction mask if damaged
+  if (destroyedCount > 0) {
+    const pRowBase = tileIdx * PIXELS_PER_BLOCK_SIDE;
+    for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+      const rowBits = world.pixelRows[pRowBase + py];
+      if ((rowBits & 0xff) === 0) continue;
+      for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+        if ((rowBits & (1 << px)) !== 0) {
+          sCtx.clearRect(px * 2, py * 2, 2, 2);
+        }
+      }
+    }
+  }
+
+  ctx.drawImage(sCan, wx, wy);
+  return true;
+}

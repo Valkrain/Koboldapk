@@ -1,0 +1,3036 @@
+import { BLOCK_REGISTRY } from '../constants/registry';
+import { BlockId, PIXELS_PER_BLOCK_SIDE } from '../types/game';
+import { TILE_SIZE, WorldBuffers, unpackBushTileMeta } from './worldGen';
+
+/**
+ * Path to the user-provided 144x80 (9 cols x 5 rows of 16x16 tiles) varied landscape & flora tileset:
+ * - Row 0 (y = 0..15): 6 varied interior Dirt tiles (cols 0..5) + 2 top-crust Dirt tiles (cols 6..7)
+ * - Row 1 (y = 16..31): 6 varied interior Stone tiles (cols 0..5) + 2 dirt-over-stone overhang tiles (cols 6..7)
+ * - Row 2 (y = 32..47): Tree trunks (Oak cols 0..2, Birch cols 3..5, Pine cols 6..8)
+ * - Row 3 (y = 48..63): Tree foliage (Oak cols 0..2, Birch cols 3..5, Pine cols 6..8; +0 solid, +1 left edge, +2 bottom edge)
+ * - Row 4 (y = 64..79): Tree roots (Oak cols 0..2, Birch cols 3..5, Pine cols 6..8; +0 center taproot, +1 left root, +2 right root)
+ */
+export const UPLOADED_TILESET_URL =
+  '/assets/aistudio/all_varied_tileset_144x80_16x16_45b31921.png';
+
+export const VARIANT_COLS = 8;
+export const SPRITE_TILE_PX = 16; // 16x16 pixels per tile variant
+
+interface RgbTriplet {
+  r: number;
+  g: number;
+  b: number;
+}
+
+function hexToRgb(hex: string): RgbTriplet {
+  const clean = hex.replace('#', '');
+  const n = parseInt(clean, 16);
+  if (Number.isNaN(n)) return { r: 100, g: 116, b: 139 };
+  return {
+    r: (n >> 16) & 255,
+    g: (n >> 8) & 255,
+    b: n & 255,
+  };
+}
+
+function clampByte(v: number): number {
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
+function shiftRgb(c: RgbTriplet, delta: number): RgbTriplet {
+  return {
+    r: clampByte(c.r + delta),
+    g: clampByte(c.g + delta),
+    b: clampByte(c.b + delta),
+  };
+}
+
+function scaleRgb(c: RgbTriplet, factor: number): RgbTriplet {
+  return {
+    r: clampByte(c.r * factor),
+    g: clampByte(c.g * factor),
+    b: clampByte(c.b * factor),
+  };
+}
+
+function mixRgb(a: RgbTriplet, b: RgbTriplet, t: number): RgbTriplet {
+  return {
+    r: clampByte(a.r + (b.r - a.r) * t),
+    g: clampByte(a.g + (b.g - a.g) * t),
+    b: clampByte(a.b + (b.b - a.b) * t),
+  };
+}
+
+/** Deterministic integer hash for pixel-art synthesis */
+function pixelHash(x: number, y: number, seed: number): number {
+  let h = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
+  h = ((h ^ (h >>> 13)) * 1274126177) | 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function putPixel(
+  data: Uint8ClampedArray,
+  strideWidth: number,
+  x: number,
+  y: number,
+  c: RgbTriplet,
+  alpha: number = 255
+) {
+  if (x < 0 || x >= strideWidth || y < 0) return;
+  const idx = (y * strideWidth + x) * 4;
+  if (idx < 0 || idx + 3 >= data.length) return;
+  data[idx] = c.r;
+  data[idx + 1] = c.g;
+  data[idx + 2] = c.b;
+  data[idx + 3] = alpha;
+}
+
+interface SoilStylePalette {
+  base: RgbTriplet;
+  clodLight: RgbTriplet;
+  clodWarm: RgbTriplet;
+  creviceDark: RgbTriplet;
+  creviceDeep: RgbTriplet;
+  pebbleBody: RgbTriplet;
+  pebbleHighlight: RgbTriplet;
+  pebbleShadow: RgbTriplet;
+  crustTop: RgbTriplet;
+  crustHighlight: RgbTriplet;
+  crustShadow: RgbTriplet;
+}
+
+interface RockStylePalette {
+  base: RgbTriplet;
+  midDark: RgbTriplet;
+  fissureDeep: RgbTriplet;
+  bevelLight: RgbTriplet;
+  bevelBright: RgbTriplet;
+  speckBody: RgbTriplet;
+  speckHighlight: RgbTriplet;
+  speckShadow: RgbTriplet;
+  overhangBase: RgbTriplet;
+  overhangLight: RgbTriplet;
+  overhangShadow: RgbTriplet;
+  oreNugget?: {
+    rim: RgbTriplet;
+    body: RgbTriplet;
+    gleam: RgbTriplet;
+    clusterCount: number;
+  };
+}
+
+/**
+ * Synthesizes an 8-column (128x16) pixel-art tile strip following the uploaded Row 0 Dirt Style Guide:
+ * - Organic clods, crevice shadows, and 2x2 bevelled mineral pebbles in cols 0..5
+ * - Jagged top surface crust + dark overhang shadow in cols 6..7
+ */
+function synthesizeSoilStyleStrip(
+  palette: SoilStylePalette,
+  seedBase: number
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = VARIANT_COLS * SPRITE_TILE_PX; // 128
+  canvas.height = SPRITE_TILE_PX; // 16
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  const data = img.data;
+  const W = canvas.width;
+
+  for (let col = 0; col < VARIANT_COLS; col++) {
+    const ox = col * SPRITE_TILE_PX;
+    const vSeed = seedBase + col * 911;
+
+    // 1. Base soil & organic clod field (seamless 16x16 cellular clod noise)
+    for (let py = 0; py < 16; py++) {
+      for (let px = 0; px < 16; px++) {
+        const h0 = pixelHash(px, py, vSeed) % 100;
+        const hCluster =
+          pixelHash(px >> 1, py >> 1, vSeed + 37) % 100;
+
+        let color = palette.base;
+        if (hCluster < 26) {
+          color = h0 < 45 ? palette.clodLight : palette.clodWarm;
+        } else if (hCluster < 46) {
+          color = h0 < 50 ? palette.creviceDark : palette.base;
+        } else if (h0 < 16) {
+          color = palette.clodLight;
+        } else if (h0 > 84) {
+          color = palette.creviceDark;
+        }
+
+        // Subtle micro-crevice lines (2-3px diagonal or curved root/soil cracks like the uploaded dirt sheet)
+        const crackHash = pixelHash((px + py) >> 1, py >> 1, vSeed + 173) % 100;
+        if (crackHash < 14 && (px + py + col) % 3 === 0) {
+          color = palette.creviceDeep;
+        }
+
+        putPixel(data, W, ox + px, py, color);
+      }
+    }
+
+    // 2. Stamp 2-4 organic light soil clod patches (2x2 or 3x2 rounded clods with bottom crevice shadow)
+    const clodCount = 3 + (col % 2);
+    for (let c = 0; c < clodCount; c++) {
+      const cx = 1 + (pixelHash(c, 1, vSeed + 503) % 12);
+      const cy = (col >= 6 ? 5 : 1) + (pixelHash(c, 2, vSeed + 503) % (col >= 6 ? 8 : 12));
+      putPixel(data, W, ox + cx, cy, palette.clodLight);
+      putPixel(data, W, ox + cx + 1, cy, palette.clodWarm);
+      putPixel(data, W, ox + cx, cy + 1, palette.clodWarm);
+      putPixel(data, W, ox + cx + 1, cy + 1, palette.creviceDark);
+      putPixel(data, W, ox + cx, cy + 2, palette.creviceDeep);
+    }
+
+    // 3. Stamp 2-3 small shaded 2x2 mineral pebbles (matching the blue-grey pebbles in the uploaded dirt tiles)
+    const pebbleCount = 2 + (col % 2);
+    for (let p = 0; p < pebbleCount; p++) {
+      const px = 2 + ((p * 5 + (pixelHash(p, col, vSeed + 881) % 3)) % 11);
+      const py =
+        (col >= 6 ? 6 : 2) +
+        ((p * 4 + (pixelHash(col, p, vSeed + 997) % 4)) % (col >= 6 ? 8 : 11));
+      putPixel(data, W, ox + px, py, palette.pebbleHighlight);
+      putPixel(data, W, ox + px + 1, py, palette.pebbleBody);
+      putPixel(data, W, ox + px, py + 1, palette.pebbleBody);
+      putPixel(data, W, ox + px + 1, py + 1, palette.pebbleShadow);
+    }
+
+    // 4. Columns 6 & 7: Top-Crust Surface Edge & Dark Overhang Shadow (matching cols 6-7 of Row 0)
+    if (col >= 6) {
+      for (let px = 0; px < 16; px++) {
+        const wave =
+          Math.round(
+            Math.sin((px + (col - 6) * 16) * 0.55) * 0.9 +
+              ((pixelHash(px, col, vSeed + 1234) % 3) - 1) * 0.6
+          );
+        const crustDepth = Math.max(2, Math.min(4, 3 + wave));
+
+        for (let py = 0; py < crustDepth; py++) {
+          const isTopHighlight = py === 0 || (py === 1 && (px + col) % 2 === 0);
+          putPixel(
+            data,
+            W,
+            ox + px,
+            py,
+            isTopHighlight ? palette.crustHighlight : palette.crustTop
+          );
+        }
+        // Jagged 1-2px dark overhang shadow directly beneath the top crust
+        putPixel(data, W, ox + px, crustDepth, palette.crustShadow);
+        if ((px + col) % 2 === 0 && crustDepth + 1 < 16) {
+          putPixel(data, W, ox + px, crustDepth + 1, palette.creviceDeep);
+        }
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+/**
+ * Synthesizes an 8-column (128x16) pixel-art tile strip following the uploaded Row 1 Stone Style Guide:
+ * - Fractured diagonal rock fissures, parallel 1px ridge bevel highlights, and embedded mineral specks in cols 0..5
+ * - Jagged upper-layer soil/crust stalactite overhang in cols 6..7
+ * - Optional rich metallic/crystalline ore nuggets for Ore blocks
+ */
+function synthesizeRockStyleStrip(
+  palette: RockStylePalette,
+  seedBase: number
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = VARIANT_COLS * SPRITE_TILE_PX; // 128
+  canvas.height = SPRITE_TILE_PX; // 16
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  const data = img.data;
+  const W = canvas.width;
+
+  for (let col = 0; col < VARIANT_COLS; col++) {
+    const ox = col * SPRITE_TILE_PX;
+    const vSeed = seedBase + col * 1301;
+
+    // 1. Base stone matrix with faceted plates
+    for (let py = 0; py < 16; py++) {
+      for (let px = 0; px < 16; px++) {
+        const plateHash = pixelHash(px >> 1, py >> 1, vSeed) % 100;
+        const microHash = pixelHash(px, py, vSeed + 19) % 100;
+
+        let color = palette.base;
+        if (plateHash < 28) {
+          color = microHash < 60 ? palette.midDark : palette.base;
+        } else if (plateHash > 74) {
+          color = microHash < 55 ? palette.bevelLight : palette.base;
+        } else if (microHash < 15) {
+          color = palette.midDark;
+        } else if (microHash > 86) {
+          color = palette.bevelLight;
+        }
+
+        putPixel(data, W, ox + px, py, color);
+      }
+    }
+
+    // 2. Carve 4-5 diagonal & branching 1px rock fracture fissures with adjacent 1px upper-bevel highlight
+    // (Matches the crisp diagonal dark cracks and light edges in Row 1 of the uploaded sprite sheet)
+    const fissureCount = 5;
+    for (let f = 0; f < fissureCount; f++) {
+      let fx = (pixelHash(f, 0, vSeed + 313) % 14) + 1;
+      let fy = (pixelHash(f, 1, vSeed + 313) % 14) + 1;
+      const dx = (f + col) % 2 === 0 ? 1 : -1;
+      const len = 4 + (pixelHash(f, 2, vSeed + 313) % 4);
+
+      for (let step = 0; step < len; step++) {
+        const wx = (fx + 16) % 16;
+        const wy = (fy + 16) % 16;
+        putPixel(data, W, ox + wx, wy, palette.fissureDeep);
+        if (wy + 1 < 16) {
+          putPixel(data, W, ox + wx, wy + 1, palette.bevelLight);
+        }
+        if (wx + 1 < 16 && step % 2 === 0) {
+          putPixel(data, W, ox + wx + 1, wy, palette.midDark);
+        }
+        fx += dx;
+        fy += step % 3 === 2 ? 0 : 1;
+      }
+    }
+
+    // 3. Stamp 2-3 small embedded brown/mineral specks (matching the brown specks in Row 1 Stone)
+    const speckCount = 2 + (col % 2);
+    for (let s = 0; s < speckCount; s++) {
+      const sx = 2 + ((s * 5 + (pixelHash(s, col, vSeed + 617) % 3)) % 11);
+      const sy =
+        (col >= 6 ? 6 : 2) +
+        ((s * 4 + (pixelHash(col, s, vSeed + 733) % 4)) % (col >= 6 ? 8 : 11));
+      putPixel(data, W, ox + sx, sy, palette.speckHighlight);
+      putPixel(data, W, ox + sx + 1, sy, palette.speckBody);
+      putPixel(data, W, ox + sx, sy + 1, palette.speckShadow);
+    }
+
+    // 4. Optional Ore Veins / Crystalline Nuggets embedded into the fractured stone matrix
+    if (palette.oreNugget) {
+      const { rim, body, gleam, clusterCount } = palette.oreNugget;
+      for (let n = 0; n < clusterCount; n++) {
+        const nx = 2 + ((n * 4 + (pixelHash(n, col, vSeed + 1777) % 3)) % 11);
+        const ny =
+          (col >= 6 ? 5 : 2) +
+          ((n * 3 + (pixelHash(col, n, vSeed + 1999) % 4)) % (col >= 6 ? 8 : 11));
+
+        // 3x2 / 2x3 faceted ore nodule with dark rim, bright metallic/crystal body, and 1px specular core
+        putPixel(data, W, ox + nx, ny, gleam);
+        putPixel(data, W, ox + nx + 1, ny, body);
+        putPixel(data, W, ox + nx - 1, ny, rim);
+        putPixel(data, W, ox + nx, ny + 1, body);
+        putPixel(data, W, ox + nx + 1, ny + 1, rim);
+        if (n % 2 === 0 && nx + 2 < 15) {
+          putPixel(data, W, ox + nx + 2, ny, body);
+          putPixel(data, W, ox + nx + 2, ny + 1, rim);
+        }
+      }
+    }
+
+    // 5. Columns 6 & 7: Upper-Layer Soil / Biome Overhang Transition (matching cols 6-7 of Row 1)
+    if (col >= 6) {
+      for (let px = 0; px < 16; px++) {
+        const drip =
+          (px % 3 === 0 ? 1 : 0) + (pixelHash(px, col, vSeed + 4099) % 2);
+        const overhangDepth = Math.max(2, Math.min(5, 2 + drip));
+
+        for (let py = 0; py < overhangDepth; py++) {
+          const c =
+            py === 0 && (px + col) % 2 === 0
+              ? palette.overhangLight
+              : palette.overhangBase;
+          putPixel(data, W, ox + px, py, c);
+        }
+        // Dark drip tooth border separating overhanging soil from fractured stone below
+        putPixel(data, W, ox + px, overhangDepth, palette.overhangShadow);
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+/**
+ * Synthesizes specialized 16x16 pixel-art strips for Timber Bark, Leaf Canopy, Planks, Stone Bricks, and Glass
+ */
+function synthesizeArchitecturalOrFloraStrip(blockId: BlockId): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = VARIANT_COLS * SPRITE_TILE_PX;
+  canvas.height = SPRITE_TILE_PX;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  const data = img.data;
+  const W = canvas.width;
+  const meta = BLOCK_REGISTRY[blockId];
+  const pCol = hexToRgb(meta.primaryColor);
+  const sCol = hexToRgb(meta.secondaryColor);
+  const aCol = hexToRgb(meta.accentColor);
+
+  for (let col = 0; col < VARIANT_COLS; col++) {
+    const ox = col * SPRITE_TILE_PX;
+    const vSeed = blockId * 4001 + col * 613;
+
+    if (blockId === BlockId.WOOD) {
+      // Vertical furrowed timber bark with occasional knot swirls
+      const darkBark = scaleRgb(sCol, 0.85);
+      const highlightBark = shiftRgb(aCol, 18);
+      for (let py = 0; py < 16; py++) {
+        for (let px = 0; px < 16; px++) {
+          const ridge = (px + ((py >> 2) & 1)) % 4;
+          const h = pixelHash(px, py >> 1, vSeed) % 100;
+          let c = pCol;
+          if (ridge === 0 || px === 0 || px === 15) c = darkBark;
+          else if (ridge === 1 && h < 65) c = highlightBark;
+          else if (ridge === 2) c = aCol;
+          else if (h < 30) c = sCol;
+          putPixel(data, W, ox + px, py, c);
+        }
+      }
+    } else if (blockId === BlockId.LEAVES) {
+      // Layered pixel-art leaf clusters with deep canopy crevices and sun-lit leaf tips
+      const deepCanopy = scaleRgb(sCol, 0.72);
+      const brightTip = shiftRgb(aCol, 16);
+      for (let py = 0; py < 16; py++) {
+        for (let px = 0; px < 16; px++) {
+          const leafCluster = pixelHash(px >> 1, py >> 1, vSeed) % 100;
+          const sub = (px + py) & 1;
+          let c = pCol;
+          if (leafCluster < 24) c = sub === 0 ? brightTip : aCol;
+          else if (leafCluster < 52) c = pCol;
+          else if (leafCluster < 78) c = sCol;
+          else c = deepCanopy;
+          putPixel(data, W, ox + px, py, c);
+        }
+      }
+    } else if (blockId === BlockId.WOOD_PLANK) {
+      // Horizontal joinery planks (4px courses) with dark seams and wood grain
+      const seam = scaleRgb(sCol, 0.65);
+      const grainLight = shiftRgb(aCol, 15);
+      for (let py = 0; py < 16; py++) {
+        const isSeam = py % 4 === 0;
+        const jointX = ((py >> 2) * 7 + col * 3) % 14 + 1;
+        for (let px = 0; px < 16; px++) {
+          let c = pCol;
+          if (isSeam || px === jointX) c = seam;
+          else if (py % 4 === 1) c = grainLight;
+          else if (pixelHash(px >> 1, py, vSeed) % 100 < 35) c = aCol;
+          putPixel(data, W, ox + px, py, c);
+        }
+      }
+    } else if (blockId === BlockId.STONE_BRICK) {
+      // Staggered 8x4 ashlar stone masonry bricks with mortar and bevel highlights
+      const mortar = scaleRgb(sCol, 0.58);
+      const bevel = shiftRgb(aCol, 22);
+      for (let py = 0; py < 16; py++) {
+        const rowCourse = py >> 2;
+        const isHorizMortar = py % 4 === 0;
+        const vertMortarOffset = (rowCourse & 1) * 4;
+        for (let px = 0; px < 16; px++) {
+          const isVertMortar = (px + vertMortarOffset) % 8 === 0;
+          let c = pCol;
+          if (isHorizMortar || isVertMortar) c = mortar;
+          else if (py % 4 === 1 || (px + vertMortarOffset) % 8 === 1) c = bevel;
+          else if (pixelHash(px, py, vSeed) % 100 < 28) c = sCol;
+          putPixel(data, W, ox + px, py, c);
+        }
+      }
+    } else if (blockId === BlockId.GLASS) {
+      // Framed crystal pane with diagonal specular sheen
+      const frame = hexToRgb('#38BDF8');
+      const glint = hexToRgb('#E0F2FE');
+      const body = hexToRgb('#0284C7');
+      for (let py = 0; py < 16; py++) {
+        for (let px = 0; px < 16; px++) {
+          const isBorder = px === 0 || px === 15 || py === 0 || py === 15;
+          const isGlint =
+            px + py === 5 || px + py === 6 || px + py === 11;
+          if (isBorder) {
+            putPixel(data, W, ox + px, py, frame, 210);
+          } else if (isGlint) {
+            putPixel(data, W, ox + px, py, glint, 185);
+          } else {
+            putPixel(data, W, ox + px, py, body, 60);
+          }
+        }
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+const CACTUS_PALETTE = {
+  outline: hexToRgb('#17331E'),
+  ribTrough: hexToRgb('#244F2E'),
+  bodyMid: hexToRgb('#3A7840'),
+  ridgeLight: hexToRgb('#63A852'),
+  crestHighlight: hexToRgb('#8ED16B'),
+  spineCream: hexToRgb('#F3E7C0'),
+  spineTip: hexToRgb('#FFF9E6'),
+  fruitDark: hexToRgb('#9F1239'),
+  fruitMid: hexToRgb('#E11D48'),
+  fruitGleam: hexToRgb('#FDA4AF'),
+};
+
+/**
+ * Synthesizes a 16-column (256x16) 4-bit autotile Saguaro Cactus strip
+ * indexed by mask = (up ? 1 : 0) | (right ? 2 : 0) | (down ? 4 : 0) | (left ? 8 : 0).
+ * Provides rounded end caps, solid pleated center shafts, horizontal bridges,
+ * rounded outer L-elbows, T-junction armpit creases, and crisp cream spine clusters.
+ */
+function synthesizeCactusSaguaroStrip(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 16 * SPRITE_TILE_PX; // 256
+  canvas.height = SPRITE_TILE_PX; // 16
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  const data = img.data;
+  const W = canvas.width;
+
+  const isInsideMask = (mask: number, px: number, py: number): boolean => {
+    if (px < 0 || px >= 16 || py < 0 || py >= 16) return false;
+    const up = (mask & 1) !== 0;
+    const right = (mask & 2) !== 0;
+    const down = (mask & 4) !== 0;
+    const left = (mask & 8) !== 0;
+
+    // Grounded vertical base rests squarely on settled desert sand
+    if (up && !down && !left && !right && py >= 13 && px >= 3 && px <= 12) {
+      return true;
+    }
+
+    // Center rounded capsule / dome hub (gives crisp rounded caps & curved outer elbows)
+    const dx = px - 7.5;
+    const dy = py - 7.5;
+    if (dx * dx + dy * dy <= 38.5) {
+      return true;
+    }
+
+    if (up && px >= 2 && px <= 13 && py <= 7) return true;
+    if (down && px >= 2 && px <= 13 && py >= 8) return true;
+    if (left && py >= 2 && py <= 13 && px <= 7) return true;
+    if (right && py >= 2 && py <= 13 && px >= 8) return true;
+    return false;
+  };
+
+  for (let mask = 0; mask < 16; mask++) {
+    const ox = mask * SPRITE_TILE_PX;
+    const up = (mask & 1) !== 0;
+    const right = (mask & 2) !== 0;
+    const down = (mask & 4) !== 0;
+    const left = (mask & 8) !== 0;
+    const horizDominant = (left || right) && !up && !down;
+
+    for (let py = 0; py < 16; py++) {
+      for (let px = 0; px < 16; px++) {
+        if (!isInsideMask(mask, px, py)) continue;
+
+        const outUp = py === 0 ? !up : !isInsideMask(mask, px, py - 1);
+        const outDown = py === 15 ? !down : !isInsideMask(mask, px, py + 1);
+        const outLeft = px === 0 ? !left : !isInsideMask(mask, px - 1, py);
+        const outRight = px === 15 ? !right : !isInsideMask(mask, px + 1, py);
+
+        const isOutline = outUp || outDown || outLeft || outRight;
+        if (isOutline) {
+          putPixel(data, W, ox + px, py, CACTUS_PALETTE.outline);
+          continue;
+        }
+
+        let col = CACTUS_PALETTE.bodyMid;
+
+        if (horizDominant) {
+          // Horizontal arm ribs & top sunlit crest
+          if (py <= 4) col = CACTUS_PALETTE.crestHighlight;
+          else if (py === 6 || py === 10) col = CACTUS_PALETTE.ribTrough;
+          else if (py === 7 || py === 8) col = CACTUS_PALETTE.ridgeLight;
+          else if (py >= 12) col = CACTUS_PALETTE.ribTrough;
+        } else {
+          // Vertical pleated saguaro trunk & upturned elbow shading
+          if (px === 5 || px === 10) {
+            col = CACTUS_PALETTE.ribTrough;
+          } else if (px === 4 || px === 7 || px === 8) {
+            col =
+              px === 4 || (py % 3 === 1 && px === 7)
+                ? CACTUS_PALETTE.crestHighlight
+                : CACTUS_PALETTE.ridgeLight;
+          } else if (px >= 12) {
+            col = CACTUS_PALETTE.ribTrough;
+          }
+          // Upper dome highlight on vertical tips
+          if (!up && py <= 4 && px >= 4 && px <= 9) {
+            col = CACTUS_PALETTE.crestHighlight;
+          }
+        }
+
+        // T-junction / L-elbow armpit creases for organic branching depth
+        if (right && (up || down) && px === 13 && (py === 3 || py === 12)) {
+          col = CACTUS_PALETTE.outline;
+        }
+        if (left && (up || down) && px === 2 && (py === 3 || py === 12)) {
+          col = CACTUS_PALETTE.outline;
+        }
+
+        putPixel(data, W, ox + px, py, col);
+      }
+    }
+
+    // Exterior cream spine needles & subtle interior areoles
+    if (!left) {
+      for (const sy of [4, 10]) {
+        if (isInsideMask(mask, 2, sy)) {
+          putPixel(data, W, ox + 1, sy, CACTUS_PALETTE.spineCream);
+          if (sy === 4) putPixel(data, W, ox + 0, sy - 1, CACTUS_PALETTE.spineTip);
+        }
+      }
+    }
+    if (!right) {
+      for (const sy of [5, 11]) {
+        if (isInsideMask(mask, 13, sy)) {
+          putPixel(data, W, ox + 14, sy, CACTUS_PALETTE.spineCream);
+          if (sy === 5) putPixel(data, W, ox + 15, sy - 1, CACTUS_PALETTE.spineTip);
+        }
+      }
+    }
+    if (!up) {
+      if (isInsideMask(mask, 5, 2)) putPixel(data, W, ox + 5, 1, CACTUS_PALETTE.spineCream);
+      if (isInsideMask(mask, 10, 2)) putPixel(data, W, ox + 10, 1, CACTUS_PALETTE.spineCream);
+    }
+    if (!horizDominant) {
+      for (const sy of [3, 8, 13]) {
+        if (isInsideMask(mask, 7, sy) && sy > 2 && sy < 14) {
+          putPixel(data, W, ox + 7, sy, CACTUS_PALETTE.spineCream);
+        }
+      }
+    } else {
+      for (const sx of [3, 8, 12]) {
+        if (isInsideMask(mask, sx, 7)) {
+          putPixel(data, W, ox + sx, 7, CACTUS_PALETTE.spineCream);
+        }
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+/**
+ * Synthesizes a 2-column (32x16) Barrel Cactus strip:
+ * - Col 0: Short squat ribbed Barrel Cactus globe with cream spines
+ * - Col 1: Flowering Barrel Cactus crowned with crimson Prickly Pear fruit
+ */
+function synthesizeCactusBarrelStrip(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 2 * SPRITE_TILE_PX; // 32
+  canvas.height = SPRITE_TILE_PX; // 16
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  const data = img.data;
+  const W = canvas.width;
+
+  const isInsideBarrel = (px: number, py: number): boolean => {
+    if (py < 4 || py > 15) return false;
+    if (py === 4) return px >= 5 && px <= 10;
+    if (py === 5) return px >= 3 && px <= 12;
+    if (py >= 6 && py <= 14) return px >= 2 && px <= 13;
+    return px >= 3 && px <= 12;
+  };
+
+  for (let col = 0; col < 2; col++) {
+    const ox = col * SPRITE_TILE_PX;
+    for (let py = 0; py < 16; py++) {
+      for (let px = 0; px < 16; px++) {
+        if (!isInsideBarrel(px, py)) continue;
+
+        const isOutline =
+          py === 15 ||
+          !isInsideBarrel(px - 1, py) ||
+          !isInsideBarrel(px + 1, py) ||
+          !isInsideBarrel(px, py - 1) ||
+          !isInsideBarrel(px, py + 1);
+
+        if (isOutline) {
+          putPixel(data, W, ox + px, py, CACTUS_PALETTE.outline);
+          continue;
+        }
+
+        let c = CACTUS_PALETTE.bodyMid;
+        if (px === 5 || px === 10 || px === 12) {
+          c = CACTUS_PALETTE.ribTrough;
+        } else if (px === 4 || px === 7 || px === 8) {
+          c = py <= 7 || px === 4 ? CACTUS_PALETTE.crestHighlight : CACTUS_PALETTE.ridgeLight;
+        }
+        putPixel(data, W, ox + px, py, c);
+      }
+    }
+
+    // Radial desert spine tufts around sides & crown
+    const spines: Array<[number, number, boolean]> = [
+      [1, 7, false],
+      [1, 11, false],
+      [14, 7, false],
+      [14, 11, false],
+      [4, 4, true],
+      [11, 4, true],
+      [5, 8, false],
+      [10, 8, false],
+      [7, 6, true],
+      [7, 11, false],
+    ];
+    for (const [sx, sy, isTip] of spines) {
+      putPixel(
+        data,
+        W,
+        ox + sx,
+        sy,
+        isTip ? CACTUS_PALETTE.spineTip : CACTUS_PALETTE.spineCream
+      );
+    }
+
+    // Col 1: Crimson Prickly Pear blossom & fruit crown
+    if (col === 1) {
+      const fruitPixels: Array<[number, number, RgbTriplet]> = [
+        [6, 1, CACTUS_PALETTE.fruitDark],
+        [7, 1, CACTUS_PALETTE.fruitGleam],
+        [8, 1, CACTUS_PALETTE.fruitMid],
+        [9, 1, CACTUS_PALETTE.fruitDark],
+        [5, 2, CACTUS_PALETTE.fruitDark],
+        [6, 2, CACTUS_PALETTE.fruitGleam],
+        [7, 2, CACTUS_PALETTE.fruitMid],
+        [8, 2, CACTUS_PALETTE.fruitMid],
+        [9, 2, CACTUS_PALETTE.fruitMid],
+        [10, 2, CACTUS_PALETTE.fruitDark],
+        [6, 3, CACTUS_PALETTE.fruitDark],
+        [7, 3, CACTUS_PALETTE.fruitMid],
+        [8, 3, CACTUS_PALETTE.fruitDark],
+        [9, 3, CACTUS_PALETTE.fruitDark],
+      ];
+      for (const [fx, fy, fc] of fruitPixels) {
+        putPixel(data, W, ox + fx, fy, fc);
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+/**
+ * Synthesizes a 16x16 Prickly Pear Fruit crown overlay for fruiting Saguaro tips.
+ */
+function synthesizeCactusFruitCrown(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = SPRITE_TILE_PX;
+  canvas.height = SPRITE_TILE_PX;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(SPRITE_TILE_PX, SPRITE_TILE_PX);
+  const data = img.data;
+  const pixels: Array<[number, number, RgbTriplet]> = [
+    [6, 0, CACTUS_PALETTE.fruitDark],
+    [7, 0, CACTUS_PALETTE.fruitGleam],
+    [8, 0, CACTUS_PALETTE.fruitMid],
+    [9, 0, CACTUS_PALETTE.fruitDark],
+    [5, 1, CACTUS_PALETTE.fruitDark],
+    [6, 1, CACTUS_PALETTE.fruitGleam],
+    [7, 1, CACTUS_PALETTE.fruitMid],
+    [8, 1, CACTUS_PALETTE.fruitMid],
+    [9, 1, CACTUS_PALETTE.fruitMid],
+    [10, 1, CACTUS_PALETTE.fruitDark],
+    [6, 2, CACTUS_PALETTE.fruitDark],
+    [7, 2, CACTUS_PALETTE.fruitMid],
+    [8, 2, CACTUS_PALETTE.fruitMid],
+    [9, 2, CACTUS_PALETTE.fruitDark],
+  ];
+  for (const [px, py, c] of pixels) {
+    putPixel(data, SPRITE_TILE_PX, px, py, c);
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+const BERRY_BUSH_PALETTE = {
+  outline: hexToRgb('#16301B'),
+  wood: hexToRgb('#5C3A21'),
+  leafDeep: hexToRgb('#14532D'),
+  leafMid: hexToRgb('#15803D'),
+  leafLight: hexToRgb('#22C55E'),
+  leafTip: hexToRgb('#4ADE80'),
+  berryRim: hexToRgb('#881337'),
+  berryMid: hexToRgb('#E11D48'),
+  berryGleam: hexToRgb('#FDA4AF'),
+};
+
+/**
+ * Synthesizes a 6-column (96x16) crisp pixel-art Berry Bush strip:
+ * - Cols 0..2: 3 organic meadow bush silhouettes in pruned/empty leaf state
+ * Synthesizes a 256x32 Berry Bush atlas containing:
+ * - x = 0..31, y = 0..31: Connected 2x2 (32x32 px) Berry Bush (Harvested)
+ * - x = 32..63, y = 0..31: Connected 2x2 (32x32 px) Berry Bush (Ripe with ruby berry clusters)
+ * - x = 64..111, y = 0..31: Connected 3x2 (48x32 px) Sprawling Berry Thicket (Harvested)
+ * - x = 112..159, y = 0..31: Connected 3x2 (48x32 px) Sprawling Berry Thicket (Ripe with ruby berry clusters)
+ * - x = 160..255, y = 0..15: Legacy 1x1 (16x16 px) 6-column Berry Bush strip for backward compatibility
+ */
+function synthesizeBerryBushStrip(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 32;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  const data = img.data;
+  const W = canvas.width;
+
+  const drawMultiTileBush = (
+    ox: number,
+    bushW: number,
+    bushH: number,
+    spans: Array<[number, number, number]>,
+    woodPixels: Array<[number, number]>,
+    berries: Array<[number, number]>,
+    isRipe: boolean,
+    seedOffset: number
+  ) => {
+    const mask = new Uint8Array(bushW * bushH);
+    for (const [py, xMin, xMax] of spans) {
+      if (py < 0 || py >= bushH) continue;
+      for (let px = Math.max(0, xMin); px <= Math.min(bushW - 1, xMax); px++) {
+        mask[py * bushW + px] = 1;
+      }
+    }
+
+    const inside = (x: number, y: number): boolean =>
+      x >= 0 && x < bushW && y >= 0 && y < bushH && mask[y * bushW + x] === 1;
+
+    const woodSet = new Set<number>();
+    for (const [wx, wy] of woodPixels) {
+      woodSet.add(wy * bushW + wx);
+    }
+
+    for (let py = 0; py < bushH; py++) {
+      for (let px = 0; px < bushW; px++) {
+        if (!inside(px, py)) continue;
+
+        const isEdge =
+          !inside(px - 1, py) ||
+          !inside(px + 1, py) ||
+          !inside(px, py - 1) ||
+          !inside(px, py + 1);
+
+        if (isEdge) {
+          putPixel(data, W, ox + px, py, BERRY_BUSH_PALETTE.outline);
+          continue;
+        }
+
+        if (woodSet.has(py * bushW + px)) {
+          putPixel(data, W, ox + px, py, BERRY_BUSH_PALETTE.wood);
+          continue;
+        }
+
+        const leafHash = pixelHash(px, py, 4127 + seedOffset) % 100;
+        // Internal foliage lobe contour lines for rich pixel-art volume
+        const lobeDist1 = Math.hypot(px - bushW * 0.34, py - bushH * 0.48);
+        const lobeDist2 = Math.hypot(px - bushW * 0.68, py - bushH * 0.44);
+        const isLobeShadowCrease =
+          py > 10 &&
+          py < 24 &&
+          Math.abs(lobeDist1 - 7.4) < 0.75 &&
+          lobeDist2 > 6.8 &&
+          leafHash < 65;
+
+        let c = BERRY_BUSH_PALETTE.leafMid;
+        if (py >= bushH - 5 || isLobeShadowCrease) {
+          c = BERRY_BUSH_PALETTE.leafDeep;
+        } else if (py <= 11 && px <= Math.floor(bushW * 0.72)) {
+          c = leafHash < 44 ? BERRY_BUSH_PALETTE.leafTip : BERRY_BUSH_PALETTE.leafLight;
+        } else if (py <= 17 && leafHash < 38) {
+          c = BERRY_BUSH_PALETTE.leafLight;
+        } else if (leafHash < 20) {
+          c = BERRY_BUSH_PALETTE.leafTip;
+        } else if (leafHash > 74) {
+          c = BERRY_BUSH_PALETTE.leafDeep;
+        }
+        putPixel(data, W, ox + px, py, c);
+      }
+    }
+
+    if (isRipe) {
+      for (const [bx, by] of berries) {
+        // 3x3 plump dark-rimmed ruby berry cluster
+        putPixel(data, W, ox + bx, by - 1, BERRY_BUSH_PALETTE.outline);
+        putPixel(data, W, ox + bx + 1, by - 1, BERRY_BUSH_PALETTE.outline);
+        putPixel(data, W, ox + bx - 1, by, BERRY_BUSH_PALETTE.outline);
+        putPixel(data, W, ox + bx + 2, by, BERRY_BUSH_PALETTE.outline);
+        putPixel(data, W, ox + bx - 1, by + 1, BERRY_BUSH_PALETTE.outline);
+        putPixel(data, W, ox + bx + 2, by + 1, BERRY_BUSH_PALETTE.outline);
+        putPixel(data, W, ox + bx, by + 2, BERRY_BUSH_PALETTE.outline);
+        putPixel(data, W, ox + bx + 1, by + 2, BERRY_BUSH_PALETTE.outline);
+
+        putPixel(data, W, ox + bx, by, BERRY_BUSH_PALETTE.berryGleam);
+        putPixel(data, W, ox + bx + 1, by, BERRY_BUSH_PALETTE.berryMid);
+        putPixel(data, W, ox + bx, by + 1, BERRY_BUSH_PALETTE.berryMid);
+        putPixel(data, W, ox + bx + 1, by + 1, BERRY_BUSH_PALETTE.berryRim);
+      }
+    }
+  };
+
+  // 1. Connected 2x2 (32x32 px) Berry Bush Silhouette
+  const spans2x2: Array<[number, number, number]> = [
+    [3, 11, 20],
+    [4, 8, 23],
+    [5, 6, 25],
+    [6, 5, 26],
+    [7, 4, 27],
+    [8, 3, 28],
+    [9, 3, 28],
+    [10, 2, 29],
+    [11, 2, 29],
+    [12, 2, 29],
+    [13, 1, 30],
+    [14, 1, 30],
+    [15, 1, 30],
+    [16, 1, 30],
+    [17, 1, 30],
+    [18, 1, 30],
+    [19, 1, 30],
+    [20, 1, 30],
+    [21, 1, 30],
+    [22, 2, 29],
+    [23, 2, 29],
+    [24, 2, 29],
+    [25, 3, 28],
+    [26, 3, 28],
+    [27, 4, 27],
+    [28, 5, 26],
+    [29, 6, 25],
+    [30, 8, 23],
+    [31, 10, 21],
+  ];
+  const wood2x2: Array<[number, number]> = [
+    [13, 28], [14, 28], [17, 28], [18, 28],
+    [14, 29], [15, 29], [16, 29], [17, 29],
+    [14, 30], [15, 30], [16, 30], [17, 30],
+  ];
+  const berries2x2: Array<[number, number]> = [
+    [7, 9],
+    [15, 7],
+    [22, 10],
+    [5, 16],
+    [12, 14],
+    [19, 15],
+    [25, 17],
+    [8, 22],
+    [16, 21],
+    [22, 23],
+  ];
+
+  drawMultiTileBush(0, 32, 32, spans2x2, wood2x2, berries2x2, false, 101);
+  drawMultiTileBush(32, 32, 32, spans2x2, wood2x2, berries2x2, true, 101);
+
+  // 2. Connected 3x2 (48x32 px) Sprawling Berry Thicket Silhouette
+  const spans3x2: Array<[number, number, number]> = [
+    [2, 19, 28],
+    [3, 15, 33],
+    [4, 9, 38],
+    [5, 7, 40],
+    [6, 5, 42],
+    [7, 4, 43],
+    [8, 3, 44],
+    [9, 3, 44],
+    [10, 2, 45],
+    [11, 2, 45],
+    [12, 2, 45],
+    [13, 1, 46],
+    [14, 1, 46],
+    [15, 1, 46],
+    [16, 1, 46],
+    [17, 1, 46],
+    [18, 1, 46],
+    [19, 1, 46],
+    [20, 1, 46],
+    [21, 1, 46],
+    [22, 2, 45],
+    [23, 2, 45],
+    [24, 2, 45],
+    [25, 3, 44],
+    [26, 3, 44],
+    [27, 4, 43],
+    [28, 5, 42],
+    [29, 7, 40],
+    [30, 9, 38],
+    [31, 12, 35],
+  ];
+  const wood3x2: Array<[number, number]> = [
+    [13, 28], [14, 28], [23, 28], [24, 28], [33, 28], [34, 28],
+    [14, 29], [15, 29], [23, 29], [24, 29], [32, 29], [33, 29],
+    [15, 30], [16, 30], [23, 30], [24, 30], [31, 30], [32, 30],
+  ];
+  const berries3x2: Array<[number, number]> = [
+    [7, 10],
+    [15, 8],
+    [23, 6],
+    [31, 8],
+    [39, 11],
+    [5, 17],
+    [12, 15],
+    [20, 14],
+    [28, 15],
+    [35, 14],
+    [41, 18],
+    [9, 23],
+    [17, 22],
+    [25, 21],
+    [33, 23],
+  ];
+
+  drawMultiTileBush(64, 48, 32, spans3x2, wood3x2, berries3x2, false, 207);
+  drawMultiTileBush(112, 48, 32, spans3x2, wood3x2, berries3x2, true, 207);
+
+  // 3. Legacy 1x1 (16x16 px) 6-column Berry Bush strip at x = 160..255
+  const silhouettes: Array<{
+    spans: Array<[number, number, number]>; // [py, xMin, xMax]
+    berries: Array<[number, number]>;
+  }> = [
+    {
+      spans: [
+        [6, 5, 10],
+        [7, 4, 11],
+        [8, 3, 12],
+        [9, 2, 13],
+        [10, 2, 13],
+        [11, 2, 13],
+        [12, 2, 13],
+        [13, 3, 12],
+        [14, 4, 11],
+        [15, 5, 10],
+      ],
+      berries: [
+        [4, 9],
+        [9, 8],
+        [6, 11],
+        [11, 11],
+      ],
+    },
+    {
+      spans: [
+        [7, 4, 8],
+        [8, 3, 11],
+        [9, 2, 13],
+        [10, 1, 14],
+        [11, 1, 14],
+        [12, 2, 14],
+        [13, 2, 13],
+        [14, 3, 12],
+        [15, 4, 11],
+      ],
+      berries: [
+        [4, 9],
+        [8, 11],
+        [11, 10],
+        [6, 13],
+      ],
+    },
+    {
+      spans: [
+        [5, 6, 9],
+        [6, 4, 11],
+        [7, 3, 12],
+        [8, 3, 12],
+        [9, 2, 13],
+        [10, 2, 13],
+        [11, 2, 13],
+        [12, 3, 12],
+        [13, 3, 12],
+        [14, 4, 11],
+        [15, 5, 10],
+      ],
+      berries: [
+        [6, 7],
+        [9, 9],
+        [4, 11],
+        [10, 12],
+      ],
+    },
+  ];
+
+  const isInsideMask = (m: Uint16Array, x: number, y: number): boolean =>
+    x >= 0 && x < 16 && y >= 0 && y < 16 && (m[y] & (1 << x)) !== 0;
+
+  for (let variant = 0; variant < 3; variant++) {
+    const spec = silhouettes[variant];
+    const mask = new Uint16Array(16);
+    for (const [py, xMin, xMax] of spec.spans) {
+      let bits = 0;
+      for (let px = xMin; px <= xMax; px++) bits |= 1 << px;
+      mask[py] = bits;
+    }
+
+    for (let ripeIdx = 0; ripeIdx < 2; ripeIdx++) {
+      const col = (ripeIdx === 1 ? 3 : 0) + variant;
+      const ox = 160 + col * SPRITE_TILE_PX;
+
+      for (let py = 0; py < 16; py++) {
+        for (let px = 0; px < 16; px++) {
+          if (!isInsideMask(mask, px, py)) continue;
+
+          const isEdge =
+            !isInsideMask(mask, px - 1, py) ||
+            !isInsideMask(mask, px + 1, py) ||
+            !isInsideMask(mask, px, py - 1) ||
+            !isInsideMask(mask, px, py + 1);
+
+          if (isEdge) {
+            putPixel(data, W, ox + px, py, BERRY_BUSH_PALETTE.outline);
+            continue;
+          }
+
+          if (py === 14 && (px === 7 || px === 8)) {
+            putPixel(data, W, ox + px, py, BERRY_BUSH_PALETTE.wood);
+            continue;
+          }
+
+          const leafHash = pixelHash(px, py, 3307 + variant * 97) % 100;
+          let c = BERRY_BUSH_PALETTE.leafMid;
+          if (py >= 13) {
+            c = BERRY_BUSH_PALETTE.leafDeep;
+          } else if (py <= 8 && px <= 9) {
+            c = leafHash < 42 ? BERRY_BUSH_PALETTE.leafTip : BERRY_BUSH_PALETTE.leafLight;
+          } else if (leafHash < 24) {
+            c = BERRY_BUSH_PALETTE.leafLight;
+          } else if (leafHash > 78) {
+            c = BERRY_BUSH_PALETTE.leafDeep;
+          }
+          putPixel(data, W, ox + px, py, c);
+        }
+      }
+
+      if (ripeIdx === 1) {
+        for (const [bx, by] of spec.berries) {
+          putPixel(data, W, ox + bx, by, BERRY_BUSH_PALETTE.berryGleam);
+          putPixel(data, W, ox + bx + 1, by, BERRY_BUSH_PALETTE.berryMid);
+          putPixel(data, W, ox + bx, by + 1, BERRY_BUSH_PALETTE.berryMid);
+          putPixel(data, W, ox + bx + 1, by + 1, BERRY_BUSH_PALETTE.berryRim);
+        }
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+/**
+ * When the uploaded 128x32 Dirt & Stone sprite sheet finishes loading, we also enrich
+ * Verdant Turf (GRASS) and Stone-Matrix Ores (COPPER_ORE, IRON_ORE, MYTHRIL_ORE, COBALT_ORE)
+ * by compositing the exact uploaded Dirt/Stone pixel art underneath their turf caps and ore nuggets!
+ */
+function upgradeDerivedStripsFromUploadedSheet(
+  uploadedImg: HTMLImageElement,
+  strips: Map<BlockId, HTMLCanvasElement>
+) {
+  // 1. Upgrade GRASS: use uploaded Row 0 Dirt as the soil base, and add lush emerald turf crust in cols 6..7
+  //    plus subtle emerald rootlets in cols 0..5
+  const grassCanvas = strips.get(BlockId.GRASS);
+  if (grassCanvas) {
+    const ctx = grassCanvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 128, 16);
+      // Draw Row 0 (Dirt) from the uploaded 128x32 sprite sheet
+      ctx.drawImage(uploadedImg, 0, 0, 128, 16, 0, 0, 128, 16);
+      const imgData = ctx.getImageData(0, 0, 128, 16);
+      const data = imgData.data;
+
+      const turfHighlight = hexToRgb('#4ADE80');
+      const turfMid = hexToRgb('#22C55E');
+      const turfDeep = hexToRgb('#15803D');
+      const turfShadow = hexToRgb('#3F220F');
+
+      // Paint lush pixel-art emerald turf cap over the top crust of columns 6 & 7 (and subtle turf blades on 0..5)
+      for (let col = 6; col < 8; col++) {
+        const ox = col * 16;
+        for (let px = 0; px < 16; px++) {
+          const wave = (pixelHash(px, col, 701) % 3) - 1;
+          const depth = Math.max(2, Math.min(4, 3 + wave));
+          for (let py = 0; py < depth; py++) {
+            const c =
+              py === 0
+                ? turfHighlight
+                : py === depth - 1
+                ? turfDeep
+                : turfMid;
+            putPixel(data, 128, ox + px, py, c);
+          }
+          putPixel(data, 128, ox + px, depth, turfShadow);
+        }
+      }
+      ctx.putImageData(imgData, 0, 0);
+    }
+  }
+
+  // 2. Upgrade Stone-Matrix Ores (COPPER_ORE, IRON_ORE, MYTHRIL_ORE) by stamping their pixel-art ore nodules
+  //    directly onto the uploaded Row 1 fractured stone tiles (including the dirt-over-stone overhang in cols 6..7!)
+  const stoneHostedOres: {
+    id: BlockId;
+    rim: RgbTriplet;
+    body: RgbTriplet;
+    gleam: RgbTriplet;
+    count: number;
+  }[] = [
+    {
+      id: BlockId.COPPER_ORE,
+      rim: hexToRgb('#9A3412'),
+      body: hexToRgb('#EA580C'),
+      gleam: hexToRgb('#FDBA74'),
+      count: 4,
+    },
+    {
+      id: BlockId.IRON_ORE,
+      rim: hexToRgb('#475569'),
+      body: hexToRgb('#CBD5E1'),
+      gleam: hexToRgb('#F8FAFC'),
+      count: 4,
+    },
+    {
+      id: BlockId.MYTHRIL_ORE,
+      rim: hexToRgb('#0F766E'),
+      body: hexToRgb('#2DD4BF'),
+      gleam: hexToRgb('#CCFBF1'),
+      count: 4,
+    },
+  ];
+
+  for (const ore of stoneHostedOres) {
+    const oreCanvas = strips.get(ore.id);
+    if (!oreCanvas) continue;
+    const ctx = oreCanvas.getContext('2d');
+    if (!ctx) continue;
+
+    ctx.clearRect(0, 0, 128, 16);
+    // Copy Row 1 (Stone, y = 16..31) from uploaded sheet
+    ctx.drawImage(uploadedImg, 0, 16, 128, 16, 0, 0, 128, 16);
+    const imgData = ctx.getImageData(0, 0, 128, 16);
+    const data = imgData.data;
+
+    for (let col = 0; col < 8; col++) {
+      const ox = col * 16;
+      const vSeed = ore.id * 919 + col * 317;
+      for (let n = 0; n < ore.count; n++) {
+        const nx = 2 + ((n * 3 + (pixelHash(n, col, vSeed) % 3)) % 11);
+        const ny =
+          (col >= 6 ? 5 : 2) +
+          ((n * 3 + (pixelHash(col, n, vSeed + 71) % 3)) % (col >= 6 ? 8 : 11));
+
+        putPixel(data, 128, ox + nx, ny, ore.gleam);
+        putPixel(data, 128, ox + nx + 1, ny, ore.body);
+        putPixel(data, 128, ox + nx - 1, ny, ore.rim);
+        putPixel(data, 128, ox + nx, ny + 1, ore.body);
+        putPixel(data, 128, ox + nx + 1, ny + 1, ore.rim);
+        if (n % 2 === 0 && nx + 2 < 15) {
+          putPixel(data, 128, ox + nx + 2, ny, ore.body);
+          putPixel(data, 128, ox + nx + 2, ny + 1, ore.rim);
+        }
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+}
+
+function buildTransformedFoliageRowCanvas(
+  uploadedImg: HTMLImageElement,
+  flipX: boolean,
+  flipY: boolean,
+  fillCapMargin: boolean = false
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 9 * SPRITE_TILE_PX; // 144
+  canvas.height = SPRITE_TILE_PX; // 16
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  ctx.imageSmoothingEnabled = false;
+  for (let col = 0; col < 9; col++) {
+    ctx.save();
+    ctx.translate(
+      flipX ? (col + 1) * SPRITE_TILE_PX : col * SPRITE_TILE_PX,
+      flipY ? SPRITE_TILE_PX : 0
+    );
+    ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+    if (fillCapMargin && (col === 2 || col === 5 || col === 8)) {
+      // Back the 2px left interior seam of top/bottom cap tiles (rows 0..8) with interior foliage
+      ctx.drawImage(
+        uploadedImg,
+        (col - 2) * SPRITE_TILE_PX,
+        3 * SPRITE_TILE_PX,
+        3,
+        8,
+        0,
+        0,
+        3,
+        8
+      );
+    }
+    ctx.drawImage(
+      uploadedImg,
+      col * SPRITE_TILE_PX,
+      3 * SPRITE_TILE_PX,
+      SPRITE_TILE_PX,
+      SPRITE_TILE_PX,
+      0,
+      0,
+      SPRITE_TILE_PX,
+      SPRITE_TILE_PX
+    );
+    ctx.restore();
+  }
+  return canvas;
+}
+
+export interface TileAtlasManager {
+  uploadedSheet: HTMLImageElement | null;
+  flippedFoliageSheet: HTMLCanvasElement | null;
+  flippedVFoliageSheet: HTMLCanvasElement | null;
+  flippedHVFoliageSheet: HTMLCanvasElement | null;
+  seamlessCapSheet: HTMLCanvasElement | null;
+  seamlessCapFlippedSheet: HTMLCanvasElement | null;
+  uploadedSheetReady: boolean;
+  version: number;
+  proceduralStrips: Map<BlockId, HTMLCanvasElement>;
+  cactusSaguaroStrip: HTMLCanvasElement;
+  cactusBarrelStrip: HTMLCanvasElement;
+  cactusFruitCrown: HTMLCanvasElement;
+  berryBushStrip: HTMLCanvasElement;
+}
+
+let singletonAtlas: TileAtlasManager | null = null;
+let singletonAtlasReadyPromise: Promise<TileAtlasManager> | null = null;
+
+/**
+ * Initializes (or returns cached) 16x16 pixel-art tile atlas containing:
+ * 1. The uploaded 144x80 Dirt, Stone, Tree Trunk, Foliage & Root sprite sheet
+ * 2. Procedurally synthesized 128x16 (8-variant 16x16) pixel-art strips for all remaining ground, biome, ore, and structural tiles
+ */
+export function getTileAtlasManager(): TileAtlasManager {
+  if (singletonAtlas) return singletonAtlas;
+
+  const strips = new Map<BlockId, HTMLCanvasElement>();
+
+  // 1. Soil & Granular Family (Matching Row 0 Dirt Style Guide)
+  const dirtPalette: SoilStylePalette = {
+    base: hexToRgb('#8E5933'),
+    clodLight: hexToRgb('#A56C41'),
+    clodWarm: hexToRgb('#B87D4B'),
+    creviceDark: hexToRgb('#6E4020'),
+    creviceDeep: hexToRgb('#4D2A12'),
+    pebbleBody: hexToRgb('#557187'),
+    pebbleHighlight: hexToRgb('#8BA8BE'),
+    pebbleShadow: hexToRgb('#374A59'),
+    crustTop: hexToRgb('#C58B58'),
+    crustHighlight: hexToRgb('#D49E6A'),
+    crustShadow: hexToRgb('#4D2A12'),
+  };
+  strips.set(BlockId.DIRT, synthesizeSoilStyleStrip(dirtPalette, 101));
+
+  strips.set(
+    BlockId.GRASS,
+    synthesizeSoilStyleStrip(
+      {
+        ...dirtPalette,
+        crustTop: hexToRgb('#22C55E'),
+        crustHighlight: hexToRgb('#4ADE80'),
+        crustShadow: hexToRgb('#14532D'),
+      },
+      202
+    )
+  );
+
+  strips.set(
+    BlockId.SAND,
+    synthesizeSoilStyleStrip(
+      {
+        base: hexToRgb('#D99B26'),
+        clodLight: hexToRgb('#EAB308'),
+        clodWarm: hexToRgb('#FACC15'),
+        creviceDark: hexToRgb('#B47814'),
+        creviceDeep: hexToRgb('#854D0E'),
+        pebbleBody: hexToRgb('#A16207'),
+        pebbleHighlight: hexToRgb('#FEF08A'),
+        pebbleShadow: hexToRgb('#713F12'),
+        crustTop: hexToRgb('#FDE047'),
+        crustHighlight: hexToRgb('#FEF9C3'),
+        crustShadow: hexToRgb('#854D0E'),
+      },
+      303
+    )
+  );
+
+  strips.set(
+    BlockId.SNOW,
+    synthesizeSoilStyleStrip(
+      {
+        base: hexToRgb('#CBD5E1'),
+        clodLight: hexToRgb('#E2E8F0'),
+        clodWarm: hexToRgb('#F1F5F9'),
+        creviceDark: hexToRgb('#94A3B8'),
+        creviceDeep: hexToRgb('#64748B'),
+        pebbleBody: hexToRgb('#38BDF8'),
+        pebbleHighlight: hexToRgb('#E0F2FE'),
+        pebbleShadow: hexToRgb('#0284C7'),
+        crustTop: hexToRgb('#F8FAFC'),
+        crustHighlight: hexToRgb('#FFFFFF'),
+        crustShadow: hexToRgb('#64748B'),
+      },
+      404
+    )
+  );
+
+  strips.set(
+    BlockId.FUNGAL_SOIL,
+    synthesizeSoilStyleStrip(
+      {
+        base: hexToRgb('#26215E'),
+        clodLight: hexToRgb('#3730A3'),
+        clodWarm: hexToRgb('#4F46E5'),
+        creviceDark: hexToRgb('#1E1B4B'),
+        creviceDeep: hexToRgb('#0F0D29'),
+        pebbleBody: hexToRgb('#6366F1'),
+        pebbleHighlight: hexToRgb('#A5B4FC'),
+        pebbleShadow: hexToRgb('#312E81'),
+        crustTop: hexToRgb('#6366F1'),
+        crustHighlight: hexToRgb('#A5B4FC'),
+        crustShadow: hexToRgb('#1E1B4B'),
+      },
+      505
+    )
+  );
+
+  // 2. Fractured Rock, Crystalline & Ore Family (Matching Row 1 Stone Style Guide)
+  const stonePalette: RockStylePalette = {
+    base: hexToRgb('#6E7D8B'),
+    midDark: hexToRgb('#586673'),
+    fissureDeep: hexToRgb('#333C45'),
+    bevelLight: hexToRgb('#8A99A8'),
+    bevelBright: hexToRgb('#9BAAB8'),
+    speckBody: hexToRgb('#854A1E'),
+    speckHighlight: hexToRgb('#A6632D'),
+    speckShadow: hexToRgb('#4D280D'),
+    overhangBase: hexToRgb('#8E5933'),
+    overhangLight: hexToRgb('#A56C41'),
+    overhangShadow: hexToRgb('#4D2A12'),
+  };
+  strips.set(BlockId.STONE, synthesizeRockStyleStrip(stonePalette, 606));
+
+  strips.set(
+    BlockId.SANDSTONE,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#B45309'),
+        midDark: hexToRgb('#92400E'),
+        fissureDeep: hexToRgb('#5C2404'),
+        bevelLight: hexToRgb('#D97706'),
+        bevelBright: hexToRgb('#F59E0B'),
+        speckBody: hexToRgb('#78350F'),
+        speckHighlight: hexToRgb('#FDE047'),
+        speckShadow: hexToRgb('#451A03'),
+        overhangBase: hexToRgb('#D99B26'),
+        overhangLight: hexToRgb('#FACC15'),
+        overhangShadow: hexToRgb('#78350F'),
+      },
+      707
+    )
+  );
+
+  strips.set(
+    BlockId.PERMAFROST,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#0284C7'),
+        midDark: hexToRgb('#0369A1'),
+        fissureDeep: hexToRgb('#083344'),
+        bevelLight: hexToRgb('#38BDF8'),
+        bevelBright: hexToRgb('#BAE6FD'),
+        speckBody: hexToRgb('#7DD3FC'),
+        speckHighlight: hexToRgb('#F0F9FF'),
+        speckShadow: hexToRgb('#0C4A6E'),
+        overhangBase: hexToRgb('#CBD5E1'),
+        overhangLight: hexToRgb('#F8FAFC'),
+        overhangShadow: hexToRgb('#475569'),
+      },
+      808
+    )
+  );
+
+  strips.set(
+    BlockId.BASALT,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#27272A'),
+        midDark: hexToRgb('#18181B'),
+        fissureDeep: hexToRgb('#09090B'),
+        bevelLight: hexToRgb('#3F3F46'),
+        bevelBright: hexToRgb('#52525B'),
+        speckBody: hexToRgb('#9A3412'),
+        speckHighlight: hexToRgb('#EA580C'),
+        speckShadow: hexToRgb('#431407'),
+        overhangBase: hexToRgb('#3F3F46'),
+        overhangLight: hexToRgb('#52525B'),
+        overhangShadow: hexToRgb('#09090B'),
+      },
+      909
+    )
+  );
+
+  strips.set(
+    BlockId.OBSIDIAN,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#1E1035'),
+        midDark: hexToRgb('#120824'),
+        fissureDeep: hexToRgb('#06020C'),
+        bevelLight: hexToRgb('#581C87'),
+        bevelBright: hexToRgb('#9333EA'),
+        speckBody: hexToRgb('#7E22CE'),
+        speckHighlight: hexToRgb('#D8B4FE'),
+        speckShadow: hexToRgb('#3B0764'),
+        overhangBase: hexToRgb('#27272A'),
+        overhangLight: hexToRgb('#3F3F46'),
+        overhangShadow: hexToRgb('#09090B'),
+      },
+      1010
+    )
+  );
+
+  strips.set(
+    BlockId.BEDROCK,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#111827'),
+        midDark: hexToRgb('#0B0F19'),
+        fissureDeep: hexToRgb('#020617'),
+        bevelLight: hexToRgb('#374151'),
+        bevelBright: hexToRgb('#4B5563'),
+        speckBody: hexToRgb('#1F2937'),
+        speckHighlight: hexToRgb('#6B7280'),
+        speckShadow: hexToRgb('#030712'),
+        overhangBase: hexToRgb('#18181B'),
+        overhangLight: hexToRgb('#27272A'),
+        overhangShadow: hexToRgb('#020617'),
+      },
+      1111
+    )
+  );
+
+  // 3. Ore & Crystalline Veins embedded in Fractured Stone Matrices
+  strips.set(
+    BlockId.COPPER_ORE,
+    synthesizeRockStyleStrip(
+      {
+        ...stonePalette,
+        oreNugget: {
+          rim: hexToRgb('#9A3412'),
+          body: hexToRgb('#EA580C'),
+          gleam: hexToRgb('#FDBA74'),
+          clusterCount: 4,
+        },
+      },
+      1212
+    )
+  );
+
+  strips.set(
+    BlockId.IRON_ORE,
+    synthesizeRockStyleStrip(
+      {
+        ...stonePalette,
+        oreNugget: {
+          rim: hexToRgb('#475569'),
+          body: hexToRgb('#CBD5E1'),
+          gleam: hexToRgb('#F8FAFC'),
+          clusterCount: 4,
+        },
+      },
+      1313
+    )
+  );
+
+  strips.set(
+    BlockId.CRYO_ORE,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#075985'),
+        midDark: hexToRgb('#0C4A6E'),
+        fissureDeep: hexToRgb('#082F49'),
+        bevelLight: hexToRgb('#0284C7'),
+        bevelBright: hexToRgb('#38BDF8'),
+        speckBody: hexToRgb('#38BDF8'),
+        speckHighlight: hexToRgb('#E0F2FE'),
+        speckShadow: hexToRgb('#0369A1'),
+        overhangBase: hexToRgb('#CBD5E1'),
+        overhangLight: hexToRgb('#F8FAFC'),
+        overhangShadow: hexToRgb('#0C4A6E'),
+        oreNugget: {
+          rim: hexToRgb('#0284C7'),
+          body: hexToRgb('#38BDF8'),
+          gleam: hexToRgb('#F0F9FF'),
+          clusterCount: 4,
+        },
+      },
+      1414
+    )
+  );
+
+  strips.set(
+    BlockId.QUARTZ_CRYSTAL,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#581C87'),
+        midDark: hexToRgb('#3B0764'),
+        fissureDeep: hexToRgb('#1E0536'),
+        bevelLight: hexToRgb('#7E22CE'),
+        bevelBright: hexToRgb('#A855F7'),
+        speckBody: hexToRgb('#C084FC'),
+        speckHighlight: hexToRgb('#FAF5FF'),
+        speckShadow: hexToRgb('#4C1D95'),
+        overhangBase: hexToRgb('#6E7D8B'),
+        overhangLight: hexToRgb('#8A99A8'),
+        overhangShadow: hexToRgb('#333C45'),
+        oreNugget: {
+          rim: hexToRgb('#7E22CE'),
+          body: hexToRgb('#D8B4FE'),
+          gleam: hexToRgb('#FFFFFF'),
+          clusterCount: 5,
+        },
+      },
+      1515
+    )
+  );
+
+  strips.set(
+    BlockId.MYTHRIL_ORE,
+    synthesizeRockStyleStrip(
+      {
+        ...stonePalette,
+        oreNugget: {
+          rim: hexToRgb('#0F766E'),
+          body: hexToRgb('#2DD4BF'),
+          gleam: hexToRgb('#CCFBF1'),
+          clusterCount: 4,
+        },
+      },
+      1616
+    )
+  );
+
+  strips.set(
+    BlockId.SPORE_CAP,
+    synthesizeSoilStyleStrip(
+      {
+        base: hexToRgb('#065F46'),
+        clodLight: hexToRgb('#047857'),
+        clodWarm: hexToRgb('#10B981'),
+        creviceDark: hexToRgb('#064E3B'),
+        creviceDeep: hexToRgb('#022C22'),
+        pebbleBody: hexToRgb('#34D399'),
+        pebbleHighlight: hexToRgb('#A7F3D0'),
+        pebbleShadow: hexToRgb('#047857'),
+        crustTop: hexToRgb('#10B981'),
+        crustHighlight: hexToRgb('#6EE7B7'),
+        crustShadow: hexToRgb('#022C22'),
+      },
+      1717
+    )
+  );
+
+  strips.set(
+    BlockId.COBALT_ORE,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#1E293B'),
+        midDark: hexToRgb('#0F172A'),
+        fissureDeep: hexToRgb('#020617'),
+        bevelLight: hexToRgb('#334155'),
+        bevelBright: hexToRgb('#475569'),
+        speckBody: hexToRgb('#2563EB'),
+        speckHighlight: hexToRgb('#93C5FD'),
+        speckShadow: hexToRgb('#1E3A8A'),
+        overhangBase: hexToRgb('#26215E'),
+        overhangLight: hexToRgb('#4F46E5'),
+        overhangShadow: hexToRgb('#0F0D29'),
+        oreNugget: {
+          rim: hexToRgb('#1D4ED8'),
+          body: hexToRgb('#3B82F6'),
+          gleam: hexToRgb('#DBEAFE'),
+          clusterCount: 4,
+        },
+      },
+      1818
+    )
+  );
+
+  strips.set(
+    BlockId.INFERNAL_ORE,
+    synthesizeRockStyleStrip(
+      {
+        base: hexToRgb('#3B1212'),
+        midDark: hexToRgb('#280909'),
+        fissureDeep: hexToRgb('#140303'),
+        bevelLight: hexToRgb('#5C1C1C'),
+        bevelBright: hexToRgb('#7F1D1D'),
+        speckBody: hexToRgb('#EA580C'),
+        speckHighlight: hexToRgb('#FDE047'),
+        speckShadow: hexToRgb('#7C2D12'),
+        overhangBase: hexToRgb('#27272A'),
+        overhangLight: hexToRgb('#3F3F46'),
+        overhangShadow: hexToRgb('#09090B'),
+        oreNugget: {
+          rim: hexToRgb('#B91C1C'),
+          body: hexToRgb('#F97316'),
+          gleam: hexToRgb('#FEF08A'),
+          clusterCount: 5,
+        },
+      },
+      1919
+    )
+  );
+
+  // 4. Flora & Architectural Blocks
+  strips.set(BlockId.WOOD, synthesizeArchitecturalOrFloraStrip(BlockId.WOOD));
+  strips.set(BlockId.LEAVES, synthesizeArchitecturalOrFloraStrip(BlockId.LEAVES));
+  strips.set(BlockId.WOOD_PLANK, synthesizeArchitecturalOrFloraStrip(BlockId.WOOD_PLANK));
+  strips.set(BlockId.STONE_BRICK, synthesizeArchitecturalOrFloraStrip(BlockId.STONE_BRICK));
+  strips.set(BlockId.GLASS, synthesizeArchitecturalOrFloraStrip(BlockId.GLASS));
+
+  const cactusSaguaroStrip = synthesizeCactusSaguaroStrip();
+  const cactusBarrelStrip = synthesizeCactusBarrelStrip();
+  const cactusFruitCrown = synthesizeCactusFruitCrown();
+  const berryBushStrip = synthesizeBerryBushStrip();
+  strips.set(BlockId.CACTUS, cactusSaguaroStrip);
+  strips.set(BlockId.BERRY_BUSH, berryBushStrip);
+
+  const manager: TileAtlasManager = {
+    uploadedSheet: null,
+    flippedFoliageSheet: null,
+    flippedVFoliageSheet: null,
+    flippedHVFoliageSheet: null,
+    seamlessCapSheet: null,
+    seamlessCapFlippedSheet: null,
+    uploadedSheetReady: false,
+    version: 1,
+    proceduralStrips: strips,
+    cactusSaguaroStrip,
+    cactusBarrelStrip,
+    cactusFruitCrown,
+    berryBushStrip,
+  };
+
+  if (typeof Image !== 'undefined') {
+    singletonAtlasReadyPromise = new Promise<TileAtlasManager>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        manager.uploadedSheet = img;
+        manager.flippedFoliageSheet = buildTransformedFoliageRowCanvas(img, true, false, false);
+        manager.flippedVFoliageSheet = buildTransformedFoliageRowCanvas(img, false, true, true);
+        manager.flippedHVFoliageSheet = buildTransformedFoliageRowCanvas(img, true, true, true);
+        manager.seamlessCapSheet = buildTransformedFoliageRowCanvas(img, false, false, true);
+        manager.seamlessCapFlippedSheet = buildTransformedFoliageRowCanvas(img, true, false, true);
+        manager.uploadedSheetReady = true;
+        upgradeDerivedStripsFromUploadedSheet(img, manager.proceduralStrips);
+        manager.version++;
+        resolve(manager);
+      };
+      img.onerror = () => {
+        // Resolve cleanly with procedural strips so loading never deadlocks
+        resolve(manager);
+      };
+      img.src = UPLOADED_TILESET_URL;
+    });
+  } else {
+    singletonAtlasReadyPromise = Promise.resolve(manager);
+  }
+
+  singletonAtlas = manager;
+  return manager;
+}
+
+/**
+ * Awaits full loading and preprocessing of the 144x80 terrain & flora sprite sheet,
+ * its 5 directional foliage canvases, and derived turf/ore strips before chunk baking begins.
+ */
+export function ensureTileAtlasReady(): Promise<TileAtlasManager> {
+  const manager = getTileAtlasManager();
+  if (manager.uploadedSheetReady || !singletonAtlasReadyPromise) {
+    return Promise.resolve(manager);
+  }
+  return singletonAtlasReadyPromise;
+}
+
+const SOIL_FAMILY_BLOCKS = new Set<BlockId>([
+  BlockId.DIRT,
+  BlockId.GRASS,
+  BlockId.SAND,
+  BlockId.SNOW,
+  BlockId.FUNGAL_SOIL,
+  BlockId.SPORE_CAP,
+]);
+
+const ROCK_OVERHANG_BLOCKS = new Set<BlockId>([
+  BlockId.STONE,
+  BlockId.SANDSTONE,
+  BlockId.PERMAFROST,
+  BlockId.BASALT,
+  BlockId.OBSIDIAN,
+  BlockId.BEDROCK,
+  BlockId.COPPER_ORE,
+  BlockId.IRON_ORE,
+  BlockId.CRYO_ORE,
+  BlockId.QUARTZ_CRYSTAL,
+  BlockId.MYTHRIL_ORE,
+  BlockId.COBALT_ORE,
+  BlockId.INFERNAL_ORE,
+]);
+
+/**
+ * Selects which of the 8 columns (0..7) in a tile's 128x16 strip to render at (tx, ty):
+ * - Columns 0..5: Varied interior tiles selected deterministically by coordinate hash
+ * - Columns 6..7: Neighbor-aware top-crust (when soil/turf is exposed to open air/foliage above)
+ *                 or upper-layer overhang transition (when rock/ore sits directly beneath a soil-family block)
+ */
+export function selectTileVariantColumn(
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  blockId: BlockId
+): number {
+  const hash = pixelHash(tx, ty, world.seed);
+  const aboveBlockId =
+    ty > 0
+      ? (world.blocks[(ty - 1) * world.width + tx] as BlockId)
+      : BlockId.AIR;
+  const aboveMeta = BLOCK_REGISTRY[aboveBlockId];
+
+  if (SOIL_FAMILY_BLOCKS.has(blockId)) {
+    if (!aboveMeta?.solid) {
+      return 6 + (hash % 2);
+    }
+    return hash % 6;
+  }
+
+  if (ROCK_OVERHANG_BLOCKS.has(blockId)) {
+    if (SOIL_FAMILY_BLOCKS.has(aboveBlockId)) {
+      return 6 + (hash % 2);
+    }
+    return hash % 6;
+  }
+
+  return hash % VARIANT_COLS;
+}
+
+const NATURAL_CONNECTIVE_BLOCKS = new Set<BlockId>([
+  BlockId.GRASS,
+  BlockId.DIRT,
+  BlockId.SAND,
+  BlockId.SNOW,
+  BlockId.FUNGAL_SOIL,
+  BlockId.SPORE_CAP,
+  BlockId.STONE,
+  BlockId.SANDSTONE,
+  BlockId.PERMAFROST,
+  BlockId.BASALT,
+  BlockId.OBSIDIAN,
+  BlockId.BEDROCK,
+  BlockId.COPPER_ORE,
+  BlockId.IRON_ORE,
+  BlockId.CRYO_ORE,
+  BlockId.QUARTZ_CRYSTAL,
+  BlockId.MYTHRIL_ORE,
+  BlockId.COBALT_ORE,
+  BlockId.INFERNAL_ORE,
+]);
+
+function getBlockSpriteSource(
+  atlas: TileAtlasManager,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  blockId: BlockId
+): { sourceImage: CanvasImageSource; srcX: number; srcY: number } | null {
+  const hash = pixelHash(tx, ty, world.seed);
+
+  if (
+    atlas.uploadedSheetReady &&
+    atlas.uploadedSheet &&
+    blockId === BlockId.WOOD
+  ) {
+    const tileIdx = ty * world.width + tx;
+    const species = Math.min(2, (world.floraMeta?.[tileIdx] ?? 0) & 0x03);
+    const variant =
+      species === 0 ? (hash % 10 < 2 ? 2 : hash % 2) : hash % 3;
+    return {
+      sourceImage: atlas.uploadedSheet,
+      srcX: (species * 3 + variant) * SPRITE_TILE_PX,
+      srcY: 2 * SPRITE_TILE_PX,
+    };
+  }
+
+  const col = selectTileVariantColumn(world, tx, ty, blockId);
+  const srcX = col * SPRITE_TILE_PX;
+
+  if (
+    atlas.uploadedSheetReady &&
+    atlas.uploadedSheet &&
+    (blockId === BlockId.DIRT || blockId === BlockId.STONE)
+  ) {
+    return {
+      sourceImage: atlas.uploadedSheet,
+      srcX,
+      srcY: blockId === BlockId.STONE ? SPRITE_TILE_PX : 0,
+    };
+  }
+
+  const strip = atlas.proceduralStrips.get(blockId);
+  if (!strip) return null;
+  return { sourceImage: strip, srcX, srcY: 0 };
+}
+
+function isCanopyContinuityTile(
+  world: WorldBuffers,
+  tx: number,
+  ty: number
+): boolean {
+  if (tx < 0 || tx >= world.width || ty < 0 || ty >= world.height) return false;
+  const bId = world.blocks[ty * world.width + tx] as BlockId;
+  return bId === BlockId.LEAVES || bId === BlockId.WOOD;
+}
+
+function drawMaskedSpriteTile(
+  ctx: CanvasRenderingContext2D,
+  sourceImage: CanvasImageSource,
+  srcX: number,
+  srcY: number,
+  wx: number,
+  wy: number,
+  world: WorldBuffers,
+  tileIdx: number,
+  destroyedCount: number,
+  pxMin: number = 0,
+  pxMax: number = PIXELS_PER_BLOCK_SIDE,
+  pyMin: number = 0,
+  pyMax: number = PIXELS_PER_BLOCK_SIDE
+) {
+  const subPixelPx = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+  if (
+    destroyedCount === 0 &&
+    pxMin === 0 &&
+    pxMax === PIXELS_PER_BLOCK_SIDE &&
+    pyMin === 0 &&
+    pyMax === PIXELS_PER_BLOCK_SIDE
+  ) {
+    ctx.drawImage(
+      sourceImage,
+      srcX,
+      srcY,
+      SPRITE_TILE_PX,
+      SPRITE_TILE_PX,
+      wx,
+      wy,
+      TILE_SIZE,
+      TILE_SIZE
+    );
+    return;
+  }
+
+  const rowBase = tileIdx * PIXELS_PER_BLOCK_SIDE;
+  for (let py = pyMin; py < pyMax; py++) {
+    const rowBits = destroyedCount === 0 ? 0 : world.pixelRows[rowBase + py];
+    if ((rowBits & 0xff) === 0xff) continue;
+
+    const sy = wy + py * subPixelPx;
+    const spriteSubY = srcY + py * subPixelPx;
+
+    let runStart = -1;
+    for (let px = pxMin; px <= pxMax; px++) {
+      const isIntact = px < pxMax && (rowBits & (1 << px)) === 0;
+      if (isIntact && runStart === -1) {
+        runStart = px;
+      } else if (!isIntact && runStart !== -1) {
+        const runLen = px - runStart;
+        const sliceW = runLen * subPixelPx;
+        ctx.drawImage(
+          sourceImage,
+          srcX + runStart * subPixelPx,
+          spriteSubY,
+          sliceW,
+          subPixelPx,
+          wx + runStart * subPixelPx,
+          sy,
+          sliceW,
+          subPixelPx
+        );
+        runStart = -1;
+      }
+    }
+  }
+}
+
+// Reusable 16x16 offscreen scratch canvas for zero-allocation organic canopy edge sculpting
+let foliageScratchCanvas: HTMLCanvasElement | null = null;
+let foliageScratchCtx: CanvasRenderingContext2D | null = null;
+
+function getFoliageScratch(): {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+} | null {
+  if (typeof document === 'undefined') return null;
+  if (!foliageScratchCanvas) {
+    foliageScratchCanvas = document.createElement('canvas');
+    foliageScratchCanvas.width = TILE_SIZE;
+    foliageScratchCanvas.height = TILE_SIZE;
+    foliageScratchCtx = foliageScratchCanvas.getContext('2d');
+  }
+  if (!foliageScratchCanvas || !foliageScratchCtx) return null;
+  return { canvas: foliageScratchCanvas, ctx: foliageScratchCtx };
+}
+
+/**
+ * Sculpts exposed outer corners and flat canopy runs on the 16x16 scratch canvas so tree crowns,
+ * bough tips, and bushes never display hard 90-degree square block silhouettes.
+ */
+function sculptOrganicLeafSilhouette(
+  sCtx: CanvasRenderingContext2D,
+  tx: number,
+  ty: number,
+  seed: number,
+  species: number,
+  hasLeft: boolean,
+  hasRight: boolean,
+  hasTop: boolean,
+  hasBottom: boolean,
+  hasTopLeft: boolean,
+  hasTopRight: boolean,
+  hasBottomLeft: boolean,
+  hasBottomRight: boolean
+) {
+  const h = pixelHash(tx, ty, seed + 2293);
+
+  const carveCorner = (
+    cornerX: 0 | 1,
+    cornerY: 0 | 1,
+    depth: number
+  ) => {
+    for (let dy = 0; dy < depth; dy++) {
+      const span = depth - dy;
+      const py = cornerY === 0 ? dy : TILE_SIZE - 1 - dy;
+      const px = cornerX === 0 ? 0 : TILE_SIZE - span;
+      sCtx.clearRect(px, py, span, 1);
+    }
+  };
+
+  // 1. Round off exposed outer 90-degree corners aggressively (species-tuned softness)
+  const topCornerDepth = species === 2 ? 4 : species === 1 ? 5 : 4;
+  const botCornerDepth = species === 2 ? 2 : 4;
+
+  if (!hasTop && !hasLeft) carveCorner(0, 0, topCornerDepth + (h & 1));
+  if (!hasTop && !hasRight) carveCorner(1, 0, topCornerDepth + ((h >>> 1) & 1));
+  if (!hasBottom && !hasLeft) carveCorner(0, 1, botCornerDepth + ((h >>> 2) & 1));
+  if (!hasBottom && !hasRight) carveCorner(1, 1, botCornerDepth + ((h >>> 3) & 1));
+
+  // Soften stepped shoulder corners where an exposed edge meets an open diagonal
+  if (!hasTop && hasLeft && !hasTopLeft) carveCorner(0, 0, 2);
+  if (!hasTop && hasRight && !hasTopRight) carveCorner(1, 0, 2);
+  if (!hasBottom && hasLeft && !hasBottomLeft) carveCorner(0, 1, 2);
+  if (!hasBottom && hasRight && !hasBottomRight) carveCorner(1, 1, 2);
+
+  // 2. Ruffle exposed flat edges with organic 1-2px pixel-art notches so long crowns never look straight
+  if (!hasTop) {
+    for (let px = 0; px < TILE_SIZE; px += 2) {
+      const n = pixelHash(tx * 8 + (px >> 1), ty, seed + 511) % 10;
+      if (n < 3) sCtx.clearRect(px, 0, 2, 1);
+      if (n === 0) sCtx.clearRect(px, 1, 1, 1);
+    }
+  }
+  if (!hasBottom) {
+    for (let px = 0; px < TILE_SIZE; px += 2) {
+      const n = pixelHash(tx * 8 + (px >> 1), ty, seed + 617) % 10;
+      if (n < 4) sCtx.clearRect(px, TILE_SIZE - 1, 2, 1);
+      if (n < 2) sCtx.clearRect(px + (n & 1), TILE_SIZE - 2, 1, 1);
+    }
+  }
+  if (!hasLeft) {
+    for (let py = 0; py < TILE_SIZE; py += 2) {
+      const n = pixelHash(tx, ty * 8 + (py >> 1), seed + 727) % 10;
+      if (n < 4) sCtx.clearRect(0, py, 1, 2);
+      if (n === 0) sCtx.clearRect(1, py, 1, 1);
+    }
+  }
+  if (!hasRight) {
+    for (let py = 0; py < TILE_SIZE; py += 2) {
+      const n = pixelHash(tx, ty * 8 + (py >> 1), seed + 839) % 10;
+      if (n < 4) sCtx.clearRect(TILE_SIZE - 1, py, 1, 2);
+      if (n === 0) sCtx.clearRect(TILE_SIZE - 2, py, 1, 1);
+    }
+  }
+
+  // 3. Subtle sunlit canopy highlight on upper exposed crowns & soft underside depth shadow
+  if (!hasTop) {
+    sCtx.save();
+    sCtx.globalCompositeOperation = 'source-atop';
+    sCtx.fillStyle =
+      species === 1
+        ? 'rgba(254, 240, 138, 0.22)'
+        : species === 2
+        ? 'rgba(186, 230, 253, 0.16)'
+        : 'rgba(134, 239, 172, 0.18)';
+    sCtx.fillRect(0, 0, TILE_SIZE, 3);
+    sCtx.restore();
+  }
+  if (!hasBottom) {
+    sCtx.save();
+    sCtx.globalCompositeOperation = 'source-atop';
+    sCtx.fillStyle = 'rgba(10, 20, 14, 0.22)';
+    sCtx.fillRect(0, TILE_SIZE - 3, TILE_SIZE, 3);
+    sCtx.restore();
+  }
+}
+
+function drawLeavesTileFromTileset(
+  ctx: CanvasRenderingContext2D,
+  atlas: TileAtlasManager,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number,
+  tileIdx: number,
+  destroyedCount: number
+): boolean {
+  if (
+    !atlas.uploadedSheetReady ||
+    !atlas.uploadedSheet ||
+    !atlas.flippedFoliageSheet ||
+    !atlas.flippedVFoliageSheet ||
+    !atlas.flippedHVFoliageSheet ||
+    !atlas.seamlessCapSheet ||
+    !atlas.seamlessCapFlippedSheet
+  ) {
+    return false;
+  }
+
+  const species = Math.min(2, (world.floraMeta?.[tileIdx] ?? 0) & 0x03);
+  const baseCol = species * 3;
+  const rowY = 3 * SPRITE_TILE_PX;
+
+  const hasLeft = isCanopyContinuityTile(world, tx - 1, ty);
+  const hasRight = isCanopyContinuityTile(world, tx + 1, ty);
+  const hasTop = isCanopyContinuityTile(world, tx, ty - 1);
+  const hasBottom = isCanopyContinuityTile(world, tx, ty + 1);
+
+  const sideSrcX = (baseCol + 1) * SPRITE_TILE_PX;
+  const capSrcX = (baseCol + 2) * SPRITE_TILE_PX;
+  const interiorSrcX = baseCol * SPRITE_TILE_PX;
+  const parityFlip = ((tx + ty) & 1) === 1;
+
+  // Fully surrounded interior canopy tile — draw directly with zero scratch overhead
+  if (hasLeft && hasRight && hasTop && hasBottom) {
+    drawMaskedSpriteTile(
+      ctx,
+      atlas.uploadedSheet,
+      interiorSrcX,
+      rowY,
+      wx,
+      wy,
+      world,
+      tileIdx,
+      destroyedCount
+    );
+    return true;
+  }
+
+  // Outer / silhouette canopy tile — compose onto reusable 16x16 scratch canvas & sculpt organic edges
+  const scratch = getFoliageScratch();
+  const targetCtx = scratch ? scratch.ctx : ctx;
+  const drawX = scratch ? 0 : wx;
+  const drawY = scratch ? 0 : wy;
+
+  if (scratch) {
+    scratch.ctx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+    scratch.ctx.imageSmoothingEnabled = false;
+  }
+
+  // 1. Isolated 1-tile width (spire tip, narrow crown, 1x1 bush, or vertical stem)
+  if (!hasLeft && !hasRight) {
+    if (hasTop && !hasBottom) {
+      drawMaskedSpriteTile(targetCtx, atlas.uploadedSheet, capSrcX, rowY, drawX, drawY, world, tileIdx, destroyedCount, 0, 4);
+      drawMaskedSpriteTile(targetCtx, atlas.flippedFoliageSheet, capSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 4, 8);
+    } else {
+      drawMaskedSpriteTile(targetCtx, atlas.uploadedSheet, sideSrcX, rowY, drawX, drawY, world, tileIdx, destroyedCount, 0, 4);
+      drawMaskedSpriteTile(targetCtx, atlas.flippedFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 4, 8);
+    }
+  } else if (!hasTop && !hasBottom) {
+    // 2. 1-tile-tall horizontal bough/shrub (open on both top and bottom)
+    if (!hasLeft && hasRight) {
+      drawMaskedSpriteTile(targetCtx, atlas.uploadedSheet, sideSrcX, rowY, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 0, 4);
+      drawMaskedSpriteTile(targetCtx, atlas.flippedVFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 4, 8);
+    } else if (hasLeft && !hasRight) {
+      drawMaskedSpriteTile(targetCtx, atlas.flippedFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 0, 4);
+      drawMaskedSpriteTile(targetCtx, atlas.flippedHVFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 4, 8);
+    } else {
+      drawMaskedSpriteTile(targetCtx, atlas.flippedVFoliageSheet, capSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 0, 4);
+      drawMaskedSpriteTile(targetCtx, atlas.seamlessCapSheet, capSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 4, 8);
+    }
+  } else if (!hasLeft && hasRight) {
+    // 3. Exposed Left Canopy Edge
+    if (!hasTop) {
+      drawMaskedSpriteTile(targetCtx, atlas.uploadedSheet, sideSrcX, rowY, drawX, drawY, world, tileIdx, destroyedCount);
+    } else if (!hasBottom) {
+      if (species === 2) {
+        drawMaskedSpriteTile(targetCtx, atlas.uploadedSheet, capSrcX, rowY, drawX, drawY, world, tileIdx, destroyedCount);
+      } else {
+        drawMaskedSpriteTile(targetCtx, atlas.flippedVFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount);
+      }
+    } else {
+      drawMaskedSpriteTile(targetCtx, atlas.flippedVFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 0, 4);
+      drawMaskedSpriteTile(targetCtx, atlas.uploadedSheet, sideSrcX, rowY, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 4, 8);
+    }
+  } else if (hasLeft && !hasRight) {
+    // 4. Exposed Right Canopy Edge (horizontally flipped)
+    if (!hasTop) {
+      drawMaskedSpriteTile(targetCtx, atlas.flippedFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount);
+    } else if (!hasBottom) {
+      if (species === 2) {
+        drawMaskedSpriteTile(targetCtx, atlas.flippedFoliageSheet, capSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount);
+      } else {
+        drawMaskedSpriteTile(targetCtx, atlas.flippedHVFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount);
+      }
+    } else {
+      drawMaskedSpriteTile(targetCtx, atlas.flippedHVFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 0, 4);
+      drawMaskedSpriteTile(targetCtx, atlas.flippedFoliageSheet, sideSrcX, 0, drawX, drawY, world, tileIdx, destroyedCount, 0, 8, 4, 8);
+    }
+  } else if (!hasTop) {
+    // 5. Exposed Top Canopy Crown
+    drawMaskedSpriteTile(
+      targetCtx,
+      parityFlip ? atlas.flippedHVFoliageSheet : atlas.flippedVFoliageSheet,
+      capSrcX,
+      0,
+      drawX,
+      drawY,
+      world,
+      tileIdx,
+      destroyedCount
+    );
+  } else {
+    // 6. Exposed Bottom Canopy Overhang
+    drawMaskedSpriteTile(
+      targetCtx,
+      parityFlip ? atlas.seamlessCapFlippedSheet : atlas.seamlessCapSheet,
+      capSrcX,
+      0,
+      drawX,
+      drawY,
+      world,
+      tileIdx,
+      destroyedCount
+    );
+  }
+
+  if (scratch) {
+    const hasTopLeft = isCanopyContinuityTile(world, tx - 1, ty - 1);
+    const hasTopRight = isCanopyContinuityTile(world, tx + 1, ty - 1);
+    const hasBottomLeft = isCanopyContinuityTile(world, tx - 1, ty + 1);
+    const hasBottomRight = isCanopyContinuityTile(world, tx + 1, ty + 1);
+
+    sculptOrganicLeafSilhouette(
+      scratch.ctx,
+      tx,
+      ty,
+      world.seed,
+      species,
+      hasLeft,
+      hasRight,
+      hasTop,
+      hasBottom,
+      hasTopLeft,
+      hasTopRight,
+      hasBottomLeft,
+      hasBottomRight
+    );
+
+    ctx.drawImage(scratch.canvas, wx, wy);
+  }
+
+  return true;
+}
+
+function isTileSubPixelIntact(
+  world: WorldBuffers,
+  tileIdx: number,
+  px: number,
+  py: number
+): boolean {
+  if (world.destroyedPixelCounts[tileIdx] === 0) return true;
+  return (world.pixelRows[tileIdx * PIXELS_PER_BLOCK_SIDE + py] & (1 << px)) === 0;
+}
+
+/**
+ * Procedural Connective Tiling for dissimilar Natural Terrain & Ore blocks:
+ * - Skips crafted/architectural blocks (Wood Planks, Stone Bricks, Glass, Platforms, Stations) & flora
+ *   so constructed structures keep crisp seams.
+ * - Between any two dissimilar adjacent natural blocks, samples a deterministic interlocking
+ *   edge tooth pattern (1–2 sub-pixels deep = 2–4px) from the neighbor's actual 16x16 sprite art,
+ *   plus a 1px micro-crevice shadow, respecting 8x8 carved slope pixel masks so transitions never float in air.
+ */
+function drawConnectiveTerrainTransitions(
+  ctx: CanvasRenderingContext2D,
+  atlas: TileAtlasManager,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number,
+  blockId: BlockId,
+  tileIdx: number,
+  destroyedCount: number
+) {
+  if (!NATURAL_CONNECTIVE_BLOCKS.has(blockId)) return;
+
+  const { width, height, blocks, seed } = world;
+  const subPixelPx = TILE_SIZE / PIXELS_PER_BLOCK_SIDE; // 2px
+  const rowBase = tileIdx * PIXELS_PER_BLOCK_SIDE;
+
+  const isIntact = (px: number, py: number): boolean =>
+    destroyedCount === 0 || (world.pixelRows[rowBase + py] & (1 << px)) === 0;
+
+  // 1. WEST NEIGHBOR (tx - 1, ty) -> Vertical seam at (minX = tx - 1, ty)
+  if (tx > 0) {
+    const nIdx = tileIdx - 1;
+    const nId = blocks[nIdx] as BlockId;
+    if (nId !== blockId && NATURAL_CONNECTIVE_BLOCKS.has(nId)) {
+      const nSprite = getBlockSpriteSource(atlas, world, tx - 1, ty, nId);
+      if (nSprite) {
+        const seamSeed = seed + 307;
+        for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+          if (!isTileSubPixelIntact(world, nIdx, 7, py)) continue;
+          const v = pixelHash(tx - 1, ty * 8 + py, seamSeed) % 100;
+          // Complementary parity: West encroaches into East when v < 46 (leaving East teeth when v >= 46)
+          const depth = v < 16 ? 2 : v < 46 ? 1 : 0;
+          for (let d = 0; d < depth; d++) {
+            if (!isIntact(d, py)) break;
+            const sy = wy + py * subPixelPx;
+            const dx = wx + d * subPixelPx;
+            const srcSubX = nSprite.srcX + (7 - d) * subPixelPx;
+            ctx.drawImage(
+              nSprite.sourceImage,
+              srcSubX,
+              nSprite.srcY + py * subPixelPx,
+              subPixelPx,
+              subPixelPx,
+              dx,
+              sy,
+              subPixelPx,
+              subPixelPx
+            );
+            if (d === depth - 1) {
+              ctx.fillStyle = 'rgba(10, 14, 22, 0.22)';
+              ctx.fillRect(dx + subPixelPx - 1, sy, 1, subPixelPx);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. EAST NEIGHBOR (tx + 1, ty) -> Vertical seam at (minX = tx, ty)
+  if (tx < width - 1) {
+    const nIdx = tileIdx + 1;
+    const nId = blocks[nIdx] as BlockId;
+    if (nId !== blockId && NATURAL_CONNECTIVE_BLOCKS.has(nId)) {
+      const nSprite = getBlockSpriteSource(atlas, world, tx + 1, ty, nId);
+      if (nSprite) {
+        const seamSeed = seed + 307;
+        for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+          if (!isTileSubPixelIntact(world, nIdx, 0, py)) continue;
+          const v = pixelHash(tx, ty * 8 + py, seamSeed) % 100;
+          // Complementary parity: East encroaches into West when v >= 54
+          const depth = v >= 84 ? 2 : v >= 54 ? 1 : 0;
+          for (let d = 0; d < depth; d++) {
+            const px = 7 - d;
+            if (!isIntact(px, py)) break;
+            const sy = wy + py * subPixelPx;
+            const dx = wx + px * subPixelPx;
+            const srcSubX = nSprite.srcX + d * subPixelPx;
+            ctx.drawImage(
+              nSprite.sourceImage,
+              srcSubX,
+              nSprite.srcY + py * subPixelPx,
+              subPixelPx,
+              subPixelPx,
+              dx,
+              sy,
+              subPixelPx,
+              subPixelPx
+            );
+            if (d === depth - 1) {
+              ctx.fillStyle = 'rgba(10, 14, 22, 0.22)';
+              ctx.fillRect(dx, sy, 1, subPixelPx);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. NORTH NEIGHBOR (tx, ty - 1) -> Horizontal seam at (tx, minY = ty - 1)
+  if (ty > 0) {
+    const nIdx = tileIdx - width;
+    const nId = blocks[nIdx] as BlockId;
+    if (nId !== blockId && NATURAL_CONNECTIVE_BLOCKS.has(nId)) {
+      const nSprite = getBlockSpriteSource(atlas, world, tx, ty - 1, nId);
+      if (nSprite) {
+        const seamSeed = seed + 619;
+        for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+          if (!isTileSubPixelIntact(world, nIdx, px, 7)) continue;
+          const v = pixelHash(tx * 8 + px, ty - 1, seamSeed) % 100;
+          // Soil over rock gets a slightly richer root/soil overhang (v < 58); rock-to-rock uses 48%
+          const isSoilOverRock = SOIL_FAMILY_BLOCKS.has(nId) && ROCK_OVERHANG_BLOCKS.has(blockId);
+          const threshold = isSoilOverRock ? 58 : 48;
+          const depth = v < 18 ? 2 : v < threshold ? 1 : 0;
+          for (let d = 0; d < depth; d++) {
+            if (!isIntact(px, d)) break;
+            const dx = wx + px * subPixelPx;
+            const dy = wy + d * subPixelPx;
+            const srcSubY = nSprite.srcY + (7 - d) * subPixelPx;
+            ctx.drawImage(
+              nSprite.sourceImage,
+              nSprite.srcX + px * subPixelPx,
+              srcSubY,
+              subPixelPx,
+              subPixelPx,
+              dx,
+              dy,
+              subPixelPx,
+              subPixelPx
+            );
+            if (d === depth - 1) {
+              ctx.fillStyle = 'rgba(10, 14, 22, 0.26)';
+              ctx.fillRect(dx, dy + subPixelPx - 1, subPixelPx, 1);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. SOUTH NEIGHBOR (tx, ty + 1) -> Horizontal seam at (tx, minY = ty)
+  if (ty < height - 1) {
+    const nIdx = tileIdx + width;
+    const nId = blocks[nIdx] as BlockId;
+    if (nId !== blockId && NATURAL_CONNECTIVE_BLOCKS.has(nId)) {
+      const nSprite = getBlockSpriteSource(atlas, world, tx, ty + 1, nId);
+      if (nSprite) {
+        const seamSeed = seed + 619;
+        const isSoilOverRock = SOIL_FAMILY_BLOCKS.has(blockId) && ROCK_OVERHANG_BLOCKS.has(nId);
+        const startThreshold = isSoilOverRock ? 66 : 54;
+        for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+          if (!isTileSubPixelIntact(world, nIdx, px, 0)) continue;
+          const v = pixelHash(tx * 8 + px, ty, seamSeed) % 100;
+          const depth = v >= 86 ? 2 : v >= startThreshold ? 1 : 0;
+          for (let d = 0; d < depth; d++) {
+            const py = 7 - d;
+            if (!isIntact(px, py)) break;
+            const dx = wx + px * subPixelPx;
+            const dy = wy + py * subPixelPx;
+            const srcSubY = nSprite.srcY + d * subPixelPx;
+            ctx.drawImage(
+              nSprite.sourceImage,
+              nSprite.srcX + px * subPixelPx,
+              srcSubY,
+              subPixelPx,
+              subPixelPx,
+              dx,
+              dy,
+              subPixelPx,
+              subPixelPx
+            );
+            if (d === depth - 1) {
+              ctx.fillStyle = 'rgba(10, 14, 22, 0.20)';
+              ctx.fillRect(dx, dy, subPixelPx, 1);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Adds a crisp 1px top highlight and bottom shadow along exposed slope contours carved into `pixelRows`
+ * so pre-carved hills, cliffs, cavern overhangs, and angled tree trunk bends read with crisp pixel-art depth.
+ */
+function drawCarvedSlopeEdgeContours(
+  ctx: CanvasRenderingContext2D,
+  world: WorldBuffers,
+  wx: number,
+  wy: number,
+  blockId: BlockId,
+  tileIdx: number
+) {
+  const rowBase = tileIdx * PIXELS_PER_BLOCK_SIDE;
+  const subPixelPx = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+  const isWood = blockId === BlockId.WOOD;
+  const woodSpecies = isWood ? Math.min(2, (world.floraMeta?.[tileIdx] ?? 0) & 0x03) : 0;
+
+  const topHighlight = isWood
+    ? woodSpecies === 1
+      ? 'rgba(248, 250, 252, 0.52)'
+      : woodSpecies === 2
+      ? 'rgba(148, 102, 68, 0.36)'
+      : 'rgba(180, 125, 78, 0.40)'
+    : blockId === BlockId.GRASS
+    ? 'rgba(74, 222, 128, 0.55)'
+    : blockId === BlockId.SNOW
+    ? 'rgba(255, 255, 255, 0.55)'
+    : 'rgba(255, 255, 255, 0.16)';
+
+  const bottomOutline = isWood
+    ? woodSpecies === 1
+      ? 'rgba(71, 85, 105, 0.72)'
+      : woodSpecies === 2
+      ? 'rgba(34, 21, 14, 0.82)'
+      : 'rgba(42, 23, 12, 0.80)'
+    : 'rgba(8, 11, 18, 0.35)';
+
+  const leftEdgeTone = isWood ? bottomOutline : 'rgba(255, 255, 255, 0.12)';
+  const rightEdgeTone = isWood ? bottomOutline : 'rgba(8, 11, 18, 0.28)';
+
+  for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+    const rowBits = world.pixelRows[rowBase + py];
+    if ((rowBits & 0xff) === 0xff) continue;
+    const prevRowBits = py > 0 ? world.pixelRows[rowBase + py - 1] : 0;
+    const nextRowBits = py < 7 ? world.pixelRows[rowBase + py + 1] : 0;
+    const sy = wy + py * subPixelPx;
+
+    for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+      if ((rowBits & (1 << px)) !== 0) continue; // Only intact sub-pixels
+      const dx = wx + px * subPixelPx;
+
+      // Upper edge exposed to carved air inside this tile
+      if (py > 0 && (prevRowBits & (1 << px)) !== 0) {
+        ctx.fillStyle = isWood ? bottomOutline : topHighlight;
+        ctx.fillRect(dx, sy, subPixelPx, 1);
+        if (isWood && subPixelPx >= 2) {
+          ctx.fillStyle = topHighlight;
+          ctx.fillRect(dx, sy + 1, subPixelPx, 1);
+        }
+      }
+      // Underside exposed to carved air inside this tile
+      if (py < 7 && (nextRowBits & (1 << px)) !== 0) {
+        ctx.fillStyle = bottomOutline;
+        ctx.fillRect(dx, sy + subPixelPx - 1, subPixelPx, 1);
+      }
+      // Left cliff/bark edge exposed to carved air
+      if (px > 0 && (rowBits & (1 << (px - 1))) !== 0) {
+        ctx.fillStyle = leftEdgeTone;
+        ctx.fillRect(dx, sy, 1, subPixelPx);
+      }
+      // Right cliff/bark edge exposed to carved air
+      if (px < 7 && (rowBits & (1 << (px + 1))) !== 0) {
+        ctx.fillStyle = rightEdgeTone;
+        ctx.fillRect(dx + subPixelPx - 1, sy, 1, subPixelPx);
+      }
+    }
+  }
+}
+
+/**
+ * Replaces the 1-subpixel outer dark bark edge along an internal horizontal wood seam
+ * with interior bark from the same species sprite so angled trunk bends and wide boughs
+ * read as one seamless piece of continuous timber.
+ */
+function blendInternalWoodTrunkSeams(
+  ctx: CanvasRenderingContext2D,
+  sourceImage: CanvasImageSource,
+  srcX: number,
+  srcY: number,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number,
+  tileIdx: number,
+  destroyedCount: number
+) {
+  const subPixelPx = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+  const rowBase = tileIdx * PIXELS_PER_BLOCK_SIDE;
+
+  const leftIdx = tx > 0 ? tileIdx - 1 : -1;
+  const rightIdx = tx < world.width - 1 ? tileIdx + 1 : -1;
+  const hasLeftWood = leftIdx >= 0 && (world.blocks[leftIdx] as BlockId) === BlockId.WOOD;
+  const hasRightWood = rightIdx >= 0 && (world.blocks[rightIdx] as BlockId) === BlockId.WOOD;
+  if (!hasLeftWood && !hasRightWood) return;
+
+  const leftRowBase = hasLeftWood ? leftIdx * PIXELS_PER_BLOCK_SIDE : 0;
+  const rightRowBase = hasRightWood ? rightIdx * PIXELS_PER_BLOCK_SIDE : 0;
+  const leftDestroyed = hasLeftWood ? world.destroyedPixelCounts[leftIdx] : 0;
+  const rightDestroyed = hasRightWood ? world.destroyedPixelCounts[rightIdx] : 0;
+
+  for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+    const rowBits = destroyedCount === 0 ? 0 : world.pixelRows[rowBase + py];
+    const sy = wy + py * subPixelPx;
+    const spriteSubY = srcY + py * subPixelPx;
+
+    if (hasLeftWood && (rowBits & 1) === 0) {
+      const leftBits = leftDestroyed === 0 ? 0 : world.pixelRows[leftRowBase + py];
+      if ((leftBits & (1 << 7)) === 0) {
+        ctx.drawImage(
+          sourceImage,
+          srcX + subPixelPx,
+          spriteSubY,
+          subPixelPx,
+          subPixelPx,
+          wx,
+          sy,
+          subPixelPx,
+          subPixelPx
+        );
+      }
+    }
+
+    if (hasRightWood && (rowBits & (1 << 7)) === 0) {
+      const rightBits = rightDestroyed === 0 ? 0 : world.pixelRows[rightRowBase + py];
+      if ((rightBits & 1) === 0) {
+        ctx.drawImage(
+          sourceImage,
+          srcX + 6 * subPixelPx,
+          spriteSubY,
+          subPixelPx,
+          subPixelPx,
+          wx + 7 * subPixelPx,
+          sy,
+          subPixelPx,
+          subPixelPx
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Renders either an intact 16x16 block or a partially carved 8x8 (2x2px per sub-pixel) block
+ * directly from the uploaded Dirt/Stone sprite sheet or the style-matched procedural 16x16 tile atlas,
+ * layered with procedural connective tiling against adjacent dissimilar natural blocks.
+ */
+export function drawBlockTileFromSpriteAtlas(
+  ctx: CanvasRenderingContext2D,
+  atlas: TileAtlasManager,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number,
+  blockId: BlockId,
+  destroyedCount: number,
+  tileIdx: number
+): boolean {
+  if (blockId === BlockId.LEAVES) {
+    if (
+      drawLeavesTileFromTileset(
+        ctx,
+        atlas,
+        world,
+        tx,
+        ty,
+        wx,
+        wy,
+        tileIdx,
+        destroyedCount
+      )
+    ) {
+      return true;
+    }
+  }
+
+  if (blockId === BlockId.CACTUS) {
+    const fMeta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+    const variant = fMeta & 0x03;
+    const isFruiting = (fMeta & 0x04) !== 0;
+
+    if (variant === 1) {
+      drawMaskedSpriteTile(
+        ctx,
+        atlas.cactusBarrelStrip,
+        (isFruiting ? 1 : 0) * SPRITE_TILE_PX,
+        0,
+        wx,
+        wy,
+        world,
+        tileIdx,
+        destroyedCount
+      );
+      return true;
+    }
+
+    const isSaguaroAt = (cx: number, cy: number): boolean => {
+      if (cx < 0 || cx >= world.width || cy < 0 || cy >= world.height) return false;
+      const nIdx = cy * world.width + cx;
+      if ((world.blocks[nIdx] as BlockId) !== BlockId.CACTUS) return false;
+      return ((world.floraMeta?.[nIdx] ?? 0) & 0x03) === 0;
+    };
+
+    const hasUp = isSaguaroAt(tx, ty - 1);
+    const hasRight = isSaguaroAt(tx + 1, ty);
+    const hasDown = isSaguaroAt(tx, ty + 1);
+    const hasLeft = isSaguaroAt(tx - 1, ty);
+    const mask =
+      (hasUp ? 1 : 0) |
+      (hasRight ? 2 : 0) |
+      (hasDown ? 4 : 0) |
+      (hasLeft ? 8 : 0);
+
+    drawMaskedSpriteTile(
+      ctx,
+      atlas.cactusSaguaroStrip,
+      mask * SPRITE_TILE_PX,
+      0,
+      wx,
+      wy,
+      world,
+      tileIdx,
+      destroyedCount
+    );
+
+    if (!hasUp && isFruiting) {
+      drawMaskedSpriteTile(
+        ctx,
+        atlas.cactusFruitCrown,
+        0,
+        0,
+        wx,
+        wy,
+        world,
+        tileIdx,
+        destroyedCount
+      );
+    }
+    return true;
+  }
+
+  if (blockId === BlockId.BERRY_BUSH) {
+    const fMeta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+    const { isMultiTile, bushWidth, dx, dy, isRipe } = unpackBushTileMeta(fMeta);
+    let srcX = 0;
+    let srcY = 0;
+
+    if (isMultiTile) {
+      if (bushWidth === 3) {
+        const clampedDx = Math.min(2, Math.max(0, dx));
+        srcX = (isRipe ? 112 : 64) + clampedDx * SPRITE_TILE_PX;
+      } else {
+        const clampedDx = Math.min(1, Math.max(0, dx));
+        srcX = (isRipe ? 32 : 0) + clampedDx * SPRITE_TILE_PX;
+      }
+      srcY = (dy === 1 ? 0 : 1) * SPRITE_TILE_PX;
+    } else {
+      const variant = dx % 3;
+      const col = (isRipe ? 3 : 0) + variant;
+      srcX = 160 + col * SPRITE_TILE_PX;
+      srcY = 0;
+    }
+
+    drawMaskedSpriteTile(
+      ctx,
+      atlas.berryBushStrip,
+      srcX,
+      srcY,
+      wx,
+      wy,
+      world,
+      tileIdx,
+      destroyedCount
+    );
+    return true;
+  }
+
+  const sprite = getBlockSpriteSource(atlas, world, tx, ty, blockId);
+  if (!sprite) return false;
+
+  const { sourceImage, srcX, srcY } = sprite;
+  drawMaskedSpriteTile(
+    ctx,
+    sourceImage,
+    srcX,
+    srcY,
+    wx,
+    wy,
+    world,
+    tileIdx,
+    destroyedCount
+  );
+
+  // Seamlessly join internal bark edges across angled trunk elbows, wide trunks & forked boughs
+  if (blockId === BlockId.WOOD) {
+    blendInternalWoodTrunkSeams(
+      ctx,
+      sourceImage,
+      srcX,
+      srcY,
+      world,
+      tx,
+      ty,
+      wx,
+      wy,
+      tileIdx,
+      destroyedCount
+    );
+  }
+
+  // Layer interlocking pixel-dithered connective borders against dissimilar natural neighbors
+  drawConnectiveTerrainTransitions(
+    ctx,
+    atlas,
+    world,
+    tx,
+    ty,
+    wx,
+    wy,
+    blockId,
+    tileIdx,
+    destroyedCount
+  );
+
+  // Add subtle pixel-art contour bevels along carved slope/cliff edges & angled tree trunk bends
+  if (destroyedCount > 0 && blockId !== BlockId.LEAVES) {
+    drawCarvedSlopeEdgeContours(ctx, world, wx, wy, blockId, tileIdx);
+  }
+
+  // Render ground-embedded tree roots (Row 4 of the 144x80 tileset) masked to intact ground pixels
+  const fMeta = world.floraMeta ? world.floraMeta[tileIdx] : 0;
+  const rootRole = (fMeta >> 2) & 0x03;
+  if (
+    rootRole > 0 &&
+    BLOCK_REGISTRY[blockId]?.solid &&
+    atlas.uploadedSheetReady &&
+    atlas.uploadedSheet
+  ) {
+    const species = Math.min(2, fMeta & 0x03);
+    const rootCol = species * 3 + (rootRole === 1 ? 0 : rootRole === 2 ? 1 : 2);
+    drawMaskedSpriteTile(
+      ctx,
+      atlas.uploadedSheet,
+      rootCol * SPRITE_TILE_PX,
+      4 * SPRITE_TILE_PX,
+      wx,
+      wy,
+      world,
+      tileIdx,
+      destroyedCount
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Renders non-incorporated granular sand sub-pixels occupying missing pixel gaps inside non-SAND blocks,
+ * sampling directly from the procedural BlockId.SAND sprite strip so gaps blend seamlessly with sand dunes.
+ */
+export function drawSandOverlaySubPixels(
+  ctx: CanvasRenderingContext2D,
+  atlas: TileAtlasManager,
+  world: WorldBuffers,
+  tx: number,
+  ty: number,
+  wx: number,
+  wy: number,
+  tileIdx: number
+) {
+  if (!world.sandOverlayCounts || !world.sandOverlayRows || world.sandOverlayCounts[tileIdx] === 0) {
+    return;
+  }
+
+  const subPixelPx = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+  const rowBase = tileIdx * PIXELS_PER_BLOCK_SIDE;
+  const sandStrip = atlas.proceduralStrips.get(BlockId.SAND);
+  const srcCol = pixelHash(tx, ty, world.seed) % 6;
+  const srcX = srcCol * SPRITE_TILE_PX;
+
+  const isCellOccupiedAbove = (px: number, py: number): boolean => {
+    const checkTy = py > 0 ? ty : ty - 1;
+    const checkPy = py > 0 ? py - 1 : PIXELS_PER_BLOCK_SIDE - 1;
+    if (checkTy < 0) return false;
+    const cIdx = checkTy * world.width + tx;
+    const cBlock = world.blocks[cIdx] as BlockId;
+    if (cBlock === BlockId.AIR) return false;
+    const cRow = cIdx * PIXELS_PER_BLOCK_SIDE + checkPy;
+    const bit = 1 << px;
+    if (cBlock === BlockId.SAND) {
+      return (world.pixelRows[cRow] & bit) === 0;
+    }
+    if (BLOCK_REGISTRY[cBlock]?.solid && (world.pixelRows[cRow] & bit) === 0) {
+      return true;
+    }
+    return Boolean(
+      world.sandOverlayCounts &&
+        world.sandOverlayCounts[cIdx] > 0 &&
+        (world.sandOverlayRows[cRow] & bit) !== 0
+    );
+  };
+
+  for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+    const overlayBits = world.sandOverlayRows[rowBase + py] & 0xff;
+    if (overlayBits === 0) continue;
+
+    const sy = wy + py * subPixelPx;
+    const spriteSubY = py * subPixelPx;
+
+    let runStart = -1;
+    for (let px = 0; px <= PIXELS_PER_BLOCK_SIDE; px++) {
+      const hasSand = px < PIXELS_PER_BLOCK_SIDE && (overlayBits & (1 << px)) !== 0;
+      if (hasSand && runStart === -1) {
+        runStart = px;
+      } else if (!hasSand && runStart !== -1) {
+        const runLen = px - runStart;
+        const sliceW = runLen * subPixelPx;
+        const destX = wx + runStart * subPixelPx;
+        if (sandStrip) {
+          ctx.drawImage(
+            sandStrip,
+            srcX + runStart * subPixelPx,
+            spriteSubY,
+            sliceW,
+            subPixelPx,
+            destX,
+            sy,
+            sliceW,
+            subPixelPx
+          );
+        } else {
+          ctx.fillStyle = '#D99B26';
+          ctx.fillRect(destX, sy, sliceW, subPixelPx);
+        }
+        runStart = -1;
+      }
+    }
+
+    // Crisp 1px sunlit crest highlight on sand grains exposed directly to open air/fluid above
+    for (let px = 0; px < PIXELS_PER_BLOCK_SIDE; px++) {
+      if ((overlayBits & (1 << px)) === 0) continue;
+      if (!isCellOccupiedAbove(px, py)) {
+        ctx.fillStyle = 'rgba(253, 224, 71, 0.72)';
+        ctx.fillRect(wx + px * subPixelPx, sy, subPixelPx, 1);
+      }
+    }
+  }
+}
+
+/**
+ * Renders a collapsing tree's tile (WOOD or LEAVES) using its 16x16 pixel-art sprite
+ */
+export function drawCollapsingTreeTileFromAtlas(
+  ctx: CanvasRenderingContext2D,
+  atlas: TileAtlasManager,
+  blockId: BlockId,
+  rowMasks: number[],
+  tileX: number,
+  tileY: number,
+  variantHash: number,
+  species: number = 0
+): boolean {
+  let sourceImage: CanvasImageSource | undefined;
+  let srcX = 0;
+  let srcY = 0;
+
+  if (blockId === BlockId.CACTUS) {
+    const variant = species & 0x03;
+    const isFruiting = (species & 0x04) !== 0;
+    if (variant === 1) {
+      sourceImage = atlas.cactusBarrelStrip;
+      srcX = (isFruiting ? 1 : 0) * SPRITE_TILE_PX;
+      srcY = 0;
+    } else {
+      const mask = (species >> 3) & 0x0f;
+      sourceImage = atlas.cactusSaguaroStrip;
+      srcX = (mask > 0 ? mask : 5) * SPRITE_TILE_PX;
+      srcY = 0;
+    }
+  } else if (
+    atlas.uploadedSheetReady &&
+    atlas.uploadedSheet &&
+    (blockId === BlockId.WOOD || blockId === BlockId.LEAVES)
+  ) {
+    const sp = Math.min(2, Math.max(0, species));
+    const col =
+      blockId === BlockId.WOOD
+        ? sp * 3 + (Math.abs(variantHash) % 3)
+        : sp * 3 + (Math.abs(variantHash) % 2 === 0 ? 0 : 2);
+    sourceImage = atlas.uploadedSheet;
+    srcX = col * SPRITE_TILE_PX;
+    srcY = (blockId === BlockId.WOOD ? 2 : 3) * SPRITE_TILE_PX;
+  } else {
+    const strip = atlas.proceduralStrips.get(blockId);
+    if (!strip) return false;
+    sourceImage = strip;
+    srcX = (Math.abs(variantHash) % VARIANT_COLS) * SPRITE_TILE_PX;
+    srcY = 0;
+  }
+
+  const subPixelPx = TILE_SIZE / PIXELS_PER_BLOCK_SIDE;
+
+  for (let py = 0; py < PIXELS_PER_BLOCK_SIDE; py++) {
+    const rowBits = rowMasks[py];
+    if ((rowBits & 0xff) === 0xff) continue;
+    const sy = tileY + py * subPixelPx;
+    const spriteSubY = srcY + py * subPixelPx;
+
+    let runStart = -1;
+    for (let px = 0; px <= PIXELS_PER_BLOCK_SIDE; px++) {
+      const isIntact =
+        px < PIXELS_PER_BLOCK_SIDE && (rowBits & (1 << px)) === 0;
+      if (isIntact && runStart === -1) {
+        runStart = px;
+      } else if (!isIntact && runStart !== -1) {
+        const runLen = px - runStart;
+        const sliceW = runLen * subPixelPx;
+        ctx.drawImage(
+          sourceImage,
+          srcX + runStart * subPixelPx,
+          spriteSubY,
+          sliceW,
+          subPixelPx,
+          tileX + runStart * subPixelPx,
+          sy,
+          sliceW,
+          subPixelPx
+        );
+        runStart = -1;
+      }
+    }
+  }
+
+  return true;
+}
+
+export {
+  CHUNK_TILES,
+  CHUNK_PX,
+  createWorldChunkCache,
+  markTilesDirtyInChunkCache,
+  rebuildSingleChunkCanvas,
+  bakeWorldChunkBatch,
+  renderVisibleTerrainChunks,
+  renderViewportLightmapPass,
+} from './chunkRenderer';
+export type { WorldChunkCache } from './chunkRenderer';
+
