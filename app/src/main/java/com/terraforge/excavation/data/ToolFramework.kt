@@ -238,6 +238,65 @@ object ToolFramework {
             val shovelId = "${tv.id}_shovel"
             val chiselId = "${tv.id}_chisel"
             val rodId = "${tv.id}_fishing_rod"
+            val helmId = "${tv.id}_helm"
+            val chestId = "${tv.id}_chestplate"
+            val legsId = "${tv.id}_greaves"
+
+            val (helmTitle, chestTitle, legsTitle) = when (tv.woodSpecies) {
+                1 -> Triple("Birch Winged Visor", "Birch Lamellar Cuirass", "Birch Fluted Greaves")
+                2 -> Triple("Ironwood Ridge Casque", "Ironwood Plated Hauberk", "Ironwood Spur Greaves")
+                else -> Triple("Oak Heartwood Greathelm", "Oak Heartwood Cuirass", "Oak Bark Greaves")
+            }
+            val (armorPrimaryHex, armorAccentHex) = when (tv.woodSpecies) {
+                1 -> 0xFFDDD0B5L to 0xFFF7EFE0L
+                2 -> 0xFF6E8093L to 0xFFA9BACBL
+                else -> 0xFFB66F36L to 0xFFE6AE68L
+            }
+
+            gearItems[helmId] = ItemDefinition(
+                id = helmId,
+                name = helmTitle,
+                category = ItemCategory.ARMOR,
+                description = "+3 Defense, +8% Pixel Carving Power, +5% Swing Arc. Crafted from 128 ${tv.label} Timber Pixels at a Workbench.",
+                maxStack = 1,
+                armorSlot = "head",
+                defenseBonus = 3,
+                miningBonus = 0.08f,
+                arcBonus = 0.05f,
+                iconColorHex = armorPrimaryHex,
+                iconAccentHex = armorAccentHex,
+                woodSpecies = tv.woodSpecies,
+                tier = 0
+            )
+            gearItems[chestId] = ItemDefinition(
+                id = chestId,
+                name = chestTitle,
+                category = ItemCategory.ARMOR,
+                description = "+5 Defense, +8% Swing Damage, +6% Swing Reach. Crafted from 192 ${tv.label} Timber Pixels at a Workbench.",
+                maxStack = 1,
+                armorSlot = "chest",
+                defenseBonus = 5,
+                damageBonus = 0.08f,
+                reachBonus = 0.06f,
+                iconColorHex = armorPrimaryHex,
+                iconAccentHex = armorAccentHex,
+                woodSpecies = tv.woodSpecies,
+                tier = 0
+            )
+            gearItems[legsId] = ItemDefinition(
+                id = legsId,
+                name = legsTitle,
+                category = ItemCategory.ARMOR,
+                description = "+3 Defense, +8% Movement Speed. Crafted from 160 ${tv.label} Timber Pixels at a Workbench.",
+                maxStack = 1,
+                armorSlot = "legs",
+                defenseBonus = 3,
+                speedBonus = 0.08f,
+                iconColorHex = armorPrimaryHex,
+                iconAccentHex = armorAccentHex,
+                woodSpecies = tv.woodSpecies,
+                tier = 0
+            )
 
             gearItems[swordId] = ItemDefinition(
                 id = swordId,
@@ -249,7 +308,7 @@ object ToolFramework {
                 pixelCarveBudget = 22,
                 weaponDamage = 15,
                 swingArcDegrees = 45f,
-                reachTiles = 1.45f,
+                reachTiles = 2.25f,
                 useTimeMs = 220L,
                 element = ElementType.PHYSICAL,
                 iconColorHex = tv.iconColorHex,
@@ -268,7 +327,7 @@ object ToolFramework {
                 pixelCarveBudget = 26,
                 weaponDamage = 19,
                 swingArcDegrees = 35f,
-                reachTiles = 1.4f,
+                reachTiles = 2.20f,
                 useTimeMs = 240L,
                 element = ElementType.PHYSICAL,
                 iconColorHex = tv.iconColorHex,
@@ -287,7 +346,7 @@ object ToolFramework {
                 pixelCarveBudget = 32,
                 weaponDamage = 22,
                 swingArcDegrees = 35f,
-                reachTiles = 1.5f,
+                reachTiles = 2.35f,
                 useTimeMs = 215L,
                 element = ElementType.PHYSICAL,
                 iconColorHex = tv.iconColorHex,
@@ -306,7 +365,7 @@ object ToolFramework {
                 pixelCarveBudget = 34,
                 weaponDamage = 20,
                 swingArcDegrees = 42f,
-                reachTiles = 2.1f,
+                reachTiles = 2.85f,
                 useTimeMs = 185L,
                 element = ElementType.PHYSICAL,
                 iconColorHex = tv.iconColorHex,
@@ -327,7 +386,7 @@ object ToolFramework {
                 pixelCarveBudget = 12,
                 weaponDamage = 14,
                 swingArcDegrees = 18f,
-                reachTiles = 3.0f,
+                reachTiles = 3.80f,
                 useTimeMs = 120L,
                 element = ElementType.PHYSICAL,
                 iconColorHex = tv.iconColorHex,
@@ -360,7 +419,10 @@ object ToolFramework {
                     CraftingRecipe("craft_$shovelId", shovelId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 64)), category = "tools", woodVariant = tv.id),
                     CraftingRecipe("craft_$chiselId", chiselId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 64)), category = "tools", woodVariant = tv.id),
                     CraftingRecipe("craft_$rodId", rodId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 64), IngredientSpec("foliage_pixels", 16)), category = "tools", woodVariant = tv.id),
-                    CraftingRecipe("craft_$swordId", swordId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 64)), category = "weapons", woodVariant = tv.id)
+                    CraftingRecipe("craft_$swordId", swordId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 64)), category = "weapons", woodVariant = tv.id),
+                    CraftingRecipe("craft_$helmId", helmId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 128)), requiredStation = BlockId.WORKBENCH, category = "armor", woodVariant = tv.id),
+                    CraftingRecipe("craft_$chestId", chestId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 192)), requiredStation = BlockId.WORKBENCH, category = "armor", woodVariant = tv.id),
+                    CraftingRecipe("craft_$legsId", legsId, 1, listOf(IngredientSpec(tv.woodPixelItemId, 160)), requiredStation = BlockId.WORKBENCH, category = "armor", woodVariant = tv.id)
                 )
             )
         }

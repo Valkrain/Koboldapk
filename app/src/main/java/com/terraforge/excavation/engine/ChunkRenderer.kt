@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -18,23 +19,31 @@ import com.terraforge.excavation.model.*
 import kotlin.math.*
 
 /**
- * Dirty-Tracked 16x16-Tile Chunk Bitmap Cache + Section 8.3 Enemy Pixel-Art Renderer.
- * Converts thousands of per-tile drawRect calls into ~6-12 ImageBitmap chunk blits per frame for 60 FPS.
+ * Dirty-Tracked 16x16-Tile Chunk Bitmap Cache + High-Resolution Per-2x2-Sub-Pixel GPU Lightmap + Section 8.3 Enemy Pixel-Art Renderer.
+ * - Chunks bake pure unlit 1.0f albedo and ONLY rebuild when geometry changes (`geometryDirtyChunks`).
+ * - Per-2x2-sub-pixel volumetric lighting, carved-edge rim highlights, day/night solar attenuation, and colored light tint
+ *   are rendered at 60 FPS via a single high-res (`8x8` texels per tile) `BlendMode.Modulate` GPU lightmap pass.
  */
 object ChunkRenderer {
+    private val chunkUnlitPixels = arrayOfNulls<IntArray>(CHUNKS_X * CHUNKS_Y)
     private val chunkBitmaps = arrayOfNulls<ImageBitmap>(CHUNKS_X * CHUNKS_Y)
-    private val scratchPixels = IntArray(CHUNK_SIZE_PX * CHUNK_SIZE_PX)
+    private val chunkBackingBitmaps = arrayOfNulls<Bitmap>(CHUNKS_X * CHUNKS_Y)
+    private val litChunkScratchPixels = IntArray(CHUNK_SIZE_PX * CHUNK_SIZE_PX)
     private var tilesetPixels: IntArray? = null
     private var tilesetW: Int = 144
     private var tilesetH: Int = 80
     private var lastRenderedSeed: Int = -1
-    private const val MAX_LM_W = 180
-    private const val MAX_LM_H = 120
-    private var lightmapBitmap: Bitmap? = null
-    private var lightmapPixels: IntArray? = null
+
+    // Precomputed 256-entry fixed-point (0..256) gamma LUT for light.coerceIn(0.06f, 1.0f).pow(0.85f)
+    private val LIGHT_GAMMA_LUT = IntArray(256) { i ->
+        val norm = (i / 255f).coerceIn(0.06f, 1.0f)
+        (norm.pow(0.85f) * 256f).roundToInt().coerceIn(0, 256)
+    }
 
     fun clearAllCaches() {
+        chunkUnlitPixels.fill(null)
         chunkBitmaps.fill(null)
+        chunkBackingBitmaps.fill(null)
         lastRenderedSeed = -1
     }
 
@@ -50,6 +59,26 @@ object ChunkRenderer {
         }
     }
 
+    /**
+     * Preloads the tileset on a background thread and marks chunks dirty so the UI RenderThread
+     * uploads every chunk texture cleanly on its own HWUI context without cross-thread stale SkImages.
+     */
+    @Synchronized
+    fun prewarmVisibleChunks(
+        context: Context,
+        world: WorldBuffers,
+        centerTx: Int,
+        centerTy: Int,
+        radiusChunksX: Int = 2,
+        radiusChunksY: Int = 2
+    ) {
+        ensureTilesetLoaded(context)
+        chunkUnlitPixels.fill(null)
+        chunkBitmaps.fill(null)
+        world.markAllChunksDirty()
+        lastRenderedSeed = world.seed
+    }
+
     fun DrawScope.drawVisibleChunks(
         context: Context,
         world: WorldBuffers,
@@ -63,56 +92,100 @@ object ChunkRenderer {
     ) {
         ensureTilesetLoaded(context)
         if (world.seed != lastRenderedSeed) {
+            chunkUnlitPixels.fill(null)
             chunkBitmaps.fill(null)
             world.markAllChunksDirty()
             lastRenderedSeed = world.seed
         }
 
-        val minCx = (minTx / CHUNK_SIZE_TILES).coerceIn(0, CHUNKS_X - 1)
-        val maxCx = (maxTx / CHUNK_SIZE_TILES).coerceIn(0, CHUNKS_X - 1)
-        val minCy = (minTy / CHUNK_SIZE_TILES).coerceIn(0, CHUNKS_Y - 1)
-        val maxCy = (maxTy / CHUNK_SIZE_TILES).coerceIn(0, CHUNKS_Y - 1)
-
-        var rebuiltThisFrame = 0
-        val maxRebuildsPerFrame = 6
+        // Include a 1-chunk margin around the viewport so no tree top, branch, or terrain edge is ever clipped
+        val minCx = ((minTx / CHUNK_SIZE_TILES) - 1).coerceIn(0, CHUNKS_X - 1)
+        val maxCx = ((maxTx / CHUNK_SIZE_TILES) + 1).coerceIn(0, CHUNKS_X - 1)
+        val minCy = ((minTy / CHUNK_SIZE_TILES) - 1).coerceIn(0, CHUNKS_Y - 1)
+        val maxCy = ((maxTy / CHUNK_SIZE_TILES) + 1).coerceIn(0, CHUNKS_Y - 1)
+        val curSunB = world.currentSunBrightness
 
         for (cy in minCy..maxCy) {
+            val worldChunkY = cy * CHUNK_SIZE_PX
+            val screenY = ((worldChunkY - camY) * scale).roundToInt()
+            val nextScreenY = (((worldChunkY + CHUNK_SIZE_PX) - camY) * scale).roundToInt()
+            if (nextScreenY < -64 || screenY > size.height.roundToInt() + 64) continue
+
             for (cx in minCx..maxCx) {
+                val worldChunkX = cx * CHUNK_SIZE_PX
+                val screenX = ((worldChunkX - camX) * scale).roundToInt()
+                val nextScreenX = (((worldChunkX + CHUNK_SIZE_PX) - camX) * scale).roundToInt()
+                if (nextScreenX < -64 || screenX > size.width.roundToInt() + 64) continue
+
                 val cIdx = cy * CHUNKS_X + cx
+                var unlit = chunkUnlitPixels[cIdx]
+                val isGeomDirty = world.geometryDirtyChunks[cIdx]
+                if (unlit == null || isGeomDirty) {
+                    unlit = buildChunkUnlitPixels(context, world, cx, cy, cIdx)
+                    chunkUnlitPixels[cIdx] = unlit
+                    world.geometryDirtyChunks[cIdx] = false
+                    world.dirtyChunks[cIdx] = true
+                }
+
                 var img = chunkBitmaps[cIdx]
-                if (img == null || (world.dirtyChunks[cIdx] && rebuiltThisFrame < maxRebuildsPerFrame)) {
-                    img = buildChunkImageBitmap(context, world, cx, cy)
+                val sunDiff = abs(world.chunkBakedSunBrightness[cIdx] - curSunB)
+                if (img == null || world.dirtyChunks[cIdx] || sunDiff >= 0.008f) {
+                    img = buildLitChunkImageBitmap(world, cx, cy, cIdx, unlit)
                     chunkBitmaps[cIdx] = img
                     world.dirtyChunks[cIdx] = false
-                    rebuiltThisFrame++
+                    world.chunkBakedSunBrightness[cIdx] = curSunB
                 }
-                if (img != null) {
-                    val worldChunkX = cx * CHUNK_SIZE_PX
-                    val worldChunkY = cy * CHUNK_SIZE_PX
-                    val screenX = ((worldChunkX - camX) * scale).roundToInt()
-                    val screenY = ((worldChunkY - camY) * scale).roundToInt()
-                    val nextScreenX = (((worldChunkX + CHUNK_SIZE_PX) - camX) * scale).roundToInt()
-                    val nextScreenY = (((worldChunkY + CHUNK_SIZE_PX) - camY) * scale).roundToInt()
 
-                    drawImage(
-                        image = img,
-                        srcOffset = IntOffset.Zero,
-                        srcSize = IntSize(CHUNK_SIZE_PX, CHUNK_SIZE_PX),
-                        dstOffset = IntOffset(screenX, screenY),
-                        dstSize = IntSize(nextScreenX - screenX, nextScreenY - screenY),
-                        filterQuality = FilterQuality.None
-                    )
-                }
+                drawImage(
+                    image = img,
+                    srcOffset = IntOffset.Zero,
+                    srcSize = IntSize(CHUNK_SIZE_PX, CHUNK_SIZE_PX),
+                    dstOffset = IntOffset(screenX, screenY),
+                    dstSize = IntSize(max(1, nextScreenX - screenX), max(1, nextScreenY - screenY)),
+                    filterQuality = FilterQuality.None
+                )
             }
         }
     }
 
-    private fun buildChunkImageBitmap(
+    private fun isFullOpaqueBlockOccludingWall(world: WorldBuffers, idx: Int, blockId: BlockId): Boolean {
+        if (blockId == BlockId.AIR || world.destroyedPixelCounts[idx] > 0) return false
+        return when (blockId) {
+            BlockId.GLASS,
+            BlockId.TORCH,
+            BlockId.PORTAL_MONOLITH,
+            BlockId.PORTAL_RIFT,
+            BlockId.TREE_SAPLING,
+            BlockId.WOOD,
+            BlockId.LEAVES,
+            BlockId.BERRY_BUSH,
+            BlockId.CACTUS,
+            BlockId.WORKBENCH,
+            BlockId.WOOD_PLATFORM,
+            BlockId.FURNACE,
+            BlockId.ANVIL,
+            BlockId.RUNIC_FORGE,
+            BlockId.BOSS_ALTAR -> false
+            else -> !FurnitureRegistry.isFurnitureBlockId(blockId)
+        }
+    }
+
+    private fun shadeStaticFactor(argb: Int, factor256: Int): Int {
+        val r = (((argb ushr 16) and 0xFF) * factor256) shr 8
+        val g = (((argb ushr 8) and 0xFF) * factor256) shr 8
+        val b = ((argb and 0xFF) * factor256) shr 8
+        return (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
+    }
+
+    private val scratchPixels = IntArray(CHUNK_SIZE_PX * CHUNK_SIZE_PX)
+
+    private fun buildChunkUnlitPixels(
         context: Context,
         world: WorldBuffers,
         cx: Int,
-        cy: Int
-    ): ImageBitmap {
+        cy: Int,
+        cIdx: Int
+    ): IntArray {
         scratchPixels.fill(0)
         val startTx = cx * CHUNK_SIZE_TILES
         val startTy = cy * CHUNK_SIZE_TILES
@@ -129,40 +202,28 @@ object ChunkRenderer {
                 if (tx >= w) continue
                 val tilePixelLeft = localTx * TILE_SIZE
                 val idx = ty * w + tx
-                val light = world.lightLevels[idx].coerceIn(0.04f, 1.0f)
-                val tintRgb = world.tileLightColorRgb[idx]
-
-                // 1. Background Wall (Per-2x2-Sub-Pixel Volumetric Illumination)
-                val wallId = WallId.fromInt(world.walls[idx])
-                if (wallId != WallId.NONE) {
-                    val baseWallPrimary = wallId.colorHex.toInt()
-                    val baseWallBorder = wallId.borderHex.toInt()
-                    for (subY in 0 until PIXELS_PER_BLOCK_SIDE) {
-                        for (subX in 0 until PIXELS_PER_BLOCK_SIDE) {
-                            val subLight = world.getSubPixelLightFloat(idx, subX, subY)
-                            val wallPrimary = shadeArgbTinted(baseWallPrimary, subLight * 0.78f, tintRgb)
-                            val wallBorder = shadeArgbTinted(baseWallBorder, subLight * 0.72f, tintRgb)
-                            for (dy in 0..1) {
-                                val py = (subY shl 1) + dy
-                                val rowOffset = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
-                                val isPlankSeam = wallId.isPlayerRoomWall && (py % 4 == 0)
-                                for (dx in 0..1) {
-                                    val px = (subX shl 1) + dx
-                                    val isMortar = isPlankSeam ||
-                                        ((px + (py / 4) * 5) % 8 == 0 && py % 4 == 1) ||
-                                        ((tx + ty + px + py) % 7 == 0)
-                                    scratchPixels[rowOffset + px] = if (isMortar) wallBorder else wallPrimary
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. Foreground Block / Organic Flora / Furniture / Dual-Layer Sand Overlays
                 val blockId = BlockId.fromInt(world.blocks[idx])
                 val fMeta = world.floraMeta[idx]
                 val species = fMeta and 0x03
 
+                // 1. Background Wall (Static recessed depth 0.78f / 0.72f)
+                val wallId = WallId.fromInt(world.walls[idx])
+                if (wallId != WallId.NONE && !isFullOpaqueBlockOccludingWall(world, idx, blockId)) {
+                    val wallPrimary = shadeStaticFactor(wallId.colorHex.toInt(), 200) // ~0.78f
+                    val wallBorder = shadeStaticFactor(wallId.borderHex.toInt(), 184) // ~0.72f
+                    for (py in 0 until TILE_SIZE) {
+                        val rowOffset = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+                        val isPlankSeam = wallId.isPlayerRoomWall && (py % 4 == 0)
+                        for (px in 0 until TILE_SIZE) {
+                            val isMortar = isPlankSeam ||
+                                ((px + (py / 4) * 5) % 8 == 0 && py % 4 == 1) ||
+                                ((tx + ty + px + py) % 7 == 0)
+                            scratchPixels[rowOffset + px] = if (isMortar) wallBorder else wallPrimary
+                        }
+                    }
+                }
+
+                // 2. Foreground Block / Organic Flora / Furniture / Dual-Layer Sand Overlays (Pure unlit 1.0f albedo)
                 if (blockId != BlockId.AIR) {
                     if (blockId == BlockId.BEDROCK) {
                         for (py in 0 until TILE_SIZE) {
@@ -201,9 +262,8 @@ object ChunkRenderer {
                                     blockId = blockId,
                                     tilePixelLeft = tilePixelLeft,
                                     tilePixelTop = tilePixelTop
-                                ) { argb, px, py ->
-                                    val subLight = world.getSubPixelLightFloat(idx, px shr 1, py shr 1)
-                                    shadeArgbTinted(argb, subLight, tintRgb)
+                                ) { argb, _, _ ->
+                                    (0xFF shl 24) or (argb and 0x00FFFFFF)
                                 }
                                 if (!drew) {
                                     rasterizePropToChunk(
@@ -212,15 +272,28 @@ object ChunkRenderer {
                                         species = species,
                                         floraMeta = fMeta,
                                         tilePixelLeft = tilePixelLeft,
-                                        tilePixelTop = tilePixelTop,
-                                        light = light,
-                                        tintRgb = tintRgb
+                                        tilePixelTop = tilePixelTop
                                     )
                                 }
                             } else if (blockId == BlockId.TORCH) {
                                 rasterizeTorchToChunk(tilePixelLeft, tilePixelTop)
+                            } else if (blockId == BlockId.PORTAL_MONOLITH) {
+                                rasterizePortalMonolithToChunk(
+                                    world = world,
+                                    tx = tx,
+                                    ty = ty,
+                                    floraMeta = fMeta,
+                                    tilePixelLeft = tilePixelLeft,
+                                    tilePixelTop = tilePixelTop
+                                )
+                            } else if (blockId == BlockId.PORTAL_RIFT) {
+                                rasterizePortalRiftToChunk(
+                                    floraMeta = fMeta,
+                                    tilePixelLeft = tilePixelLeft,
+                                    tilePixelTop = tilePixelTop
+                                )
                             } else if (blockId == BlockId.TREE_SAPLING) {
-                                rasterizeSaplingToChunk(tilePixelLeft, tilePixelTop, species, light, tintRgb)
+                                rasterizeSaplingToChunk(tilePixelLeft, tilePixelTop, species)
                             } else if (isCraftedPlaced) {
                                 rasterizeCraftedBlockToChunk(
                                     world = world,
@@ -229,8 +302,7 @@ object ChunkRenderer {
                                     blockId = blockId,
                                     species = species,
                                     tilePixelLeft = tilePixelLeft,
-                                    tilePixelTop = tilePixelTop,
-                                    tintRgb = tintRgb
+                                    tilePixelTop = tilePixelTop
                                 )
                             } else {
                                 rasterizeSubPixelBlockToChunk(
@@ -243,8 +315,7 @@ object ChunkRenderer {
                                     floraMeta = fMeta,
                                     blockMeta = blockMeta,
                                     tilePixelLeft = tilePixelLeft,
-                                    tilePixelTop = tilePixelTop,
-                                    light = light
+                                    tilePixelTop = tilePixelTop
                                 )
                             }
                         }
@@ -258,9 +329,8 @@ object ChunkRenderer {
                         ty = ty,
                         tilePixelLeft = tilePixelLeft,
                         tilePixelTop = tilePixelTop
-                    ) { argb, px, py ->
-                        val subLight = world.getSubPixelLightFloat(idx, px shr 1, py shr 1)
-                        shadeArgbTinted(argb, subLight, tintRgb)
+                    ) { argb, _, _ ->
+                        (0xFF shl 24) or (argb and 0x00FFFFFF)
                     }
                     if (!drewBeam && ty + 1 < h) {
                         rasterizeBiomeGroundFlora(
@@ -269,17 +339,159 @@ object ChunkRenderer {
                             tx = tx,
                             ty = ty,
                             tilePixelLeft = tilePixelLeft,
-                            tilePixelTop = tilePixelTop,
-                            tintRgb = tintRgb
+                            tilePixelTop = tilePixelTop
                         )
                     }
                 }
             }
         }
 
-        val bmp = Bitmap.createBitmap(CHUNK_SIZE_PX, CHUNK_SIZE_PX, Bitmap.Config.ARGB_8888)
-        bmp.setPixels(scratchPixels, 0, CHUNK_SIZE_PX, 0, 0, CHUNK_SIZE_PX, CHUNK_SIZE_PX)
-        return bmp.asImageBitmap()
+        val unlitOut = chunkUnlitPixels[cIdx] ?: IntArray(CHUNK_SIZE_PX * CHUNK_SIZE_PX)
+        System.arraycopy(scratchPixels, 0, unlitOut, 0, CHUNK_SIZE_PX * CHUNK_SIZE_PX)
+        return unlitOut
+    }
+
+    /**
+     * Modulates cached unlit 256x256 chunk pixels by the world's per-2x2-sub-pixel volumetric light
+     * and day/night RGB color temperature, preserving 100% transparency (`alpha == 0`) on empty sky/air
+     * pixels so no offscreen `saveLayer` or `BlendMode.Modulate` pass is ever required.
+     */
+    private fun buildLitChunkImageBitmap(
+        world: WorldBuffers,
+        cx: Int,
+        cy: Int,
+        cIdx: Int,
+        unlitPixels: IntArray
+    ): ImageBitmap {
+        val startTx = cx * CHUNK_SIZE_TILES
+        val startTy = cy * CHUNK_SIZE_TILES
+        val w = world.width
+        val h = world.height
+
+        for (localTy in 0 until CHUNK_SIZE_TILES) {
+            val ty = startTy + localTy
+            val tilePixelTop = localTy * TILE_SIZE
+            if (ty >= h) {
+                for (py in 0 until TILE_SIZE) {
+                    val rOff = (tilePixelTop + py) * CHUNK_SIZE_PX
+                    for (px in 0 until CHUNK_SIZE_PX) {
+                        litChunkScratchPixels[rOff + px] = 0
+                    }
+                }
+                continue
+            }
+
+            for (localTx in 0 until CHUNK_SIZE_TILES) {
+                val tx = startTx + localTx
+                val tilePixelLeft = localTx * TILE_SIZE
+                if (tx >= w) {
+                    for (py in 0 until TILE_SIZE) {
+                        val rOff = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+                        for (px in 0 until TILE_SIZE) {
+                            litChunkScratchPixels[rOff + px] = 0
+                        }
+                    }
+                    continue
+                }
+
+                val idx = ty * w + tx
+                val blockId = BlockId.fromInt(world.blocks[idx])
+                if (blockId == BlockId.TORCH || blockId == BlockId.PORTAL_RIFT || blockId == BlockId.BEDROCK) {
+                    for (py in 0 until TILE_SIZE) {
+                        val rOff = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+                        for (px in 0 until TILE_SIZE) {
+                            litChunkScratchPixels[rOff + px] = unlitPixels[rOff + px]
+                        }
+                    }
+                    continue
+                }
+
+                val tintRgb = world.getEffectiveTileTintRgb(idx, tx, ty)
+                val tr256 = 184 + ((((tintRgb ushr 16) and 0xFF) * 72) shr 8)
+                val tg256 = 184 + ((((tintRgb ushr 8) and 0xFF) * 72) shr 8)
+                val tb256 = 184 + (((tintRgb and 0xFF) * 72) shr 8)
+
+                val rowBase = idx * PIXELS_PER_BLOCK_SIDE
+                val hasDestroyed = world.destroyedPixelCounts[idx] > 0
+                val isCanopyEmbeddedWood = blockId == BlockId.WOOD && isWoodTileCanopyEmbedded(world, tx, ty)
+                val isEdgeTile = blockId != BlockId.AIR && (
+                    hasDestroyed ||
+                        isTileEdgeExposedToAir(world, blockId, tx, ty - 1) ||
+                        isTileEdgeExposedToAir(world, blockId, tx, ty + 1, isBottomDirection = true) ||
+                        isTileEdgeExposedToAir(world, blockId, tx - 1, ty) ||
+                        isTileEdgeExposedToAir(world, blockId, tx + 1, ty)
+                    )
+
+                for (subY in 0 until PIXELS_PER_BLOCK_SIDE) {
+                    val destroyedMask = world.pixelRows[rowBase + subY]
+                    val sandMask = world.sandOverlayRows[rowBase + subY]
+                    val py0 = tilePixelTop + (subY shl 1)
+                    val row0 = py0 * CHUNK_SIZE_PX + tilePixelLeft
+                    val row1 = row0 + CHUNK_SIZE_PX
+
+                    for (subX in 0 until PIXELS_PER_BLOCK_SIDE) {
+                        val px0 = subX shl 1
+                        val u00 = unlitPixels[row0 + px0]
+                        val u01 = unlitPixels[row0 + px0 + 1]
+                        val u10 = unlitPixels[row1 + px0]
+                        val u11 = unlitPixels[row1 + px0 + 1]
+                        if (u00 == 0 && u01 == 0 && u10 == 0 && u11 == 0) {
+                            litChunkScratchPixels[row0 + px0] = 0
+                            litChunkScratchPixels[row0 + px0 + 1] = 0
+                            litChunkScratchPixels[row1 + px0] = 0
+                            litChunkScratchPixels[row1 + px0 + 1] = 0
+                            continue
+                        }
+
+                        val bit = 1 shl subX
+                        val isSubEmpty = blockId != BlockId.AIR &&
+                            (destroyedMask and bit) != 0 &&
+                            (sandMask and bit) == 0 &&
+                            !isCanopyEmbeddedWood
+
+                        var subLight = world.getSubPixelLightFloat(idx, subX, subY)
+                        if (blockId == BlockId.PORTAL_MONOLITH && subLight < 0.18f) {
+                            subLight = 0.18f
+                        } else if (isEdgeTile && !isSubEmpty && subLight > 0.35f) {
+                            val isBoundaryOrCarved = subX == 0 || subX == 7 || subY == 0 || subY == 7 || hasDestroyed
+                            if (isBoundaryOrCarved) {
+                                subLight = (subLight * 1.12f).coerceAtMost(1.0f)
+                            }
+                        }
+
+                        val lutIdx = (subLight * 255f).toInt().coerceIn(0, 255)
+                        val l256 = LIGHT_GAMMA_LUT[lutIdx]
+                        val mulR = (l256 * tr256) shr 8
+                        val mulG = (l256 * tg256) shr 8
+                        val mulB = (l256 * tb256) shr 8
+
+                        fun modPx(argb: Int): Int {
+                            if (argb == 0) return 0
+                            val r = (((argb ushr 16) and 0xFF) * mulR) shr 8
+                            val g = (((argb ushr 8) and 0xFF) * mulG) shr 8
+                            val b = ((argb and 0xFF) * mulB) shr 8
+                            return (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
+                        }
+
+                        litChunkScratchPixels[row0 + px0] = modPx(u00)
+                        litChunkScratchPixels[row0 + px0 + 1] = modPx(u01)
+                        litChunkScratchPixels[row1 + px0] = modPx(u10)
+                        litChunkScratchPixels[row1 + px0 + 1] = modPx(u11)
+                    }
+                }
+            }
+        }
+
+        var bmp = chunkBackingBitmaps[cIdx]
+        if (bmp == null) {
+            bmp = Bitmap.createBitmap(CHUNK_SIZE_PX, CHUNK_SIZE_PX, Bitmap.Config.ARGB_8888)
+            chunkBackingBitmaps[cIdx] = bmp
+        }
+        bmp.setPixels(litChunkScratchPixels, 0, CHUNK_SIZE_PX, 0, 0, CHUNK_SIZE_PX, CHUNK_SIZE_PX)
+        bmp.prepareToDraw()
+        val img = bmp.asImageBitmap()
+        chunkBitmaps[cIdx] = img
+        return img
     }
 
     private fun isTileEdgeExposedToAir(
@@ -295,7 +507,8 @@ object ChunkRenderer {
         val isOpenDoor = nId == BlockId.DOOR && (world.floraMeta[nIdx] and WorldEngine.DOOR_OPEN_BIT) != 0
         val isNeighborSolid = (GameRegistry.BLOCK_REGISTRY[nId]?.solid == true) && !isOpenDoor
         return when (selfId) {
-            BlockId.LEAVES, BlockId.BERRY_BUSH -> nId != BlockId.LEAVES && nId != BlockId.BERRY_BUSH
+            BlockId.LEAVES -> nId != BlockId.LEAVES && nId != BlockId.BERRY_BUSH && nId != BlockId.WOOD
+            BlockId.BERRY_BUSH -> nId != BlockId.LEAVES && nId != BlockId.BERRY_BUSH
             BlockId.WOOD -> {
                 if (isBottomDirection && isNeighborSolid) false
                 else nId != BlockId.WOOD && nId != BlockId.LEAVES
@@ -321,11 +534,79 @@ object ChunkRenderer {
         val nIdx = nty * world.width + ntx
         val nId = BlockId.fromInt(world.blocks[nIdx])
         if (isTileEdgeExposedToAir(world, selfId, ntx, nty, isBottomDirection)) return true
+        // Canopy-embedded sculpted WOOD limb tiles fill their background sub-pixels with foliage, so they are not open air
+        if ((selfId == BlockId.LEAVES || selfId == BlockId.WOOD) &&
+            nId == BlockId.WOOD &&
+            isWoodTileCanopyEmbedded(world, ntx, nty)
+        ) {
+            return false
+        }
         val bit = 1 shl subX
         val isDestroyed = (world.pixelRows[nIdx * PIXELS_PER_BLOCK_SIDE + subY] and bit) != 0
         if (!isDestroyed) return false
         val hasSand = (world.sandOverlayRows[nIdx * PIXELS_PER_BLOCK_SIDE + subY] and bit) != 0
         return !hasSand
+    }
+
+    private fun isWoodTileCanopyEmbedded(world: WorldBuffers, tx: Int, ty: Int): Boolean {
+        val w = world.width
+        val h = world.height
+        if (tx !in 1 until (w - 1) || ty !in 1 until (h - 1)) return false
+        val idx = ty * w + tx
+        if ((world.floraMeta[idx] and WorldEngine.TREE_ATTACHMENT_BIT) == 0) return false
+        val upId = BlockId.fromInt(world.blocks[(ty - 1) * w + tx])
+        val downId = BlockId.fromInt(world.blocks[(ty + 1) * w + tx])
+        val leftId = BlockId.fromInt(world.blocks[ty * w + (tx - 1)])
+        val rightId = BlockId.fromInt(world.blocks[ty * w + (tx + 1)])
+        var leafCount = 0
+        if (upId == BlockId.LEAVES) leafCount++
+        if (downId == BlockId.LEAVES) leafCount++
+        if (leftId == BlockId.LEAVES) leafCount++
+        if (rightId == BlockId.LEAVES) leafCount++
+        return leafCount >= 2 || (upId == BlockId.LEAVES && (leftId == BlockId.WOOD || rightId == BlockId.WOOD || downId == BlockId.WOOD))
+    }
+
+    private fun computeAdjacentWoodEdgeCenterPx(
+        world: WorldBuffers,
+        ntx: Int,
+        nty: Int,
+        edgeType: Int // 0 = top row of neighbor below, 1 = right col of neighbor left, 2 = left col of neighbor right
+    ): Int {
+        if (ntx !in 0 until world.width || nty !in 0 until world.height) return -1
+        val nIdx = nty * world.width + ntx
+        if (BlockId.fromInt(world.blocks[nIdx]) != BlockId.WOOD) return -1
+        if ((world.floraMeta[nIdx] and WorldEngine.PLAYER_PLACED_BIT) != 0) return -1
+        val nRowBase = nIdx * PIXELS_PER_BLOCK_SIDE
+        var sumCoord = 0
+        var count = 0
+        when (edgeType) {
+            0 -> {
+                val topRowMask = world.pixelRows[nRowBase]
+                for (sx in 0 until PIXELS_PER_BLOCK_SIDE) {
+                    if ((topRowMask and (1 shl sx)) == 0) {
+                        sumCoord += sx * 2 + 1
+                        count++
+                    }
+                }
+            }
+            1 -> {
+                for (sy in 0 until PIXELS_PER_BLOCK_SIDE) {
+                    if ((world.pixelRows[nRowBase + sy] and (1 shl 7)) == 0) {
+                        sumCoord += sy * 2 + 1
+                        count++
+                    }
+                }
+            }
+            2 -> {
+                for (sy in 0 until PIXELS_PER_BLOCK_SIDE) {
+                    if ((world.pixelRows[nRowBase + sy] and 1) == 0) {
+                        sumCoord += sy * 2 + 1
+                        count++
+                    }
+                }
+            }
+        }
+        return if (count > 0) (sumCoord / count).coerceIn(2, 13) else -1
     }
 
     private fun rasterizeSubPixelBlockToChunk(
@@ -338,13 +619,12 @@ object ChunkRenderer {
         floraMeta: Int,
         blockMeta: BlockMetadata,
         tilePixelLeft: Int,
-        tilePixelTop: Int,
-        light: Float
+        tilePixelTop: Int
     ) {
         val (primaryHex, secondaryHex, accentHex) = resolveBlockPalette3(blockId, species, blockMeta)
-        val rawPrimary = primaryHex.toInt()
-        val rawSecondary = secondaryHex.toInt()
-        val rawAccent = accentHex.toInt()
+        val rawPrimary = (0xFF shl 24) or (primaryHex.toInt() and 0x00FFFFFF)
+        val rawSecondary = (0xFF shl 24) or (secondaryHex.toInt() and 0x00FFFFFF)
+        val rawAccent = (0xFF shl 24) or (accentHex.toInt() and 0x00FFFFFF)
         val rawOutline = 0xFF14181F.toInt()
 
         val rawSandPrimary = 0xFFEAB308.toInt()
@@ -352,7 +632,33 @@ object ChunkRenderer {
         val rawBerryRuby = 0xFFE11D48.toInt()
         val rawBerrySpec = 0xFFFFF1F2.toInt()
 
-        val tintRgb = world.tileLightColorRgb[idx]
+        // If this is a sculpted WOOD limb/fork embedded inside the leaf canopy, backfill non-wood sub-pixels with canopy leaves
+        val isCanopyEmbeddedWood = blockId == BlockId.WOOD && isWoodTileCanopyEmbedded(world, tx, ty)
+        val leavesMeta = GameRegistry.BLOCK_REGISTRY[BlockId.LEAVES]
+        val (leafPrimHex, leafSecHex, leafAccHex) = if (isCanopyEmbeddedWood && leavesMeta != null) {
+            resolveBlockPalette3(BlockId.LEAVES, species, leavesMeta)
+        } else {
+            Triple(0L, 0L, 0L)
+        }
+        val rawLeafPrimary = (0xFF shl 24) or (leafPrimHex.toInt() and 0x00FFFFFF)
+        val rawLeafSecondary = (0xFF shl 24) or (leafSecHex.toInt() and 0x00FFFFFF)
+        val rawLeafAccent = (0xFF shl 24) or (leafAccHex.toInt() and 0x00FFFFFF)
+
+        // If this is a LEAVES tile touching the end of a trunk or limb, compute terminating branch entry centers
+        val bottomWoodCenterPx = if (blockId == BlockId.LEAVES) computeAdjacentWoodEdgeCenterPx(world, tx, ty + 1, 0) else -1
+        val leftWoodCenterPy = if (blockId == BlockId.LEAVES) computeAdjacentWoodEdgeCenterPx(world, tx - 1, ty, 1) else -1
+        val rightWoodCenterPy = if (blockId == BlockId.LEAVES) computeAdjacentWoodEdgeCenterPx(world, tx + 1, ty, 2) else -1
+        val hasTerminatingBranches = bottomWoodCenterPx >= 0 || leftWoodCenterPy >= 0 || rightWoodCenterPy >= 0
+        val woodMeta = if (hasTerminatingBranches) GameRegistry.BLOCK_REGISTRY[BlockId.WOOD] else null
+        val (woodPrimHex, woodSecHex, woodAccHex) = if (hasTerminatingBranches && woodMeta != null) {
+            resolveBlockPalette3(BlockId.WOOD, species, woodMeta)
+        } else {
+            Triple(0L, 0L, 0L)
+        }
+        val rawWoodPrimary = (0xFF shl 24) or (woodPrimHex.toInt() and 0x00FFFFFF)
+        val rawWoodSecondary = (0xFF shl 24) or (woodSecHex.toInt() and 0x00FFFFFF)
+        val rawWoodAccent = (0xFF shl 24) or (woodAccHex.toInt() and 0x00FFFFFF)
+
         val rowBase = idx * PIXELS_PER_BLOCK_SIDE
         val hasTopOpen = isTileEdgeExposedToAir(world, blockId, tx, ty - 1)
         val hasBottomOpen = isTileEdgeExposedToAir(world, blockId, tx, ty + 1, isBottomDirection = true)
@@ -364,6 +670,47 @@ object ChunkRenderer {
         val hasGrassOverlay = (blockId == BlockId.DIRT && (floraMeta and WorldEngine.GRASS_OVERLAY_BIT) != 0) ||
             blockId == BlockId.GRASS
 
+        // For grass-covered dirt (including carved slopes, steps, and angles), find the topmost
+        // air-exposed intact sub-pixel in each sub-column `subX` so the lush turf crust follows the slope contour!
+        val colTurfStartPy = if (hasGrassOverlay) {
+            IntArray(PIXELS_PER_BLOCK_SIDE) { colX ->
+                val colBit = 1 shl colX
+                var startPy = -1
+                for (ry in 0 until PIXELS_PER_BLOCK_SIDE) {
+                    val rMask = world.pixelRows[rowBase + ry]
+                    if ((rMask and colBit) != 0) continue // Destroyed sub-pixel
+                    val openAboveAtCol = if (ry == 0) {
+                        hasTopOpen || isNeighborSubPixelOpen(world, blockId, tx, ty - 1, colX, 7)
+                    } else {
+                        val aboveMask = world.pixelRows[rowBase + ry - 1]
+                        val aboveSand = world.sandOverlayRows[rowBase + ry - 1]
+                        (aboveMask and colBit) != 0 && (aboveSand and colBit) == 0
+                    }
+                    if (openAboveAtCol) {
+                        startPy = ry * 2
+                        break
+                    }
+                    // Also check if this topmost intact sub-pixel in the column is exposed on an angled left/right slope face
+                    val openSideSlope = if (colX == 0) {
+                        hasLeftOpen || isNeighborSubPixelOpen(world, blockId, tx - 1, ty, 7, ry)
+                    } else if (colX == 7) {
+                        hasRightOpen || isNeighborSubPixelOpen(world, blockId, tx + 1, ty, 0, ry)
+                    } else {
+                        val lBit = 1 shl (colX - 1)
+                        val rBit = 1 shl (colX + 1)
+                        val sMask = world.sandOverlayRows[rowBase + ry]
+                        ((rMask and lBit) != 0 && (sMask and lBit) == 0) ||
+                            ((rMask and rBit) != 0 && (sMask and rBit) == 0)
+                    }
+                    if (openSideSlope && ry <= 5) {
+                        startPy = ry * 2
+                    }
+                    break // Only the topmost intact sub-pixel of each column can start a top/slope turf cap
+                }
+                startPy
+            }
+        } else null
+
         for (subY in 0 until PIXELS_PER_BLOCK_SIDE) {
             val destroyedMask = world.pixelRows[rowBase + subY]
             val sandOverlayMask = world.sandOverlayRows[rowBase + subY]
@@ -373,49 +720,101 @@ object ChunkRenderer {
                 val isDestroyed = (destroyedMask and bit) != 0
                 val hasSandOverlay = (sandOverlayMask and bit) != 0
 
-                if (isDestroyed && !hasSandOverlay) continue
+                if (isDestroyed && !hasSandOverlay && !isCanopyEmbeddedWood) continue
+
+                val renderAsCanopyLeafBackfill = isDestroyed && !hasSandOverlay && isCanopyEmbeddedWood
+                if (renderAsCanopyLeafBackfill) {
+                    val openTopEdge = subY == 0 && isNeighborSubPixelOpen(world, BlockId.LEAVES, tx, ty - 1, subX, 7)
+                    val openBotEdge = subY == 7 && isNeighborSubPixelOpen(world, BlockId.LEAVES, tx, ty + 1, subX, 0, isBottomDirection = true)
+                    val openLeftEdge = subX == 0 && isNeighborSubPixelOpen(world, BlockId.LEAVES, tx - 1, ty, 7, subY)
+                    val openRightEdge = subX == 7 && isNeighborSubPixelOpen(world, BlockId.LEAVES, tx + 1, ty, 0, subY)
+
+                    for (dy in 0..1) {
+                        val py = subY * 2 + dy
+                        val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+                        for (dx in 0..1) {
+                            val px = subX * 2 + dx
+                            val isOutline = (dy == 0 && openTopEdge) ||
+                                (dy == 1 && openBotEdge) ||
+                                (dx == 0 && openLeftEdge) ||
+                                (dx == 1 && openRightEdge)
+                            val leafArgb = pickTexturedBlockPixel(
+                                blockId = BlockId.LEAVES,
+                                species = species,
+                                hasGrassOverlay = false,
+                                localTurfPy = -1,
+                                tx = tx,
+                                ty = ty,
+                                px = px,
+                                py = py,
+                                subX = subX,
+                                subY = subY,
+                                isPixelOutline = isOutline,
+                                isInnerRimHighlight = !isOutline && ((dy == 1 && openTopEdge) || (dx == 1 && openLeftEdge)),
+                                isInnerEdgeShadow = !isOutline && ((dy == 0 && openBotEdge) || (dx == 0 && openRightEdge)),
+                                isOpenAbove = openTopEdge,
+                                isRipeBerryBush = false,
+                                primaryArgb = rawLeafPrimary,
+                                secondaryArgb = rawLeafSecondary,
+                                accentArgb = rawLeafAccent,
+                                outlineArgb = rawOutline,
+                                berryRubyArgb = rawBerryRuby,
+                                berrySpecArgb = rawBerrySpec
+                            )
+                            scratchPixels[dstRow + px] = (0xFF shl 24) or (leafArgb and 0x00FFFFFF)
+                        }
+                    }
+                    continue
+                }
+
+                val isInternalWoodToLeafAbove = isCanopyEmbeddedWood && subY > 0 && ((world.pixelRows[rowBase + subY - 1] and bit) != 0)
+                val isInternalWoodToLeafBelow = isCanopyEmbeddedWood && subY < 7 && ((world.pixelRows[rowBase + subY + 1] and bit) != 0)
+                val isInternalWoodToLeafLeft = isCanopyEmbeddedWood && subX > 0 && ((destroyedMask and (1 shl (subX - 1))) != 0)
+                val isInternalWoodToLeafRight = isCanopyEmbeddedWood && subX < 7 && ((destroyedMask and (1 shl (subX + 1))) != 0)
 
                 val isOpenAbove = if (subY > 0) {
-                    val aboveBit = world.pixelRows[rowBase + subY - 1] and bit
-                    val aboveSand = world.sandOverlayRows[rowBase + subY - 1] and bit
-                    aboveBit != 0 && aboveSand == 0
+                    if (isCanopyEmbeddedWood) false else {
+                        val aboveBit = world.pixelRows[rowBase + subY - 1] and bit
+                        val aboveSand = world.sandOverlayRows[rowBase + subY - 1] and bit
+                        aboveBit != 0 && aboveSand == 0
+                    }
                 } else {
                     hasTopOpen || isNeighborSubPixelOpen(world, blockId, tx, ty - 1, subX, 7)
                 }
 
                 val isOpenBelow = if (subY < 7) {
-                    val belowBit = world.pixelRows[rowBase + subY + 1] and bit
-                    val belowSand = world.sandOverlayRows[rowBase + subY + 1] and bit
-                    belowBit != 0 && belowSand == 0
+                    if (isCanopyEmbeddedWood) false else {
+                        val belowBit = world.pixelRows[rowBase + subY + 1] and bit
+                        val belowSand = world.sandOverlayRows[rowBase + subY + 1] and bit
+                        belowBit != 0 && belowSand == 0
+                    }
                 } else {
                     hasBottomOpen || isNeighborSubPixelOpen(world, blockId, tx, ty + 1, subX, 0, isBottomDirection = true)
                 }
 
                 val isOpenLeft = if (subX > 0) {
-                    val lBit = 1 shl (subX - 1)
-                    (destroyedMask and lBit) != 0 && (sandOverlayMask and lBit) == 0
+                    if (isCanopyEmbeddedWood) false else {
+                        val lBit = 1 shl (subX - 1)
+                        (destroyedMask and lBit) != 0 && (sandOverlayMask and lBit) == 0
+                    }
                 } else {
                     hasLeftOpen || isNeighborSubPixelOpen(world, blockId, tx - 1, ty, 7, subY)
                 }
 
                 val isOpenRight = if (subX < 7) {
-                    val rBit = 1 shl (subX + 1)
-                    (destroyedMask and rBit) != 0 && (sandOverlayMask and rBit) == 0
+                    if (isCanopyEmbeddedWood) false else {
+                        val rBit = 1 shl (subX + 1)
+                        (destroyedMask and rBit) != 0 && (sandOverlayMask and rBit) == 0
+                    }
                 } else {
                     hasRightOpen || isNeighborSubPixelOpen(world, blockId, tx + 1, ty, 0, subY)
                 }
 
-                val isCarvedEdge = isOpenAbove || isOpenBelow || isOpenLeft || isOpenRight
-
-                val baseSubLight = world.getSubPixelLightFloat(idx, subX, subY)
-                val subLight = if (isCarvedEdge && baseSubLight > 0.35f) {
-                    (baseSubLight * 1.12f).coerceAtMost(1.0f)
-                } else {
-                    baseSubLight
-                }
+                val colStartPy = colTurfStartPy?.get(subX) ?: -1
 
                 for (dy in 0..1) {
                     val py = subY * 2 + dy
+                    val localTurfPy = if (colStartPy >= 0 && py >= colStartPy) (py - colStartPy) else -1
                     val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
                     for (dx in 0..1) {
                         val px = subX * 2 + dx
@@ -424,10 +823,16 @@ object ChunkRenderer {
                             (dx == 0 && isOpenLeft) ||
                             (dx == 1 && isOpenRight)
                         val isInnerRimHighlight = !isPixelOutline && (
-                            (dy == 1 && isOpenAbove) || (dx == 1 && isOpenLeft)
+                            (dy == 1 && isOpenAbove) ||
+                                (dx == 1 && isOpenLeft) ||
+                                (dy == 0 && isInternalWoodToLeafAbove) ||
+                                (dx == 0 && isInternalWoodToLeafLeft)
                             )
                         val isInnerEdgeShadow = !isPixelOutline && (
-                            (dy == 0 && isOpenBelow) || (dx == 0 && isOpenRight)
+                            (dy == 0 && isOpenBelow) ||
+                                (dx == 0 && isOpenRight) ||
+                                (dy == 1 && isInternalWoodToLeafBelow) ||
+                                (dx == 1 && isInternalWoodToLeafRight)
                             )
 
                         val unshadedArgb = if (hasSandOverlay && isDestroyed) {
@@ -437,40 +842,178 @@ object ChunkRenderer {
                                 else -> rawSandPrimary
                             }
                         } else {
-                            pickTexturedBlockPixel(
-                                blockId = blockId,
-                                species = species,
-                                hasGrassOverlay = hasGrassOverlay,
-                                tx = tx,
-                                ty = ty,
-                                px = px,
-                                py = py,
-                                subX = subX,
-                                subY = subY,
-                                isPixelOutline = isPixelOutline,
-                                isInnerRimHighlight = isInnerRimHighlight,
-                                isInnerEdgeShadow = isInnerEdgeShadow,
-                                isOpenAbove = isOpenAbove,
-                                isRipeBerryBush = isRipeBerryBush,
-                                primaryArgb = rawPrimary,
-                                secondaryArgb = rawSecondary,
-                                accentArgb = rawAccent,
-                                outlineArgb = rawOutline,
-                                berryRubyArgb = rawBerryRuby,
-                                berrySpecArgb = rawBerrySpec
-                            )
+                            val termBranchArgb = if (!isPixelOutline && hasTerminatingBranches) {
+                                pickTerminatingCanopyBranchArgb(
+                                    species = species,
+                                    tx = tx,
+                                    ty = ty,
+                                    px = px,
+                                    py = py,
+                                    bottomWoodCenterPx = bottomWoodCenterPx,
+                                    leftWoodCenterPy = leftWoodCenterPy,
+                                    rightWoodCenterPy = rightWoodCenterPy,
+                                    woodPrimaryArgb = rawWoodPrimary,
+                                    woodSecondaryArgb = rawWoodSecondary,
+                                    woodAccentArgb = rawWoodAccent,
+                                    outlineArgb = rawOutline
+                                )
+                            } else 0
+
+                            if (termBranchArgb != 0) {
+                                termBranchArgb
+                            } else {
+                                pickTexturedBlockPixel(
+                                    blockId = blockId,
+                                    species = species,
+                                    hasGrassOverlay = hasGrassOverlay,
+                                    localTurfPy = localTurfPy,
+                                    tx = tx,
+                                    ty = ty,
+                                    px = px,
+                                    py = py,
+                                    subX = subX,
+                                    subY = subY,
+                                    isPixelOutline = isPixelOutline,
+                                    isInnerRimHighlight = isInnerRimHighlight,
+                                    isInnerEdgeShadow = isInnerEdgeShadow,
+                                    isOpenAbove = isOpenAbove,
+                                    isRipeBerryBush = isRipeBerryBush,
+                                    primaryArgb = rawPrimary,
+                                    secondaryArgb = rawSecondary,
+                                    accentArgb = rawAccent,
+                                    outlineArgb = rawOutline,
+                                    berryRubyArgb = rawBerryRuby,
+                                    berrySpecArgb = rawBerrySpec
+                                )
+                            }
                         }
-                        scratchPixels[dstRow + px] = shadeArgbTinted(unshadedArgb, subLight, tintRgb)
+                        scratchPixels[dstRow + px] = (0xFF shl 24) or (unshadedArgb and 0x00FFFFFF)
                     }
                 }
             }
         }
     }
 
+    /**
+     * Renders tapered Y-forking terminating woody branches inside a `BlockId.LEAVES` tile wherever
+     * a vertical trunk, ascending bough, or lateral limb enters the foliage tile from an adjacent `BlockId.WOOD` tile.
+     */
+    private fun pickTerminatingCanopyBranchArgb(
+        species: Int,
+        tx: Int,
+        ty: Int,
+        px: Int,
+        py: Int,
+        bottomWoodCenterPx: Int,
+        leftWoodCenterPy: Int,
+        rightWoodCenterPy: Int,
+        woodPrimaryArgb: Int,
+        woodSecondaryArgb: Int,
+        woodAccentArgb: Int,
+        outlineArgb: Int
+    ): Int {
+        fun shadeBarkTwig(offsetFromAxis: Float, halfWidth: Float): Int {
+            if (species == 1 && ((ty * 16 + py + tx) % 5 == 0) && abs(offsetFromAxis) <= 0.6f) {
+                return outlineArgb
+            }
+            return when {
+                offsetFromAxis <= -halfWidth * 0.35f -> woodAccentArgb
+                offsetFromAxis >= halfWidth * 0.35f -> woodSecondaryArgb
+                else -> woodPrimaryArgb
+            }
+        }
+
+        // 1. Trunk or ascending bough entering from bottom edge (py = 15 upward to py = 4)
+        if (bottomWoodCenterPx >= 0 && py >= 4) {
+            val cx = bottomWoodCenterPx.toFloat()
+            if (py >= 10) {
+                // Main ascending stem from py=15 to py=10, tapering from halfWidth 2.1px to 1.3px
+                val t = (15 - py) / 5f
+                val halfW = 2.1f - 0.8f * t
+                val dx = px - cx
+                if (abs(dx) <= halfW) {
+                    return shadeBarkTwig(dx, halfW)
+                }
+            }
+            if (py in 4..11) {
+                // Left and right diverging Y-fork twigs from (cx, 11) to (cx - 4.5, 4) and (cx + 4.5, 4)
+                val forkProgress = (11 - py) / 7f
+                val twigHalfW = (1.35f - 0.65f * forkProgress).coerceAtLeast(0.65f)
+                val leftTwigX = cx - 0.6f - forkProgress * 4.2f
+                val rightTwigX = cx + 0.6f + forkProgress * 4.2f
+                val dxLeft = px - leftTwigX
+                if (abs(dxLeft) <= twigHalfW) {
+                    return shadeBarkTwig(dxLeft, twigHalfW)
+                }
+                val dxRight = px - rightTwigX
+                if (abs(dxRight) <= twigHalfW) {
+                    return shadeBarkTwig(dxRight, twigHalfW)
+                }
+            }
+        }
+
+        // 2. Lateral limb entering from left edge (px = 0 rightward to px = 11)
+        if (leftWoodCenterPy >= 0 && px <= 11) {
+            val cy = leftWoodCenterPy.toFloat()
+            if (px <= 5) {
+                val t = px / 5f
+                val halfW = 1.95f - 0.7f * t
+                val dy = py - cy
+                if (abs(dy) <= halfW) {
+                    return shadeBarkTwig(dy, halfW)
+                }
+            }
+            if (px in 4..11) {
+                val forkProgress = (px - 4) / 7f
+                val twigHalfW = (1.25f - 0.6f * forkProgress).coerceAtLeast(0.62f)
+                val upTwigY = cy - 0.4f - forkProgress * 3.6f
+                val downTwigY = cy + 0.4f + forkProgress * 3.2f
+                val dyUp = py - upTwigY
+                if (abs(dyUp) <= twigHalfW) {
+                    return shadeBarkTwig(dyUp, twigHalfW)
+                }
+                val dyDown = py - downTwigY
+                if (abs(dyDown) <= twigHalfW) {
+                    return shadeBarkTwig(dyDown, twigHalfW)
+                }
+            }
+        }
+
+        // 3. Lateral limb entering from right edge (px = 15 leftward to px = 4)
+        if (rightWoodCenterPy >= 0 && px >= 4) {
+            val cy = rightWoodCenterPy.toFloat()
+            if (px >= 10) {
+                val t = (15 - px) / 5f
+                val halfW = 1.95f - 0.7f * t
+                val dy = py - cy
+                if (abs(dy) <= halfW) {
+                    return shadeBarkTwig(dy, halfW)
+                }
+            }
+            if (px in 4..11) {
+                val forkProgress = (11 - px) / 7f
+                val twigHalfW = (1.25f - 0.6f * forkProgress).coerceAtLeast(0.62f)
+                val upTwigY = cy - 0.4f - forkProgress * 3.6f
+                val downTwigY = cy + 0.4f + forkProgress * 3.2f
+                val dyUp = py - upTwigY
+                if (abs(dyUp) <= twigHalfW) {
+                    return shadeBarkTwig(dyUp, twigHalfW)
+                }
+                val dyDown = py - downTwigY
+                if (abs(dyDown) <= twigHalfW) {
+                    return shadeBarkTwig(dyDown, twigHalfW)
+                }
+            }
+        }
+
+        return 0
+    }
+
     private fun pickTexturedBlockPixel(
         blockId: BlockId,
         species: Int,
         hasGrassOverlay: Boolean,
+        localTurfPy: Int,
         tx: Int,
         ty: Int,
         px: Int,
@@ -585,22 +1128,22 @@ object ChunkRenderer {
             }
         }
 
-        // 4. Grass Turf Overlay on Soil (stepped sunlit crest + overhanging turf blades + crisp earth shadow)
-        if (hasGrassOverlay) {
+        // 4. Grass Turf Overlay on Soil (stepped sunlit crest + overhanging turf blades + crisp earth shadow across flat & sloped tiles)
+        if (hasGrassOverlay && localTurfPy >= 0) {
             val bladeHash = (px * 5 + tx * 11) and 7
             val bladeDepth = when {
                 bladeHash <= 1 -> 5
                 bladeHash <= 4 -> 4
                 else -> 3
             }
-            if (py <= bladeDepth) {
+            if (localTurfPy <= bladeDepth) {
                 return when {
-                    isInnerRimHighlight || py == 1 -> 0xFF86EFAC.toInt() // Sunlit turf highlight
-                    py == bladeDepth -> 0xFF15803D.toInt()               // Deep turf shadow tip
-                    else -> 0xFF22C55E.toInt()                           // Vibrant meadow midtone
+                    isInnerRimHighlight || localTurfPy == 1 -> 0xFF86EFAC.toInt() // Sunlit turf highlight
+                    localTurfPy == bladeDepth -> 0xFF15803D.toInt()               // Deep turf shadow tip
+                    else -> 0xFF22C55E.toInt()                                    // Vibrant meadow midtone
                 }
             }
-            if (py == bladeDepth + 1) {
+            if (localTurfPy == bladeDepth + 1) {
                 return 0xFF3A2319.toInt() // Warm soil shadow directly under turf overhang
             }
         }
@@ -710,9 +1253,7 @@ object ChunkRenderer {
         species: Int,
         floraMeta: Int,
         tilePixelLeft: Int,
-        tilePixelTop: Int,
-        light: Float,
-        tintRgb: Int
+        tilePixelTop: Int
     ) {
         val woodKey = when (species) {
             1 -> "birch"
@@ -753,13 +1294,13 @@ object ChunkRenderer {
                 for (px in 0 until bw) {
                     val argb = bmp.getPixel(px, py)
                     if (((argb ushr 24) and 0xFF) > 100) {
-                        scratchPixels[dstRow + px] = shadeArgbTinted(argb, light, tintRgb)
+                        scratchPixels[dstRow + px] = (0xFF shl 24) or (argb and 0x00FFFFFF)
                     }
                 }
             }
         } else {
             val meta = GameRegistry.BLOCK_REGISTRY[blockId]
-            val col = shadeArgbTinted((meta?.primaryColorHex ?: 0xFF854D0EL).toInt(), light, tintRgb)
+            val col = (0xFF shl 24) or ((meta?.primaryColorHex ?: 0xFF854D0EL).toInt() and 0x00FFFFFF)
             val maxH = if (blockId == BlockId.WOOD_PLATFORM) 5 else TILE_SIZE
             for (py in 0 until maxH) {
                 val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
@@ -820,34 +1361,142 @@ object ChunkRenderer {
         }
     }
 
+    /**
+     * Renders ancient unbreakable dark monolith stone (`BlockId.PORTAL_MONOLITH`) with #14181F outlines,
+     * 4-stop obsidian-slate ashlar masonry, and subtle dull-grey runic grooves.
+     */
+    private fun rasterizePortalMonolithToChunk(
+        world: WorldBuffers,
+        tx: Int,
+        ty: Int,
+        floraMeta: Int,
+        tilePixelLeft: Int,
+        tilePixelTop: Int
+    ) {
+        val w = world.width
+        val h = world.height
+        val hasRuneInlay = (floraMeta and 0x02) != 0
+
+        fun isMonolithOrSolidNeighbor(nx: Int, ny: Int): Boolean {
+            if (nx !in 0 until w || ny !in 0 until h) return true
+            val nb = BlockId.fromInt(world.blocks[ny * w + nx])
+            return nb == BlockId.PORTAL_MONOLITH || (nb != BlockId.AIR && nb != BlockId.PORTAL_RIFT && nb != BlockId.TORCH)
+        }
+
+        val openTop = !isMonolithOrSolidNeighbor(tx, ty - 1)
+        val openBottom = !isMonolithOrSolidNeighbor(tx, ty + 1)
+        val openLeft = !isMonolithOrSolidNeighbor(tx - 1, ty)
+        val openRight = !isMonolithOrSolidNeighbor(tx + 1, ty)
+
+        val outlineRaw = 0xFF14181F.toInt()
+        val shadowRaw = 0xFF171B22.toInt()
+        val primaryRaw = 0xFF1F252F.toInt()
+        val bevelRaw = 0xFF282F3B.toInt()
+        val runeHighlightRaw = 0xFF343B46.toInt()
+
+        for (py in 0 until TILE_SIZE) {
+            val subY = py shr 1
+            val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+            for (px in 0 until TILE_SIZE) {
+                val subX = px shr 1
+                val isOuterOutline = (openTop && py == 0) ||
+                    (openBottom && py == 15) ||
+                    (openLeft && px == 0) ||
+                    (openRight && px == 15)
+
+                val isTopBevel = (openTop && py in 1..2) || (openLeft && px in 1..2 && py in 1..13)
+                val isBottomShadow = (openBottom && py in 13..14) || (openRight && px in 13..14)
+
+                // Crisp 2x2 sub-pixel ashlar seam & carved runic glyph inlay
+                val isMortarSeam = (subY == 0 || subY == 4) ||
+                    (subY < 4 && subX == ((tx * 3) and 7)) ||
+                    (subY >= 4 && subX == (((tx * 3) + 4) and 7))
+
+                val isRunePixel = hasRuneInlay && (
+                    (subX in 2..5 && (subY == 2 || subY == 5)) ||
+                        ((subX == 3 || subX == 4) && subY in 1..6)
+                    ) && !((subX == 3 || subX == 4) && (subY == 3 || subY == 4))
+
+                val rawArgb = when {
+                    isOuterOutline -> outlineRaw
+                    isRunePixel -> runeHighlightRaw
+                    isMortarSeam -> shadowRaw
+                    isTopBevel -> bevelRaw
+                    isBottomShadow -> shadowRaw
+                    ((subX + subY + tx + ty) and 3) == 0 -> bevelRaw
+                    else -> primaryRaw
+                }
+                scratchPixels[dstRow + px] = rawArgb
+            }
+        }
+    }
+
+    /**
+     * Renders the cached base 16x16 side-facing dull-grey swirling portal veil (`BlockId.PORTAL_RIFT`),
+     * emanating horizontally outward from the dark runic stone spine into a curved pixel-art leading edge.
+     */
+    private fun rasterizePortalRiftToChunk(
+        floraMeta: Int,
+        tilePixelLeft: Int,
+        tilePixelTop: Int
+    ) {
+        val distFromStone = floraMeta and 0x03 // 0 = inner tile against stone spine, 1 = outer leading tile
+        val localY = (floraMeta ushr 2) and 0x03 // 0 = bottom, 3 = top
+        val isEast = (floraMeta and 0x10) != 0
+        val outlineCol = 0xFF14181F.toInt()
+        val deepGrey = 0xFF1B1F26.toInt()
+        val midGrey = 0xFF232830.toInt()
+        val swirlGrey = 0xFF2E343E.toInt()
+        val coreGrey = 0xFF3B424E.toInt()
+
+        for (py in 0 until TILE_SIZE) {
+            val subY = py shr 1
+            val archSubY = (3 - localY) * 8 + subY // 0..31 from top of the 4-tile opening to bottom
+            val normY = (archSubY - 15.5f) / 15.5f
+            val maxOutwardSub = (14.6f - 2.8f * (normY * normY)).toInt().coerceIn(9, 15)
+            val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
+            for (px in 0 until TILE_SIZE) {
+                val subX = px shr 1
+                val localSubFromStone = if (!isEast) subX else (7 - subX)
+                val outwardSubX = distFromStone * 8 + localSubFromStone // 0..15 outward from the stone spine
+                if (outwardSubX > maxOutwardSub) continue
+
+                val isStoneJoin = outwardSubX == 0 && (if (!isEast) px == 0 else px == 15)
+                val isLeadingOutline = outwardSubX == maxOutwardSub
+                val isTopOrBottomOutline = (localY == 3 && py == 0) || (localY == 0 && py == 15)
+
+                val normOut = outwardSubX / 15f
+                val swirlWave = kotlin.math.sin(normOut * 5.2f + normY * 3.8f)
+
+                scratchPixels[dstRow + px] = when {
+                    isStoneJoin || isLeadingOutline || isTopOrBottomOutline -> outlineCol
+                    outwardSubX <= 2 || (normOut < 0.55f && swirlWave > 0.25f) -> coreGrey
+                    normOut < 0.72f && swirlWave > -0.25f -> swirlGrey
+                    outwardSubX < maxOutwardSub - 1 -> midGrey
+                    else -> deepGrey
+                }
+            }
+        }
+    }
+
     private fun rasterizeSaplingToChunk(
         tilePixelLeft: Int,
         tilePixelTop: Int,
-        species: Int,
-        light: Float,
-        tintRgb: Int
+        species: Int
     ) {
-        val outlineCol = shadeArgbTinted(0xFF14181F.toInt(), light, tintRgb)
-        val stemCol = shadeArgbTinted(0xFF92491D.toInt(), light, tintRgb)
-        val leafDark = shadeArgbTinted(
-            when (species) {
-                1 -> 0xFF15803D.toInt()
-                2 -> 0xFF115E59.toInt()
-                else -> 0xFF14532D.toInt()
-            },
-            light,
-            tintRgb
-        )
-        val leafMid = shadeArgbTinted(
-            when (species) {
-                1 -> 0xFF4ADE80.toInt()
-                2 -> 0xFF14B8A6.toInt()
-                else -> 0xFF22C55E.toInt()
-            },
-            light,
-            tintRgb
-        )
-        val leafHi = shadeArgbTinted(0xFF86EFAC.toInt(), light, tintRgb)
+        val outlineCol = 0xFF14181F.toInt()
+        val stemCol = 0xFF92491D.toInt()
+        val leafDark = when (species) {
+            1 -> 0xFF15803D.toInt()
+            2 -> 0xFF115E59.toInt()
+            else -> 0xFF14532D.toInt()
+        }
+        val leafMid = when (species) {
+            1 -> 0xFF4ADE80.toInt()
+            2 -> 0xFF14B8A6.toInt()
+            else -> 0xFF22C55E.toInt()
+        }
+        val leafHi = 0xFF86EFAC.toInt()
 
         fun put(px: Int, py: Int, argb: Int) {
             if (px !in 0 until TILE_SIZE || py !in 0 until TILE_SIZE) return
@@ -899,8 +1548,7 @@ object ChunkRenderer {
         blockId: BlockId,
         species: Int,
         tilePixelLeft: Int,
-        tilePixelTop: Int,
-        tintRgb: Int
+        tilePixelTop: Int
     ) {
         val craftedPx = FurnitureAtlasRenderer.getCraftedBlock16x16Pixels(blockId, species)
         val rowBase = idx * PIXELS_PER_BLOCK_SIDE
@@ -914,7 +1562,6 @@ object ChunkRenderer {
                 val isDestroyed = (destroyedMask and bit) != 0
                 val hasSand = (sandMask and bit) != 0
                 if (isDestroyed && !hasSand) continue
-                val subLight = world.getSubPixelLightFloat(idx, subX, subY)
                 for (dy in 0..1) {
                     val py = subY * 2 + dy
                     val dstRow = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
@@ -926,7 +1573,7 @@ object ChunkRenderer {
                             craftedPx[py * 16 + px]
                         }
                         if (((argb ushr 24) and 0xFF) > 60) {
-                            scratchPixels[dstRow + px] = shadeArgbTinted(argb, subLight, tintRgb)
+                            scratchPixels[dstRow + px] = (0xFF shl 24) or (argb and 0x00FFFFFF)
                         }
                     }
                 }
@@ -951,8 +1598,7 @@ object ChunkRenderer {
         tx: Int,
         ty: Int,
         tilePixelLeft: Int,
-        tilePixelTop: Int,
-        tintRgb: Int
+        tilePixelTop: Int
     ) {
         if (ty <= 1 || ty >= world.height - 2) return
         if (world.fluids[idx] > 0.1f || WallId.fromInt(world.walls[idx]) != WallId.NONE) return
@@ -966,22 +1612,22 @@ object ChunkRenderer {
         val hasGrass = WorldEngine.hasGrassOverlay(world, belowIdx)
         if (!hasGrass &&
             belowBlock != BlockId.GRASS &&
-            belowBlock != BlockId.DIRT &&
             belowBlock != BlockId.SAND &&
             belowBlock != BlockId.SNOW &&
             belowBlock != BlockId.FUNGAL_SOIL
         ) return
 
+        val opaqueArgbMask = 0xFF shl 24
         fun fillRect(x0: Int, y0: Int, w: Int, h: Int, argb: Int) {
+            val unlitArgb = opaqueArgbMask or (argb and 0x00FFFFFF)
             for (dy in 0 until h) {
                 val py = y0 + dy
                 if (py !in 0 until TILE_SIZE) continue
+                val rowOff = (tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft
                 for (dx in 0 until w) {
                     val px = x0 + dx
                     if (px !in 0 until TILE_SIZE) continue
-                    val subLight = world.getSubPixelLightFloat(idx, px shr 1, py shr 1)
-                    scratchPixels[(tilePixelTop + py) * CHUNK_SIZE_PX + tilePixelLeft + px] =
-                        shadeArgbTinted(argb, subLight, tintRgb)
+                    scratchPixels[rowOff + px] = unlitArgb
                 }
             }
         }
@@ -991,8 +1637,8 @@ object ChunkRenderer {
         val sub = (h ushr 8) % 16
         val centerDist = abs(tx - world.width / 2)
 
-        // 1. Grasslands & Verdant Woodland Floor
-        if (hasGrass || belowBlock == BlockId.GRASS || (belowBlock == BlockId.DIRT && ty <= world.surfaceHeights[tx])) {
+        // 1. Grasslands & Verdant Woodland Floor (only on tiles where grass has actually grown)
+        if (hasGrass || belowBlock == BlockId.GRASS) {
             val surfaceBiome = WorldEngine.getBiomeAtTile(tx, ty, world.width, world.height, world.desertOnWest)
             val isGrasslands = surfaceBiome == BiomeId.GRASSLANDS
             if (roll >= (if (isGrasslands) 84 else 66)) return
@@ -1126,93 +1772,6 @@ object ChunkRenderer {
     }
 
     /**
-     * Smooth GPU-interpolated bilinear viewport lightmap pass matching web `renderViewportLightmapPass`.
-     * Writes 1 shadow pixel per visible tile into a reusable ARGB_8888 Bitmap and upscales with FilterQuality.Low.
-     */
-    fun DrawScope.drawViewportLightmapPass(
-        world: WorldBuffers,
-        camLeftWorldX: Float,
-        camTopWorldY: Float,
-        scale: Float,
-        startTx: Int,
-        endTx: Int,
-        startTy: Int,
-        endTy: Int,
-        sunBrightness: Float
-    ) {
-        val clampedStartTx = startTx.coerceIn(0, world.width - 1)
-        val clampedEndTx = endTx.coerceIn(clampedStartTx, world.width - 1)
-        val clampedStartTy = startTy.coerceIn(0, world.height - 1)
-        val clampedEndTy = endTy.coerceIn(clampedStartTy, world.height - 1)
-
-        val lmW = (clampedEndTx - clampedStartTx + 1).coerceIn(1, MAX_LM_W)
-        val lmH = (clampedEndTy - clampedStartTy + 1).coerceIn(1, MAX_LM_H)
-
-        var bmp = lightmapBitmap
-        var pxBuf = lightmapPixels
-        if (bmp == null || pxBuf == null) {
-            bmp = Bitmap.createBitmap(MAX_LM_W, MAX_LM_H, Bitmap.Config.ARGB_8888)
-            pxBuf = IntArray(MAX_LM_W * MAX_LM_H)
-            lightmapBitmap = bmp
-            lightmapPixels = pxBuf
-        }
-
-        val minSun = max(0.22f, sunBrightness)
-        for (ly in 0 until lmH) {
-            val ty = clampedStartTy + ly
-            val worldRow = ty * world.width
-            val lmRow = ly * MAX_LM_W
-            for (lx in 0 until lmW) {
-                val tx = clampedStartTx + lx
-                val idx = worldRow + tx
-                val blockId = BlockId.fromInt(world.blocks[idx])
-                val wallId = WallId.fromInt(world.walls[idx])
-                val surfY = world.surfaceHeights[tx]
-                val isOpenBackdrop = wallId == WallId.NONE
-                val isSkyBackdrop = isOpenBackdrop && ty <= surfY + 3
-
-                if ((blockId == BlockId.AIR && isSkyBackdrop) || blockId == BlockId.BEDROCK) {
-                    pxBuf[lmRow + lx] = 0
-                    continue
-                }
-
-                val refLight = if (isSkyBackdrop) minSun else 1.0f
-                val lightVal = world.lightLevels[idx]
-                if (lightVal >= refLight - 0.015f) {
-                    pxBuf[lmRow + lx] = 0
-                    continue
-                }
-
-                val norm = (lightVal / refLight).coerceIn(0f, 1f)
-                // Soft blend on top of already sub-pixel shaded chunks; keep open un-walled cavern backdrop visible
-                val shadowAlpha = if (blockId == BlockId.AIR && isOpenBackdrop) {
-                    ((1f - norm) * 0.26f).coerceIn(0f, 0.34f)
-                } else {
-                    ((1f - norm) * 0.58f).coerceIn(0f, 0.72f)
-                }
-                val alphaByte = (shadowAlpha * 255f).toInt().coerceIn(0, 255)
-                pxBuf[lmRow + lx] = (alphaByte shl 24) or (5 shl 16) or (8 shl 8) or 14
-            }
-        }
-
-        bmp.setPixels(pxBuf, 0, MAX_LM_W, 0, 0, lmW, lmH)
-
-        val dstX = ((clampedStartTx * TILE_SIZE - camLeftWorldX) * scale).roundToInt()
-        val dstY = ((clampedStartTy * TILE_SIZE - camTopWorldY) * scale).roundToInt()
-        val dstEndX = (((clampedStartTx + lmW) * TILE_SIZE - camLeftWorldX) * scale).roundToInt()
-        val dstEndY = (((clampedStartTy + lmH) * TILE_SIZE - camTopWorldY) * scale).roundToInt()
-
-        drawImage(
-            image = bmp.asImageBitmap(),
-            srcOffset = IntOffset.Zero,
-            srcSize = IntSize(lmW, lmH),
-            dstOffset = IntOffset(dstX, dstY),
-            dstSize = IntSize(max(1, dstEndX - dstX), max(1, dstEndY - dstY)),
-            filterQuality = FilterQuality.Low
-        )
-    }
-
-    /**
      * Renders 4-stage pixel-art cracks & hit-shake flash over damaged player-placed blocks & furniture props.
      */
     fun DrawScope.drawWholeBlockDamageOverlays(
@@ -1276,22 +1835,28 @@ object ChunkRenderer {
     }
 
     private fun shadeArgb(argb: Int, light: Float): Int {
-        val l = light.coerceIn(0.07f, 1.0f).pow(0.84f)
-        val r = (((argb ushr 16) and 0xFF) * l).toInt().coerceIn(0, 255)
-        val g = (((argb ushr 8) and 0xFF) * l).toInt().coerceIn(0, 255)
-        val b = ((argb and 0xFF) * l).toInt().coerceIn(0, 255)
-        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        val lutIdx = (light * 255f).toInt().coerceIn(0, 255)
+        val l256 = LIGHT_GAMMA_LUT[lutIdx]
+        val r = (((argb ushr 16) and 0xFF) * l256) shr 8
+        val g = (((argb ushr 8) and 0xFF) * l256) shr 8
+        val b = ((argb and 0xFF) * l256) shr 8
+        return (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
     }
 
     private fun shadeArgbTinted(argb: Int, light: Float, tintRgb: Int): Int {
-        val l = light.coerceIn(0.07f, 1.0f).pow(0.82f)
-        val tr = ((tintRgb ushr 16) and 0xFF) / 255f
-        val tg = ((tintRgb ushr 8) and 0xFF) / 255f
-        val tb = (tintRgb and 0xFF) / 255f
-        val r = (((argb ushr 16) and 0xFF) * l * (0.82f + 0.18f * tr)).toInt().coerceIn(0, 255)
-        val g = (((argb ushr 8) and 0xFF) * l * (0.82f + 0.18f * tg)).toInt().coerceIn(0, 255)
-        val b = ((argb and 0xFF) * l * (0.82f + 0.18f * tb)).toInt().coerceIn(0, 255)
-        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        val lutIdx = (light * 255f).toInt().coerceIn(0, 255)
+        val l256 = LIGHT_GAMMA_LUT[lutIdx]
+        // Fixed-point (0..256) tint multiplier: 0.72 + 0.28 * (tintChannel / 255) ≈ (184 + ((tintChannel * 72) shr 8))
+        val tr256 = 184 + ((((tintRgb ushr 16) and 0xFF) * 72) shr 8)
+        val tg256 = 184 + ((((tintRgb ushr 8) and 0xFF) * 72) shr 8)
+        val tb256 = 184 + (((tintRgb and 0xFF) * 72) shr 8)
+        val mulR = (l256 * tr256) shr 8
+        val mulG = (l256 * tg256) shr 8
+        val mulB = (l256 * tb256) shr 8
+        val r = (((argb ushr 16) and 0xFF) * mulR) shr 8
+        val g = (((argb ushr 8) and 0xFF) * mulG) shr 8
+        val b = ((argb and 0xFF) * mulB) shr 8
+        return (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
     }
 
     /**
@@ -1340,15 +1905,23 @@ object ChunkRenderer {
         enemy: EnemyEntity,
         camX: Float,
         camY: Float,
-        scale: Float
+        scale: Float,
+        lightLevel: Float = 1f
     ) {
         val isHitFlash = enemy.hitFlashMs > 0L
+        val shade = if (isHitFlash) 1f else lightLevel.coerceIn(0.12f, 1f).pow(0.82f)
+        fun shadeCol(c: Color): Color = if (isHitFlash) c else Color(
+            red = (c.red * shade).coerceIn(0f, 1f),
+            green = (c.green * shade).coerceIn(0f, 1f),
+            blue = (c.blue * shade).coerceIn(0f, 1f),
+            alpha = c.alpha
+        )
         val outlineCol = Color(0xFF14181F)
-        val darkCol = if (isHitFlash) Color(0xFFF59E0B) else Color(enemy.darkColorHex)
-        val secCol = if (isHitFlash) Color(0xFFFDE68A) else Color(enemy.secondaryColorHex)
-        val priCol = if (isHitFlash) Color(0xFFFFFDF7) else Color(enemy.primaryColorHex)
-        val accCol = if (isHitFlash) Color(0xFFFFFFFF) else Color(enemy.accentColorHex)
-        val creamCol = Color(0xFFFEF3C7)
+        val darkCol = if (isHitFlash) Color(0xFFF59E0B) else shadeCol(Color(enemy.darkColorHex))
+        val secCol = if (isHitFlash) Color(0xFFFDE68A) else shadeCol(Color(enemy.secondaryColorHex))
+        val priCol = if (isHitFlash) Color(0xFFFFFDF7) else shadeCol(Color(enemy.primaryColorHex))
+        val accCol = if (isHitFlash) Color(0xFFFFFFFF) else shadeCol(Color(enemy.accentColorHex))
+        val creamCol = shadeCol(Color(0xFFFEF3C7))
         val specCol = Color(0xFFFFFDF7)
 
         val footX = (enemy.x + enemy.width * 0.5f + enemy.shakeOffsetX - camX) * scale

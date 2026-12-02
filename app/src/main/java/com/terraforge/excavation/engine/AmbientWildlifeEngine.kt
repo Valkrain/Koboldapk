@@ -422,7 +422,8 @@ object AmbientWildlifeEngine {
         camTopWorldY: Float,
         scale: Float,
         viewWorldW: Float,
-        viewWorldH: Float
+        viewWorldH: Float,
+        world: WorldBuffers? = null
     ) {
         if (critters.isEmpty()) return
         val camCenterX = camLeftWorldX + viewWorldW * 0.5f
@@ -438,11 +439,35 @@ object AmbientWildlifeEngine {
             val basePx = round(c.x)
             val basePy = round(c.y)
 
+            val isBioluminescent = c.kind == AmbientCritterKind.FIREFLY ||
+                c.kind == AmbientCritterKind.CRYSTAL_MOTH ||
+                c.kind == AmbientCritterKind.SPORE_DRIFTER ||
+                c.kind == AmbientCritterKind.EMBER_WISP
+
+            val critterShade = if (isBioluminescent || world == null) {
+                1.0f
+            } else {
+                val tx = floor(c.x / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
+                val ty = floor(c.y / TILE_SIZE).toInt().coerceIn(0, world.height - 1)
+                val idx = ty * world.width + tx
+                world.getEffectiveTileLight(idx, tx, ty).coerceIn(0.16f, 1.0f).pow(0.80f)
+            }
+
             fun pxRect(dx: Float, dy: Float, w: Float, h: Float, col: Color) {
                 val sx = (basePx + dx - camLeftWorldX) * scale
                 val sy = (basePy + dy - camTopWorldY) * scale
+                val shadedCol = if (col == OUTLINE_COLOR || critterShade >= 0.99f) {
+                    col.copy(alpha = (col.alpha * a).coerceIn(0f, 1f))
+                } else {
+                    Color(
+                        red = (col.red * critterShade).coerceIn(0f, 1f),
+                        green = (col.green * critterShade).coerceIn(0f, 1f),
+                        blue = (col.blue * critterShade).coerceIn(0f, 1f),
+                        alpha = (col.alpha * a).coerceIn(0f, 1f)
+                    )
+                }
                 drawRect(
-                    color = col.copy(alpha = (col.alpha * a).coerceIn(0f, 1f)),
+                    color = shadedCol,
                     topLeft = Offset(sx, sy),
                     size = Size(w * scale, h * scale)
                 )

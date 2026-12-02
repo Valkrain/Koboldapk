@@ -209,12 +209,23 @@ private fun InventoryAndCraftingTab(
                 }
                 val heldSlot = uiState.inventory.getOrNull(uiState.selectedHotbarIdx)
                 val heldItemDef = heldSlot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
-                val heldToolBmp = remember(heldItemDef?.id) {
-                    heldItemDef?.spriteAssetPath?.let { AssetSpriteManager.loadImageBitmap(context, it) }
+                val stowedBackDef = remember(uiState.inventory, uiState.selectedHotbarIdx) {
+                    (0 until 7).firstNotNullOfOrNull { idx ->
+                        if (idx == uiState.selectedHotbarIdx) null
+                        else {
+                            val s = uiState.inventory.getOrNull(idx)
+                            val def = s?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
+                            if (def != null && (def.category == ItemCategory.PICKAXE ||
+                                    def.category == ItemCategory.AXE ||
+                                    def.category == ItemCategory.SWORD ||
+                                    def.category == ItemCategory.UTILITY_TOOL)
+                            ) def else null
+                        }
+                    }
                 }
                 Box(
                     modifier = Modifier
-                        .size(width = 64.dp, height = 84.dp)
+                        .size(width = 70.dp, height = 84.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color(0xFF1A110B))
                         .border(1.5.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(8.dp))
@@ -224,29 +235,25 @@ private fun InventoryAndCraftingTab(
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         if (characterSheet != null) {
-                            drawCharacterFrame(
-                                sheet = characterSheet,
-                                animState = CharacterAnimationState.IDLE,
-                                frameIndex = dollFrame,
-                                footCenterX = size.width * 0.48f,
-                                footBottomY = size.height * 0.90f,
-                                drawWidthPx = size.height * 0.44f,
-                                drawHeightPx = size.height * 0.86f,
-                                facing = dollFacing
-                            )
-                        }
-                        if (heldToolBmp != null) {
-                            val tSz = (size.width * 0.34f).roundToInt().coerceAtLeast(12)
-                            val tx = (size.width * 0.48f + dollFacing * (size.width * 0.14f) - tSz * 0.5f).roundToInt()
-                            val ty = (size.height * 0.48f - tSz * 0.5f).roundToInt()
-                            drawImage(
-                                image = heldToolBmp,
-                                srcOffset = IntOffset.Zero,
-                                srcSize = IntSize(heldToolBmp.width, heldToolBmp.height),
-                                dstOffset = IntOffset(tx, ty),
-                                dstSize = IntSize(tSz, tSz),
-                                filterQuality = FilterQuality.None
-                            )
+                            val spriteH = size.height * 0.84f
+                            val spriteW = spriteH * (com.terraforge.excavation.engine.BeastfolkSpriteEngine.CELL_W.toFloat() / com.terraforge.excavation.engine.BeastfolkSpriteEngine.CELL_H.toFloat())
+                            with(com.terraforge.excavation.engine.BeastfolkSpriteEngine) {
+                                drawBeastfolkWithEquipment(
+                                    sheet = characterSheet,
+                                    customization = uiState.characterCustomization,
+                                    equippedArmor = uiState.player.equippedArmor,
+                                    animState = CharacterAnimationState.IDLE,
+                                    frameIndex = dollFrame,
+                                    footCenterX = size.width * 0.48f,
+                                    footBottomY = size.height * 0.90f,
+                                    drawWidthPx = spriteW,
+                                    drawHeightPx = spriteH,
+                                    facing = dollFacing,
+                                    activeItem = heldItemDef,
+                                    activeFluidPayload = heldSlot?.fluidPayload,
+                                    stowedBackItem = stowedBackDef
+                                )
+                            }
                         }
                     }
                     Text(

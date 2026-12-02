@@ -53,6 +53,33 @@ private data class ArmorPreviewKit(
 private val PREVIEW_KITS = listOf(
     ArmorPreviewKit("base", "Base Look", null),
     ArmorPreviewKit(
+        "oak",
+        "Oak Set",
+        EquippedArmorState(
+            head = InventorySlot("oak_helm", 1),
+            chest = InventorySlot("oak_chestplate", 1),
+            legs = InventorySlot("oak_greaves", 1)
+        )
+    ),
+    ArmorPreviewKit(
+        "birch",
+        "Birch Set",
+        EquippedArmorState(
+            head = InventorySlot("birch_helm", 1),
+            chest = InventorySlot("birch_chestplate", 1),
+            legs = InventorySlot("birch_greaves", 1)
+        )
+    ),
+    ArmorPreviewKit(
+        "ironwood",
+        "Ironwood",
+        EquippedArmorState(
+            head = InventorySlot("ironwood_helm", 1),
+            chest = InventorySlot("ironwood_chestplate", 1),
+            legs = InventorySlot("ironwood_greaves", 1)
+        )
+    ),
+    ArmorPreviewKit(
         "iron",
         "Iron Set",
         EquippedArmorState(
@@ -81,6 +108,20 @@ private val PREVIEW_KITS = listOf(
     )
 )
 
+private data class ToolPreviewOption(
+    val id: String,
+    val label: String,
+    val activeItemId: String?,
+    val stowedBackItemId: String?
+)
+
+private val PREVIEW_TOOLS = listOf(
+    ToolPreviewOption("pick", "Pickaxe", "iron_pickaxe", "copper_greatsword"),
+    ToolPreviewOption("sword", "Blade", "cryo_frostblade", "iron_pickaxe"),
+    ToolPreviewOption("axe", "Wood Axe", "wooden_axe", "wooden_pickaxe"),
+    ToolPreviewOption("none", "Unarmed", null, null)
+)
+
 @Composable
 fun CharacterCreatorScreen(
     initialCustomization: CharacterCustomization,
@@ -92,6 +133,7 @@ fun CharacterCreatorScreen(
     var isPlaying by remember { mutableStateOf(true) }
     var facing by remember { mutableIntStateOf(1) }
     var previewKitId by remember { mutableStateOf("base") }
+    var previewToolId by remember { mutableStateOf("pick") }
     var frameIndex by remember { mutableIntStateOf(0) }
 
     BackHandler {
@@ -100,6 +142,9 @@ fun CharacterCreatorScreen(
 
     val activeKit = remember(previewKitId) {
         PREVIEW_KITS.find { it.id == previewKitId } ?: PREVIEW_KITS.first()
+    }
+    val activeToolPreview = remember(previewToolId) {
+        PREVIEW_TOOLS.find { it.id == previewToolId } ?: PREVIEW_TOOLS.first()
     }
 
     val context = LocalContext.current
@@ -237,11 +282,15 @@ fun CharacterCreatorScreen(
                         ) {
                             CharacterPreviewStageColumn(
                                 sheet = sheet,
+                                draft = draft,
+                                equippedArmor = activeKit.equippedArmor,
+                                activePreviewTool = activeToolPreview,
                                 animState = animState,
                                 frameIndex = frameIndex,
                                 facing = facing,
                                 isPlaying = isPlaying,
                                 previewKitId = previewKitId,
+                                previewToolId = previewToolId,
                                 onToggleFacing = { facing = if (facing == 1) -1 else 1 },
                                 onTogglePlaying = { isPlaying = !isPlaying },
                                 onSelectAnim = {
@@ -249,6 +298,7 @@ fun CharacterCreatorScreen(
                                     isPlaying = true
                                 },
                                 onSelectKit = { previewKitId = it },
+                                onSelectTool = { previewToolId = it },
                                 modifier = Modifier
                                     .weight(0.44f)
                                     .fillMaxHeight()
@@ -259,6 +309,7 @@ fun CharacterCreatorScreen(
                                 activeTab = activeTab,
                                 onSelectTab = { activeTab = it },
                                 onUpdateDraft = { draft = it },
+                                onClearArmorPreview = { previewKitId = "base" },
                                 modifier = Modifier
                                     .weight(0.56f)
                                     .fillMaxHeight()
@@ -271,11 +322,15 @@ fun CharacterCreatorScreen(
                         ) {
                             CharacterPreviewStageColumn(
                                 sheet = sheet,
+                                draft = draft,
+                                equippedArmor = activeKit.equippedArmor,
+                                activePreviewTool = activeToolPreview,
                                 animState = animState,
                                 frameIndex = frameIndex,
                                 facing = facing,
                                 isPlaying = isPlaying,
                                 previewKitId = previewKitId,
+                                previewToolId = previewToolId,
                                 onToggleFacing = { facing = if (facing == 1) -1 else 1 },
                                 onTogglePlaying = { isPlaying = !isPlaying },
                                 onSelectAnim = {
@@ -283,6 +338,7 @@ fun CharacterCreatorScreen(
                                     isPlaying = true
                                 },
                                 onSelectKit = { previewKitId = it },
+                                onSelectTool = { previewToolId = it },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(0.46f)
@@ -293,6 +349,7 @@ fun CharacterCreatorScreen(
                                 activeTab = activeTab,
                                 onSelectTab = { activeTab = it },
                                 onUpdateDraft = { draft = it },
+                                onClearArmorPreview = { previewKitId = "base" },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(0.54f)
@@ -308,20 +365,32 @@ fun CharacterCreatorScreen(
 @Composable
 private fun CharacterPreviewStageColumn(
     sheet: androidx.compose.ui.graphics.ImageBitmap?,
+    draft: CharacterCustomization,
+    equippedArmor: EquippedArmorState?,
+    activePreviewTool: ToolPreviewOption,
     animState: CharacterAnimationState,
     frameIndex: Int,
     facing: Int,
     isPlaying: Boolean,
     previewKitId: String,
+    previewToolId: String,
     onToggleFacing: () -> Unit,
     onTogglePlaying: () -> Unit,
     onSelectAnim: (CharacterAnimationState) -> Unit,
     onSelectKit: (String) -> Unit,
+    onSelectTool: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val activeHeldDef = remember(activePreviewTool.activeItemId) {
+        activePreviewTool.activeItemId?.let { GameRegistry.ITEM_REGISTRY[it] }
+    }
+    val stowedBackDef = remember(activePreviewTool.stowedBackItemId) {
+        activePreviewTool.stowedBackItemId?.let { GameRegistry.ITEM_REGISTRY[it] }
+    }
+
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         // Animated Stage Box
         Box(
@@ -333,25 +402,39 @@ private fun CharacterPreviewStageColumn(
                 .border(1.5.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(16.dp))
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val footY = size.height * 0.84f
+                val footY = size.height * 0.85f
                 drawOval(
                     color = Color(0x3824170F),
                     topLeft = Offset(size.width * 0.5f - 48.dp.toPx(), footY - 6.dp.toPx()),
                     size = Size(96.dp.toPx(), 16.dp.toPx())
                 )
                 if (sheet != null) {
-                    val spriteH = (size.height * 0.72f).coerceAtMost(175.dp.toPx())
-                    val spriteW = spriteH * 0.5f
-                    drawCharacterFrame(
-                        sheet = sheet,
-                        animState = animState,
-                        frameIndex = frameIndex,
-                        footCenterX = size.width * 0.5f,
-                        footBottomY = footY,
-                        drawWidthPx = spriteW,
-                        drawHeightPx = spriteH,
-                        facing = facing
-                    )
+                    val spriteH = (size.height * 0.74f).coerceAtMost(175.dp.toPx())
+                    val spriteW = spriteH * (com.terraforge.excavation.engine.BeastfolkSpriteEngine.CELL_W.toFloat() / com.terraforge.excavation.engine.BeastfolkSpriteEngine.CELL_H.toFloat())
+                    val isSlash = animState == CharacterAnimationState.SLASH
+                    val slashProgress = if (isSlash) {
+                        (frameIndex.toFloat() / (animState.frames - 1).coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    with(com.terraforge.excavation.engine.BeastfolkSpriteEngine) {
+                        drawBeastfolkWithEquipment(
+                            sheet = sheet,
+                            customization = draft,
+                            equippedArmor = equippedArmor,
+                            animState = animState,
+                            frameIndex = frameIndex,
+                            footCenterX = size.width * 0.5f,
+                            footBottomY = footY,
+                            drawWidthPx = spriteW,
+                            drawHeightPx = spriteH,
+                            facing = facing,
+                            activeItem = activeHeldDef,
+                            stowedBackItem = stowedBackDef,
+                            isSwinging = isSlash,
+                            aimAngleRad = if (facing >= 0) 0f else kotlin.math.PI.toFloat(),
+                            easedSwingPhase = slashProgress,
+                            lungeImpulse = if (isSlash) kotlin.math.sin(slashProgress * kotlin.math.PI.toFloat()) else 0f
+                        )
+                    }
                 }
             }
 
@@ -419,7 +502,7 @@ private fun CharacterPreviewStageColumn(
                 val active = animState == state
                 Surface(
                     modifier = Modifier
-                        .heightIn(min = 36.dp)
+                        .heightIn(min = 34.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { onSelectAnim(state) },
                     shape = RoundedCornerShape(8.dp),
@@ -427,7 +510,7 @@ private fun CharacterPreviewStageColumn(
                     border = BorderStroke(1.dp, TerraForgeColors.LeatherBorder)
                 ) {
                     Box(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -448,15 +531,16 @@ private fun CharacterPreviewStageColumn(
             color = TerraForgeColors.InkSecondary
         )
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             PREVIEW_KITS.forEach { kit ->
                 val active = previewKitId == kit.id
                 Surface(
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 36.dp)
+                        .heightIn(min = 34.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { onSelectKit(kit.id) },
                     shape = RoundedCornerShape(8.dp),
@@ -464,11 +548,44 @@ private fun CharacterPreviewStageColumn(
                     border = BorderStroke(1.dp, TerraForgeColors.LeatherBorder)
                 ) {
                     Box(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = kit.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) TerraForgeColors.CreamHighlight else TerraForgeColors.InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // Held Tool & Stowed Back Gear Preview Strip
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            PREVIEW_TOOLS.forEach { toolOpt ->
+                val active = previewToolId == toolOpt.id
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onSelectTool(toolOpt.id) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (active) TerraForgeColors.WaxRuby else TerraForgeColors.ParchmentSlot,
+                    border = BorderStroke(1.dp, TerraForgeColors.LeatherBorder)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = toolOpt.label,
                             style = MaterialTheme.typography.labelSmall,
                             color = if (active) TerraForgeColors.CreamHighlight else TerraForgeColors.InkPrimary,
                             maxLines = 1,
@@ -487,6 +604,7 @@ private fun CharacterPartsAndColorsPanel(
     activeTab: String,
     onSelectTab: (String) -> Unit,
     onUpdateDraft: (CharacterCustomization) -> Unit,
+    onClearArmorPreview: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -540,6 +658,114 @@ private fun CharacterPartsAndColorsPanel(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                // Quick Species & Archetype Presets Strip
+                item(key = "species_archetype_presets") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = TerraForgeColors.ParchmentSlot,
+                        border = BorderStroke(1.dp, TerraForgeColors.LeatherBorder.copy(alpha = 0.85f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Species & Archetype Presets",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TerraForgeColors.InkPrimary
+                                )
+                                Text(
+                                    text = "Mix & Match Below",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TerraForgeColors.InkSecondary
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CharacterCatalog.CHARACTER_ARCHETYPE_PRESETS.forEach { preset ->
+                                    val isPresetActive = draft.parts["head_snout_eye"] == preset.parts["head_snout_eye"] &&
+                                        draft.parts["tail"] == preset.parts["tail"] &&
+                                        draft.parts["torso_kilt_collar"] == preset.parts["torso_kilt_collar"]
+                                    val furSwatch = CharacterCatalog.FUR_PALETTES.find { it.id == preset.furPaletteId }?.ramp
+                                    val clothSwatch = CharacterCatalog.CLOTH_PALETTES.find { it.id == preset.clothPaletteId }?.ramp
+
+                                    Surface(
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                onClearArmorPreview()
+                                                onUpdateDraft(
+                                                    CharacterCustomization(
+                                                        furPaletteId = preset.furPaletteId,
+                                                        clothPaletteId = preset.clothPaletteId,
+                                                        armorPaletteId = preset.armorPaletteId,
+                                                        fxPaletteId = preset.fxPaletteId,
+                                                        parts = preset.parts
+                                                    )
+                                                )
+                                            }
+                                            .testTag("creator_preset_${preset.id}"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isPresetActive) TerraForgeColors.WaxRuby else TerraForgeColors.ParchmentSurface,
+                                        border = BorderStroke(1.dp, TerraForgeColors.LeatherBorder)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .size(width = 10.dp, height = 28.dp)
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .border(0.8.dp, TerraForgeColors.LeatherBorder, RoundedCornerShape(4.dp))
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .fillMaxWidth()
+                                                        .background(Color(furSwatch?.lightHex ?: 0xFFFACC15))
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .fillMaxWidth()
+                                                        .background(Color(clothSwatch?.midHex ?: 0xFF822733))
+                                                )
+                                            }
+                                            Column {
+                                                Text(
+                                                    text = preset.label,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isPresetActive) TerraForgeColors.CreamHighlight else TerraForgeColors.InkPrimary
+                                                )
+                                                Text(
+                                                    text = preset.subtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (isPresetActive) TerraForgeColors.CreamHighlight.copy(alpha = 0.85f) else TerraForgeColors.InkSecondary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 items(CharacterCatalog.CHARACTER_PART_SLOTS, key = { it.slot.key }) { slotSpec ->
                     val currentVariantId = draft.parts[slotSpec.slot.key] ?: slotSpec.variants.first().id
                     val currentVariant = slotSpec.variants.find { it.id == currentVariantId }
@@ -583,6 +809,9 @@ private fun CharacterPartsAndColorsPanel(
                                             .heightIn(min = 36.dp)
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
+                                                if (slotSpec.armorSlotBinding != null) {
+                                                    onClearArmorPreview()
+                                                }
                                                 onUpdateDraft(
                                                     draft.copy(
                                                         parts = draft.parts + (slotSpec.slot.key to variant.id)

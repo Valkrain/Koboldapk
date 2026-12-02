@@ -24,11 +24,25 @@ class WorldBuffers(
     val lightLevels = FloatArray(totalTiles) { 1f }
     val subPixelLight = ByteArray(totalTiles * PIXELS_PER_FULL_BLOCK) { -1 }
     val tileLightColorRgb = IntArray(totalTiles) { 0xFFFDF8 }
+    val tileLitSunBrightness = FloatArray(totalTiles) { -1f }
+    val chunkBakedSunBrightness = FloatArray(CHUNKS_X * CHUNKS_Y) { -1f }
+    var currentSunBrightness: Float = 1.0f
+    var currentSkyTintRgb: Int = 0xFFFDF8
     val explored = IntArray(totalTiles)
     val dirtyChunks = BooleanArray(CHUNKS_X * CHUNKS_Y) { true }
+    val geometryDirtyChunks = BooleanArray(CHUNKS_X * CHUNKS_Y) { true }
     var subPixelLightingDirty: Boolean = true
-    val activeVolumetricShafts = ArrayList<VolumetricLightShaft>(48)
-    val activeVolumetricEmitters = ArrayList<VolumetricPointEmitter>(32)
+
+    // Wake-driven active physics bitsets for runtime sand and cellular fluid simulation
+    val activePhysicsTiles = BooleanArray(totalTiles)
+    val activePhysicsRowCounts = IntArray(height)
+    var activePhysicsTotalCount: Int = 0
+    val fluidMovedThisTick = BooleanArray(totalTiles)
+
+    @Volatile
+    var activeVolumetricShafts: List<VolumetricLightShaft> = emptyList()
+    @Volatile
+    var activeVolumetricEmitters: List<VolumetricPointEmitter> = emptyList()
 
     var seed: Int = 42815
     var desertOnWest: Boolean = true
@@ -36,10 +50,127 @@ class WorldBuffers(
     var spawnY: Float = 55f * TILE_SIZE
     val edgePortals = mutableListOf<MapEdgePortalReservation>()
 
+    fun wakePhysicsTile(tx: Int, ty: Int) {
+        if (tx !in 1 until (width - 1) || ty !in 1 until (height - 1)) return
+        val idx = ty * width + tx
+        if (!activePhysicsTiles[idx]) {
+            activePhysicsTiles[idx] = true
+            activePhysicsRowCounts[ty]++
+            activePhysicsTotalCount++
+        }
+    }
+
+    fun sleepPhysicsTile(tx: Int, ty: Int) {
+        if (tx !in 0 until width || ty !in 0 until height) return
+        val idx = ty * width + tx
+        if (activePhysicsTiles[idx]) {
+            activePhysicsTiles[idx] = false
+            activePhysicsRowCounts[ty] = (activePhysicsRowCounts[ty] - 1).coerceAtLeast(0)
+            activePhysicsTotalCount = (activePhysicsTotalCount - 1).coerceAtLeast(0)
+        }
+    }
+
+    fun wakePhysicsNeighborhood(tx: Int, ty: Int, radius: Int = 2) {
+        val minNx = (tx - radius).coerceAtLeast(1)
+        val maxNx = (tx + radius).coerceAtMost(width - 2)
+        val minNy = (ty - radius).coerceAtLeast(1)
+        val maxNy = (ty + radius).coerceAtMost(height - 2)
+        for (ny in minNy..maxNy) {
+            val rowOff = ny * width
+            for (nx in minNx..maxNx) {
+                val nIdx = rowOff + nx
+                if (!activePhysicsTiles[nIdx]) {
+                    activePhysicsTiles[nIdx] = true
+                    activePhysicsRowCounts[ny]++
+                    activePhysicsTotalCount++
+                }
+            }
+        }
+    }
+
+    /**
+     * Seeds activePhysicsTiles across all tiles containing sand, sand overlays, or fluids
+     * (used on world load/generation so any unsettled tiles perform one verification pass and go to sleep).
+     */
+    fun seedActivePhysicsTiles() {
+        activePhysicsTiles.fill(false)
+        activePhysicsRowCounts.fill(0)
+        activePhysicsTotalCount = 0
+        for (ty in 2 until (height - 2)) {
+            val rowOff = ty * width
+            for (tx in 2 until (width - 2)) {
+                val idx = rowOff + tx
+                val bId = blocks[idx]
+                val hasFluid = fluidTypes[idx] != FluidType.NONE.id || fluids[idx] > 0.005f
+                var hasSand = bId == BlockId.SAND.id
+                if (!hasSand) {
+                    val rb = idx * PIXELS_PER_BLOCK_SIDE
+                    for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
+                        if ((sandOverlayRows[rb + py] and 0xFF) != 0) {
+                            hasSand = true
+                            break
+                        }
+                    }
+                }
+                if (hasSand || hasFluid) {
+                    wakePhysicsNeighborhood(tx, ty, 1)
+                }
+            }
+        }
+    }
+
     fun getSubPixelLightFloat(idx: Int, subX: Int, subY: Int): Float {
+        val tx = idx % width
+        val ty = idx / width
+        val surfY = surfaceHeights[tx]
+        val litSun = tileLitSunBrightness[idx]
+        if (litSun < 0f && ty < surfY) {
+            // Un-visited sky/canopy tile above the active lighting window: illuminate at full sky/dapple solar brightness
+            return (currentSunBrightness * 0.94f).coerceIn(0.08f, 1.0f)
+        }
         val subIdx = (idx shl 6) or ((subY and 7) shl 3) or (subX and 7)
         val raw = subPixelLight[subIdx].toInt() and 0xFF
-        return (raw / 255f).coerceIn(0.04f, 1.0f)
+        val base = (raw / 255f).coerceIn(0.04f, 1.0f)
+        if (litSun < 0f) {
+            return if (ty <= surfY + 3) {
+                (base * currentSunBrightness).coerceIn(0.06f, 1.0f)
+            } else {
+                base
+            }
+        } else if (abs(litSun - currentSunBrightness) > 0.004f) {
+            if (ty <= surfY + 3 && base <= litSun + 0.06f) {
+                val ratio = currentSunBrightness / litSun.coerceAtLeast(0.10f)
+                return (base * ratio).coerceIn(0.06f, 1.0f)
+            }
+        }
+        return base
+    }
+
+    fun getEffectiveTileLight(idx: Int, tx: Int, ty: Int): Float {
+        val surfY = surfaceHeights[tx]
+        val litSun = tileLitSunBrightness[idx]
+        if (litSun < 0f && ty < surfY) {
+            return (currentSunBrightness * 0.94f).coerceIn(0.08f, 1.0f)
+        }
+        val rawLight = lightLevels[idx].coerceIn(0.04f, 1.0f)
+        if (ty <= surfY + 3) {
+            if (litSun < 0f) {
+                return (rawLight * currentSunBrightness).coerceIn(0.07f, 1.0f)
+            } else if (abs(litSun - currentSunBrightness) > 0.004f && rawLight <= litSun + 0.06f) {
+                val ratio = currentSunBrightness / litSun.coerceAtLeast(0.10f)
+                return (rawLight * ratio).coerceIn(0.07f, 1.0f)
+            }
+        }
+        return rawLight
+    }
+
+    fun getEffectiveTileTintRgb(idx: Int, tx: Int, ty: Int): Int {
+        val litSun = tileLitSunBrightness[idx]
+        val surfY = surfaceHeights[tx]
+        if (ty <= surfY + 3 && (litSun < 0f || abs(litSun - currentSunBrightness) > 0.008f)) {
+            return currentSkyTintRgb
+        }
+        return tileLightColorRgb[idx]
     }
 
     fun markChunkDirtyAtTile(tx: Int, ty: Int) {
@@ -49,7 +180,10 @@ class WorldBuffers(
         fun dirtyChunk(ncx: Int, ncy: Int) {
             if (ncx in 0 until CHUNKS_X && ncy in 0 until CHUNKS_Y) {
                 val cIdx = ncy * CHUNKS_X + ncx
-                if (cIdx in dirtyChunks.indices) dirtyChunks[cIdx] = true
+                if (cIdx in dirtyChunks.indices) {
+                    dirtyChunks[cIdx] = true
+                    geometryDirtyChunks[cIdx] = true
+                }
             }
         }
         dirtyChunk(cx, cy)
@@ -60,10 +194,13 @@ class WorldBuffers(
         if (localY == 0) dirtyChunk(cx, cy - 1)
         if (localY == CHUNK_SIZE_TILES - 1) dirtyChunk(cx, cy + 1)
         subPixelLightingDirty = true
+        wakePhysicsNeighborhood(tx, ty, 4)
     }
 
     fun markAllChunksDirty() {
         dirtyChunks.fill(true)
+        geometryDirtyChunks.fill(true)
+        chunkBakedSunBrightness.fill(-1f)
         subPixelLightingDirty = true
     }
 
@@ -90,10 +227,13 @@ class WorldBuffers(
         for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
             fluidRows[rowBase + py] = 0
         }
+        val tx = idx % width
+        val ty = idx / width
         val targetPixels = (ratio.coerceIn(0f, 1f) * PIXELS_PER_FULL_BLOCK).roundToInt()
         if (targetPixels <= 0 || type == FluidType.NONE) {
             fluids[idx] = 0f
             fluidTypes[idx] = FluidType.NONE.id
+            wakePhysicsNeighborhood(tx, ty, 2)
             return
         }
         var placed = 0
@@ -116,6 +256,7 @@ class WorldBuffers(
         }
         fluidTypes[idx] = type.id
         fluids[idx] = placed / 64.0f
+        wakePhysicsNeighborhood(tx, ty, 2)
     }
 
     fun addFluidSubPixels(idx: Int, type: FluidType, count: Int): Int {
@@ -144,6 +285,7 @@ class WorldBuffers(
         if (added > 0) {
             fluidTypes[idx] = type.id
             syncTileFluidRatio(idx)
+            wakePhysicsNeighborhood(idx % width, idx / width, 2)
         }
         return added
     }
@@ -184,6 +326,8 @@ object WorldEngine {
     const val GRASS_OVERLAY_BIT = 0x400
     const val GRASS_FLORA_SHIFT = 11
     const val GRASS_FLORA_MASK = 0x1800
+    const val TREE_BRANCHED_V2_BIT = 0x2000
+    const val TREE_CROWN_ROUNDED_V3_BIT = 0x4000
 
     private const val MAX_ROOM_INTERIOR_TILES = 1800
 
@@ -195,10 +339,48 @@ object WorldEngine {
     }
 
     fun computeSunBrightness(worldTime: Float): Float {
-        val angle = (worldTime - 0.25f) * (2f * PI.toFloat())
-        val rawSin = sin(angle)
+        val normTime = ((worldTime % 1f) + 1f) % 1f
+        val angle = normTime * (2f * PI.toFloat())
+        val rawSin = sin(angle) // 0.0 at 06:00 Dawn (0.00), +1.0 at 12:00 Noon (0.25), 0.0 at 18:00 Dusk (0.50), -1.0 at 00:00 Midnight (0.75)
+        // Smooth S-curve across dawn/dusk twilight buffers: 0.10f at deep dark midnight up to 1.00f at solar noon
         val normalized = ((rawSin + 1f) * 0.5f).coerceIn(0f, 1f)
-        return 0.36f + normalized * 0.64f
+        val curved = normalized * normalized * (3f - 2f * normalized)
+        return (0.10f + curved * 0.90f).coerceIn(0.10f, 1.0f)
+    }
+
+    /**
+     * Smoothly interpolates the ambient sky light RGB color temperature across:
+     * - Solar Noon (sunBrightness >= 0.80f): Crisp Solar Ivory (255, 252, 240)
+     * - Golden Hour Sunrise/Sunset (sunBrightness ~ 0.56f): Warm Sunset Amber-Gold (255, 194, 126)
+     * - Twilight Buffer Gap (sunBrightness ~ 0.34f): Dusk Rose-Violet (178, 138, 204)
+     * - Deep Dark Night (sunBrightness <= 0.10f): Nocturnal Midnight Blue-Indigo (88, 114, 182)
+     */
+    fun computeAmbientSkyTintRgb(sunBrightness: Float): Long {
+        fun lerpInt(a: Int, b: Int, t: Float): Int = (a + (b - a) * t.coerceIn(0f, 1f)).roundToInt().coerceIn(0, 255)
+        val r: Int
+        val g: Int
+        val b: Int
+        when {
+            sunBrightness >= 0.56f -> {
+                val t = ((sunBrightness - 0.56f) / 0.44f).coerceIn(0f, 1f)
+                r = lerpInt(255, 255, t)
+                g = lerpInt(194, 252, t)
+                b = lerpInt(126, 240, t)
+            }
+            sunBrightness >= 0.34f -> {
+                val t = ((sunBrightness - 0.34f) / 0.22f).coerceIn(0f, 1f)
+                r = lerpInt(178, 255, t)
+                g = lerpInt(138, 194, t)
+                b = lerpInt(204, 126, t)
+            }
+            else -> {
+                val t = ((sunBrightness - 0.10f) / 0.24f).coerceIn(0f, 1f)
+                r = lerpInt(88, 178, t)
+                g = lerpInt(114, 138, t)
+                b = lerpInt(182, 204, t)
+            }
+        }
+        return 0xFF000000L or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
     }
 
     /**
@@ -711,8 +893,18 @@ object WorldEngine {
 
         // 11. Spawn Clearing & Starter 2x2 Artisan Workbench
         val spawnSurfY = world.surfaceHeights[centerX]
+        for (clearDy in 1..3) {
+            val clearTy = (spawnSurfY - clearDy).coerceAtLeast(2)
+            for (clearDx in -1..1) {
+                val clearTx = (centerX + clearDx).coerceIn(2, w - 3)
+                val clearIdx = clearTy * w + clearTx
+                world.blocks[clearIdx] = BlockId.AIR.id
+                world.floraMeta[clearIdx] = 0
+                resetTilePixels(world, clearIdx)
+            }
+        }
         world.spawnX = centerX * TILE_SIZE.toFloat()
-        world.spawnY = (spawnSurfY - 2) * TILE_SIZE.toFloat()
+        world.spawnY = spawnSurfY * TILE_SIZE.toFloat() - 44f
 
         val wbTx = centerX + 3
         val wbTy = world.surfaceHeights[wbTx] - 1
@@ -727,6 +919,38 @@ object WorldEngine {
         updateLightingAndExploration(world, centerX, spawnSurfY - 1, sunBrightness = 0.9f)
         world.markAllChunksDirty()
         return world
+    }
+
+    /**
+     * Lifts the player (and their spawnY if embedded) cleanly above any overlapping surface or solid sub-pixels
+     * so the player never starts or loads partially sunk inside surface tiles.
+     */
+    fun resolveSafePlayerPosition(world: WorldBuffers, player: PlayerState): PlayerState {
+        var safeY = player.y
+        if (collidesWithSolidSubPixels(world, player.x, safeY, player.width, player.height)) {
+            for (step in 1..(TILE_SIZE * 8)) {
+                val candidateY = (player.y - step.toFloat()).coerceAtLeast(TILE_SIZE * 2f)
+                if (!collidesWithSolidSubPixels(world, player.x, candidateY, player.width, player.height)) {
+                    safeY = candidateY
+                    break
+                }
+            }
+            if (collidesWithSolidSubPixels(world, player.x, safeY, player.width, player.height)) {
+                val tx = ((player.x + player.width * 0.5f) / TILE_SIZE).toInt().coerceIn(2, world.width - 3)
+                safeY = world.surfaceHeights[tx] * TILE_SIZE.toFloat() - player.height
+            }
+        }
+        var safeSpawnY = player.spawnY
+        if (collidesWithSolidSubPixels(world, player.spawnX, safeSpawnY, player.width, player.height)) {
+            val sTx = ((player.spawnX + player.width * 0.5f) / TILE_SIZE).toInt().coerceIn(2, world.width - 3)
+            safeSpawnY = world.surfaceHeights[sTx] * TILE_SIZE.toFloat() - player.height
+        }
+        return player.copy(
+            y = safeY,
+            spawnY = safeSpawnY,
+            vy = 0f,
+            onGround = true
+        )
     }
 
     private fun populateUndergroundSandPockets(
@@ -1081,6 +1305,25 @@ object WorldEngine {
      * - Giant Tree (sizeClass = 2): trunk 11-15 tiles, canopy radius 5-6 tiles
      * Pre-sculpts root flares, side branches, and rounded sub-pixel canopy domes.
      */
+    private data class CanopyLobeSpec(
+        val centerSubX: Float,
+        val centerSubY: Float,
+        val radXSub: Float,
+        val radYSub: Float,
+        val seedOffset: Int
+    )
+
+    private data class WoodBoughSegment(
+        val startSubX: Float,
+        val startSubY: Float,
+        val endSubX: Float,
+        val endSubY: Float,
+        val startRadSub: Float,
+        val endRadSub: Float,
+        val dirSign: Int,
+        val isForkedTrunk: Boolean
+    )
+
     fun plantOrganicTree(
         world: WorldBuffers,
         trunkTx: Int,
@@ -1090,30 +1333,276 @@ object WorldEngine {
         rng: Random = Random(trunkTx * 31 + baseTy)
     ) {
         val w = world.width
+        val h = world.height
         val trunkHeight = when (sizeClass) {
             2 -> rng.nextInt(11, 16)
             1 -> rng.nextInt(7, 11)
             else -> rng.nextInt(4, 7)
         }
         val canopyRadius = when (sizeClass) {
-            2 -> rng.nextInt(5, 7)
+            2 -> rng.nextInt(4, 6)
             1 -> rng.nextInt(3, 5)
             else -> rng.nextInt(2, 4)
         }
 
-        // 1. Trunk column (all vertical trunk tiles start as full 64/64 supporting blocks)
-        for (dy in 0 until trunkHeight) {
+        val isForkedTrunk = sizeClass >= 1 && rng.nextFloat() < 0.68f
+        val mainStemHeight = if (isForkedTrunk) {
+            (trunkHeight * 0.56f).toInt().coerceAtLeast(4)
+        } else {
+            trunkHeight
+        }
+        val forkOriginTy = (baseTy - mainStemHeight + 1).coerceAtLeast(6)
+        val topCenterTy = (baseTy - trunkHeight + 1).coerceAtLeast(5)
+
+        val canopyLobes = ArrayList<CanopyLobeSpec>(8)
+        val boughSegments = ArrayList<WoodBoughSegment>(8)
+
+        // 1. Plan Primary Crown / Forked Upper Trunks
+        if (isForkedTrunk) {
+            val leftSpan = if (sizeClass == 2) rng.nextInt(2, 4) else rng.nextInt(1, 3)
+            val rightSpan = if (sizeClass == 2) rng.nextInt(2, 4) else rng.nextInt(1, 3)
+            val leftRise = (trunkHeight - mainStemHeight + rng.nextInt(0, 2)).coerceAtLeast(3)
+            val rightRise = (trunkHeight - mainStemHeight + rng.nextInt(-1, 2)).coerceAtLeast(3)
+
+            val leftEndTx = (trunkTx - leftSpan).coerceIn(4, w - 5)
+            val leftEndTy = (forkOriginTy - leftRise).coerceAtLeast(5)
+            val rightEndTx = (trunkTx + rightSpan).coerceIn(4, w - 5)
+            val rightEndTy = (forkOriginTy - rightRise).coerceAtLeast(5)
+
+            val originSubX = trunkTx * PIXELS_PER_BLOCK_SIDE + 4.0f
+            val originSubY = forkOriginTy * PIXELS_PER_BLOCK_SIDE + 4.0f
+            val leftEndSubX = leftEndTx * PIXELS_PER_BLOCK_SIDE + 4.0f
+            val leftEndSubY = leftEndTy * PIXELS_PER_BLOCK_SIDE + 5.0f
+            val rightEndSubX = rightEndTx * PIXELS_PER_BLOCK_SIDE + 4.0f
+            val rightEndSubY = rightEndTy * PIXELS_PER_BLOCK_SIDE + 5.0f
+
+            val startR = if (sizeClass == 2) 3.1f else 2.7f
+            val endR = if (sizeClass == 2) 2.0f else 1.75f
+            boughSegments.add(
+                WoodBoughSegment(originSubX - 0.8f, originSubY, leftEndSubX, leftEndSubY, startR, endR, -1, true)
+            )
+            boughSegments.add(
+                WoodBoughSegment(originSubX + 0.8f, originSubY, rightEndSubX, rightEndSubY, startR, endR, 1, true)
+            )
+
+            val forkCrownRad = canopyRadius * 0.84f + 0.55f
+            canopyLobes.add(
+                CanopyLobeSpec(
+                    centerSubX = leftEndSubX - 1.5f,
+                    centerSubY = leftEndSubY - 3.5f,
+                    radXSub = forkCrownRad * PIXELS_PER_BLOCK_SIDE,
+                    radYSub = (forkCrownRad * 0.84f) * PIXELS_PER_BLOCK_SIDE,
+                    seedOffset = trunkTx * 13 + 1
+                )
+            )
+            canopyLobes.add(
+                CanopyLobeSpec(
+                    centerSubX = rightEndSubX + 1.5f,
+                    centerSubY = rightEndSubY - 3.5f,
+                    radXSub = forkCrownRad * PIXELS_PER_BLOCK_SIDE,
+                    radYSub = (forkCrownRad * 0.84f) * PIXELS_PER_BLOCK_SIDE,
+                    seedOffset = trunkTx * 17 + 2
+                )
+            )
+
+            // Central high crown bridge lobe so forked trees form a rich multi-dome silhouette
+            val midCrownSubX = (leftEndSubX + rightEndSubX) * 0.5f
+            val midCrownSubY = min(leftEndSubY, rightEndSubY) - 4.5f
+            canopyLobes.add(
+                CanopyLobeSpec(
+                    centerSubX = midCrownSubX,
+                    centerSubY = midCrownSubY,
+                    radXSub = (canopyRadius * 0.88f + 0.4f) * PIXELS_PER_BLOCK_SIDE,
+                    radYSub = (canopyRadius * 0.76f + 0.4f) * PIXELS_PER_BLOCK_SIDE,
+                    seedOffset = trunkTx * 23 + 3
+                )
+            )
+            if (sizeClass == 2 && rng.nextFloat() < 0.65f) {
+                boughSegments.add(
+                    WoodBoughSegment(
+                        startSubX = originSubX,
+                        startSubY = originSubY - 2f,
+                        endSubX = midCrownSubX,
+                        endSubY = midCrownSubY + 4f,
+                        startRadSub = 2.4f,
+                        endRadSub = 1.6f,
+                        dirSign = if (rng.nextBoolean()) 1 else -1,
+                        isForkedTrunk = true
+                    )
+                )
+            }
+        } else {
+            val crownSubX = (trunkTx + 0.5f) * PIXELS_PER_BLOCK_SIDE
+            val crownSubY = (topCenterTy + 0.35f) * PIXELS_PER_BLOCK_SIDE
+            canopyLobes.add(
+                CanopyLobeSpec(
+                    centerSubX = crownSubX,
+                    centerSubY = crownSubY,
+                    radXSub = (canopyRadius + 0.65f) * PIXELS_PER_BLOCK_SIDE,
+                    radYSub = (canopyRadius * 0.85f + 0.65f) * PIXELS_PER_BLOCK_SIDE,
+                    seedOffset = trunkTx * 11
+                )
+            )
+        }
+
+        // 2. Plan Multi-Tile Lateral Limbs & Secondary Foliage Clusters
+        if (sizeClass == 0 && trunkHeight >= 5 && rng.nextFloat() < 0.72f) {
+            val side = if (rng.nextBoolean()) -1 else 1
+            val limbStartTy = (baseTy - (trunkHeight * 0.55f).toInt()).coerceAtLeast(6)
+            val limbEndTx = (trunkTx + side * rng.nextInt(1, 3)).coerceIn(4, w - 5)
+            val limbEndTy = (limbStartTy - 1).coerceAtLeast(5)
+            val sSubX = trunkTx * PIXELS_PER_BLOCK_SIDE + 4f + side * 2f
+            val sSubY = limbStartTy * PIXELS_PER_BLOCK_SIDE + 4f
+            val eSubX = limbEndTx * PIXELS_PER_BLOCK_SIDE + 4f
+            val eSubY = limbEndTy * PIXELS_PER_BLOCK_SIDE + 4f
+            boughSegments.add(WoodBoughSegment(sSubX, sSubY, eSubX, eSubY, 2.05f, 1.35f, side, false))
+            canopyLobes.add(
+                CanopyLobeSpec(
+                    centerSubX = eSubX + side * 2.5f,
+                    centerSubY = eSubY - 2.0f,
+                    radXSub = 2.15f * PIXELS_PER_BLOCK_SIDE,
+                    radYSub = 1.75f * PIXELS_PER_BLOCK_SIDE,
+                    seedOffset = trunkTx * 29 + side
+                )
+            )
+        } else if (sizeClass >= 1) {
+            val limbSides = if (rng.nextBoolean()) intArrayOf(-1, 1) else intArrayOf(1, -1)
+            val fracs = if (sizeClass == 2) floatArrayOf(0.40f, 0.54f, 0.70f) else floatArrayOf(0.44f, 0.64f)
+            for (i in fracs.indices) {
+                val side = limbSides[i % 2]
+                val limbStartTy = (baseTy - (trunkHeight * fracs[i]).toInt()).coerceAtLeast(6)
+                val limbStartTx = if (isForkedTrunk && limbStartTy < forkOriginTy) {
+                    val fProgress = ((forkOriginTy - limbStartTy).toFloat() / (trunkHeight - mainStemHeight).coerceAtLeast(1)).coerceIn(0f, 1f)
+                    (trunkTx + (side * fProgress * 1.5f).roundToInt()).coerceIn(4, w - 5)
+                } else {
+                    trunkTx
+                }
+                val limbSpanTiles = if (sizeClass == 2) rng.nextInt(2, 4) else 2
+                val limbRiseTiles = if (sizeClass == 2 && i > 0) rng.nextInt(1, 3) else 1
+                val limbEndTx = (limbStartTx + side * limbSpanTiles).coerceIn(4, w - 5)
+                val limbEndTy = (limbStartTy - limbRiseTiles).coerceAtLeast(5)
+
+                val sSubX = limbStartTx * PIXELS_PER_BLOCK_SIDE + 4f + side * 1.5f
+                val sSubY = limbStartTy * PIXELS_PER_BLOCK_SIDE + 4f
+                val eSubX = limbEndTx * PIXELS_PER_BLOCK_SIDE + 4f
+                val eSubY = limbEndTy * PIXELS_PER_BLOCK_SIDE + 4f
+                val sRad = if (sizeClass == 2) 2.55f else 2.25f
+                val eRad = if (sizeClass == 2) 1.55f else 1.45f
+                boughSegments.add(WoodBoughSegment(sSubX, sSubY, eSubX, eSubY, sRad, eRad, side, false))
+
+                val lobeRadTiles = if (sizeClass == 2) (2.75f + (i % 2) * 0.35f) else 2.35f
+                canopyLobes.add(
+                    CanopyLobeSpec(
+                        centerSubX = eSubX + side * 2.5f,
+                        centerSubY = eSubY - 2.5f,
+                        radXSub = lobeRadTiles * PIXELS_PER_BLOCK_SIDE,
+                        radYSub = (lobeRadTiles * 0.80f) * PIXELS_PER_BLOCK_SIDE,
+                        seedOffset = trunkTx * 37 + i * 19
+                    )
+                )
+            }
+        }
+
+        // 3. Stamp Multi-Lobe Organic Leaf Canopy First (so trunk, limbs, and terminating branches carve/embed cleanly)
+        var minCanopyTx = w - 4
+        var maxCanopyTx = 3
+        var minCanopyTy = h - 5
+        var maxCanopyTy = 3
+        for (lobe in canopyLobes) {
+            val lMinTx = floor((lobe.centerSubX - lobe.radXSub - 4f) / PIXELS_PER_BLOCK_SIDE).toInt()
+            val lMaxTx = ceil((lobe.centerSubX + lobe.radXSub + 4f) / PIXELS_PER_BLOCK_SIDE).toInt()
+            val lMinTy = floor((lobe.centerSubY - lobe.radYSub - 4f) / PIXELS_PER_BLOCK_SIDE).toInt()
+            val lMaxTy = ceil((lobe.centerSubY + lobe.radYSub + 4f) / PIXELS_PER_BLOCK_SIDE).toInt()
+            if (lMinTx < minCanopyTx) minCanopyTx = lMinTx
+            if (lMaxTx > maxCanopyTx) maxCanopyTx = lMaxTx
+            if (lMinTy < minCanopyTy) minCanopyTy = lMinTy
+            if (lMaxTy > maxCanopyTy) maxCanopyTy = lMaxTy
+        }
+        minCanopyTx = minCanopyTx.coerceIn(3, w - 4)
+        maxCanopyTx = maxCanopyTx.coerceIn(minCanopyTx, w - 4)
+        minCanopyTy = minCanopyTy.coerceIn(3, h - 5)
+        maxCanopyTy = maxCanopyTy.coerceIn(minCanopyTy, min(baseTy - 2, h - 5).coerceAtLeast(minCanopyTy))
+
+        val tempMasks = IntArray(PIXELS_PER_BLOCK_SIDE)
+        for (ty in minCanopyTy..maxCanopyTy) {
+            for (tx in minCanopyTx..maxCanopyTx) {
+                val idx = ty * w + tx
+                if (world.blocks[idx] != BlockId.AIR.id) continue
+
+                val rowBase = idx * PIXELS_PER_BLOCK_SIDE
+                var intactPixels = 0
+
+                for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
+                    var rowMask = 0
+                    val subY = ty * PIXELS_PER_BLOCK_SIDE + py + 0.5f
+                    for (px in 0 until PIXELS_PER_BLOCK_SIDE) {
+                        val subX = tx * PIXELS_PER_BLOCK_SIDE + px + 0.5f
+                        var insideAnyLobe = false
+                        for (lobeIdx in 0 until canopyLobes.size) {
+                            val lobe = canopyLobes[lobeIdx]
+                            val nx = (subX - lobe.centerSubX) / lobe.radXSub
+                            val ny = (subY - lobe.centerSubY) / lobe.radYSub
+                            if (abs(nx) > 1.15f || abs(ny) > 1.15f) continue
+                            val angle = atan2(ny, nx)
+                            val ripple = sin(angle * 5f + lobe.seedOffset) * 0.08f + cos(angle * 3f + lobeIdx) * 0.06f
+                            if (nx * nx + ny * ny <= 1.0f + ripple) {
+                                insideAnyLobe = true
+                                break
+                            }
+                        }
+                        if (!insideAnyLobe) {
+                            rowMask = rowMask or (1 shl px)
+                        } else {
+                            intactPixels++
+                        }
+                    }
+                    tempMasks[py] = rowMask
+                }
+
+                val isDomeCapOrRim = intactPixels >= 2 && (
+                    (tempMasks[PIXELS_PER_BLOCK_SIDE - 1] and 0xFF) != 0xFF ||
+                        (tempMasks[0] and 0xFF) != 0xFF ||
+                        tempMasks.any { ((it and 1) == 0) || ((it and (1 shl 7)) == 0) }
+                    )
+                if (intactPixels >= 8 || isDomeCapOrRim) {
+                    world.blocks[idx] = BlockId.LEAVES.id
+                    world.floraMeta[idx] = species and 0x03
+                    for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
+                        world.pixelRows[rowBase + py] = tempMasks[py]
+                    }
+                    world.destroyedPixelCounts[idx] = PIXELS_PER_FULL_BLOCK - intactPixels
+                    world.markChunkDirtyAtTile(tx, ty)
+                }
+            }
+        }
+
+        // 4. Stamp Main Vertical Trunk Column (full 64/64 supporting blocks up to forkOriginTy or topCenterTy)
+        for (dy in 0 until mainStemHeight) {
             val ty = baseTy - dy
             if (ty <= 4) break
             val idx = ty * w + trunkTx
             world.blocks[idx] = BlockId.WOOD.id
-            world.floraMeta[idx] = species and 0x03
+            world.floraMeta[idx] = (species and 0x03) or (if (dy == 0) (TREE_BRANCHED_V2_BIT or TREE_CROWN_ROUNDED_V3_BIT) else 0)
             resetTilePixels(world, idx)
             world.destroyedPixelCounts[idx] = 0
             world.markChunkDirtyAtTile(trunkTx, ty)
         }
 
-        // 2. Sculpted Diagonal Root Flares at baseTy (left and right of trunk)
+        // If central leader tree, stamp a tapered terminating Y-fork extending 1 tile up into the main crown foliage
+        if (!isForkedTrunk) {
+            val crownTermSubX = trunkTx * PIXELS_PER_BLOCK_SIDE + 4.0f
+            val crownTermSubY = topCenterTy * PIXELS_PER_BLOCK_SIDE + 1.0f
+            stampTerminatingCanopyBranchesAtSubPixel(
+                world = world,
+                tipSubX = crownTermSubX,
+                tipSubY = crownTermSubY,
+                dirX = 0f,
+                dirY = -1f,
+                species = species
+            )
+        }
+
+        // 5. Stamp Sculpted Diagonal Root Flares at baseTy (left and right of trunk)
         if (sizeClass >= 1) {
             for (side in intArrayOf(-1, 1)) {
                 val rTx = trunkTx + side
@@ -1141,90 +1630,236 @@ object WorldEngine {
             }
         }
 
-        // 3. Sculpted Branch Stubs on Medium & Giant trees
-        if (trunkHeight >= 7) {
-            val branchTy = baseTy - (trunkHeight * 2 / 3)
-            for (side in intArrayOf(-1, 1)) {
-                val bTx = trunkTx + side
-                if (bTx in 3 until (w - 3) && branchTy > 5 && world.blocks[branchTy * w + bTx] == BlockId.AIR.id) {
-                    val bIdx = branchTy * w + bTx
-                    world.blocks[bIdx] = BlockId.WOOD.id
-                    world.floraMeta[bIdx] = (species and 0x03) or TREE_ATTACHMENT_BIT
-                    var destroyed = 0
-                    val rowBase = bIdx * PIXELS_PER_BLOCK_SIDE
-                    for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
-                        var mask = 0
-                        for (px in 0 until PIXELS_PER_BLOCK_SIDE) {
-                            val keep = py in 2..5 && (if (side == -1) px >= 2 else px <= 5)
-                            if (!keep) {
-                                mask = mask or (1 shl px)
-                                destroyed++
-                            }
-                        }
-                        world.pixelRows[rowBase + py] = mask
-                    }
-                    world.destroyedPixelCounts[bIdx] = destroyed
-                    world.markChunkDirtyAtTile(bTx, branchTy)
-                }
-            }
+        // 6. Stamp Forked Upper Trunks, Multi-Tile Limbs, and Terminating Canopy Branches
+        for (seg in boughSegments) {
+            stampSubPixelWoodBough(world, seg, species)
+        }
+    }
+
+    /**
+     * Stamps a continuous sub-pixel tapered wood bough (forked trunk or multi-tile lateral limb)
+     * from `(startSubX, startSubY)` to `(endSubX, endSubY)`, unioning wood sub-pixels across tile boundaries
+     * and ending with diverging terminating wood branches inside the surrounding leaf canopy.
+     */
+    private fun stampSubPixelWoodBough(
+        world: WorldBuffers,
+        seg: WoodBoughSegment,
+        species: Int
+    ) {
+        val dx = seg.endSubX - seg.startSubX
+        val dy = seg.endSubY - seg.startSubY
+        val dist = hypot(dx, dy).coerceAtLeast(1f)
+        val steps = (dist * 2.2f).toInt().coerceAtLeast(10)
+
+        for (step in 0..steps) {
+            val t = step.toFloat() / steps.toFloat()
+            // Subtle upward arch on lateral limbs for organic tree bough posture
+            val archY = if (!seg.isForkedTrunk) -sin(t * PI.toFloat()) * 1.4f else 0f
+            val cx = seg.startSubX + dx * t
+            val cy = seg.startSubY + dy * t + archY
+            val rad = seg.startRadSub + (seg.endRadSub - seg.startRadSub) * t
+            carveWoodSubPixelDisk(world, cx, cy, rad, species)
         }
 
-        // 4. Organic Sub-Pixel Carved Canopy Crown
-        val crownCenterTx = trunkTx
-        val crownCenterTy = (baseTy - trunkHeight + 1).coerceAtLeast(canopyRadius + 3)
-        val radXSub = (canopyRadius + 0.65f) * PIXELS_PER_BLOCK_SIDE
-        val radYSub = (canopyRadius * 0.85f + 0.65f) * PIXELS_PER_BLOCK_SIDE
-        val centerSubX = (crownCenterTx + 0.5f) * PIXELS_PER_BLOCK_SIDE
-        val centerSubY = (crownCenterTy + 0.35f) * PIXELS_PER_BLOCK_SIDE
+        val normDx = dx / dist
+        val normDy = dy / dist
+        stampTerminatingCanopyBranchesAtSubPixel(
+            world = world,
+            tipSubX = seg.endSubX,
+            tipSubY = seg.endSubY,
+            dirX = normDx,
+            dirY = normDy,
+            species = species
+        )
+    }
 
-        val minLy = -canopyRadius
-        val maxLy = (canopyRadius - 1).coerceAtLeast(1)
-        for (ly in minLy..maxLy) {
-            val ty = crownCenterTy + ly
-            if (ty !in 3 until (world.height - 4)) continue
-            for (lx in -canopyRadius..canopyRadius) {
-                val tx = crownCenterTx + lx
+    /**
+     * Extends two diverging tapered wooden branch prongs from the tip of a trunk or limb
+     * into the surrounding leaf canopy so every trunk/limb connects seamlessly into its foliage.
+     */
+    private fun stampTerminatingCanopyBranchesAtSubPixel(
+        world: WorldBuffers,
+        tipSubX: Float,
+        tipSubY: Float,
+        dirX: Float,
+        dirY: Float,
+        species: Int
+    ) {
+        val baseAngle = atan2(dirY, dirX)
+        val forkAngles = floatArrayOf(baseAngle - 0.58f, baseAngle + 0.58f)
+        for (angle in forkAngles) {
+            val cosA = cos(angle)
+            val sinA = sin(angle)
+            val prongLenSub = 5.5f
+            val steps = 10
+            for (s in 1..steps) {
+                val t = s.toFloat() / steps.toFloat()
+                val px = tipSubX + cosA * (prongLenSub * t)
+                val py = tipSubY + sinA * (prongLenSub * t)
+                val rad = (1.45f * (1f - t * 0.52f)).coerceAtLeast(0.72f)
+                carveWoodSubPixelDisk(world, px, py, rad, species)
+            }
+        }
+    }
+
+    private fun carveWoodSubPixelDisk(
+        world: WorldBuffers,
+        centerSubX: Float,
+        centerSubY: Float,
+        radiusSub: Float,
+        species: Int
+    ) {
+        val w = world.width
+        val h = world.height
+        val minSubX = floor(centerSubX - radiusSub).toInt()
+        val maxSubX = ceil(centerSubX + radiusSub).toInt()
+        val minSubY = floor(centerSubY - radiusSub).toInt()
+        val maxSubY = ceil(centerSubY + radiusSub).toInt()
+        val rSq = radiusSub * radiusSub
+
+        for (gsy in minSubY..maxSubY) {
+            val ty = gsy shr 3
+            if (ty !in 4 until (h - 5)) continue
+            val py = gsy and 7
+            for (gsx in minSubX..maxSubX) {
+                val tx = gsx shr 3
                 if (tx !in 3 until (w - 3)) continue
+                val px = gsx and 7
+
+                val ddx = (gsx + 0.5f) - centerSubX
+                val ddy = (gsy + 0.5f) - centerSubY
+                if (ddx * ddx + ddy * ddy > rSq) continue
+
                 val idx = ty * w + tx
-                if (world.blocks[idx] != BlockId.AIR.id) continue
+                val curBlock = BlockId.fromInt(world.blocks[idx])
+                if (curBlock != BlockId.AIR && curBlock != BlockId.LEAVES && curBlock != BlockId.WOOD) continue
 
                 val rowBase = idx * PIXELS_PER_BLOCK_SIDE
-                var intactPixels = 0
-                val tempMasks = IntArray(PIXELS_PER_BLOCK_SIDE)
-
-                for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
-                    var rowMask = 0
-                    val subY = ty * PIXELS_PER_BLOCK_SIDE + py + 0.5f
-                    for (px in 0 until PIXELS_PER_BLOCK_SIDE) {
-                        val subX = tx * PIXELS_PER_BLOCK_SIDE + px + 0.5f
-                        val nx = (subX - centerSubX) / radXSub
-                        val ny = (subY - centerSubY) / radYSub
-
-                        // Organic multi-lobe canopy contour
-                        val angle = atan2(ny, nx)
-                        val lobe = sin(angle * 5f + trunkTx) * 0.08f + cos(angle * 3f) * 0.06f
-                        val distSq = nx * nx + ny * ny
-                        val insideCanopy = distSq <= (1.0f + lobe)
-                        if (!insideCanopy) {
-                            rowMask = rowMask or (1 shl px)
-                        } else {
-                            intactPixels++
-                        }
+                if (curBlock != BlockId.WOOD) {
+                    // Convert air or leaf tile into a sculpted TREE_ATTACHMENT_BIT wood tile (starts all bits destroyed = 0xFF)
+                    world.blocks[idx] = BlockId.WOOD.id
+                    world.floraMeta[idx] = (species and 0x03) or TREE_ATTACHMENT_BIT
+                    for (r in 0 until PIXELS_PER_BLOCK_SIDE) {
+                        world.pixelRows[rowBase + r] = 0xFF
                     }
-                    tempMasks[py] = rowMask
+                    world.destroyedPixelCounts[idx] = PIXELS_PER_FULL_BLOCK
                 }
 
-                // Only place a leaves tile if at least 10 sub-pixels are inside the organic dome
-                if (intactPixels >= 10) {
-                    world.blocks[idx] = BlockId.LEAVES.id
-                    world.floraMeta[idx] = species and 0x03
-                    for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
-                        world.pixelRows[rowBase + py] = tempMasks[py]
-                    }
-                    world.destroyedPixelCounts[idx] = PIXELS_PER_FULL_BLOCK - intactPixels
+                val bit = 1 shl px
+                val curMask = world.pixelRows[rowBase + py]
+                if ((curMask and bit) != 0) {
+                    world.pixelRows[rowBase + py] = curMask and bit.inv()
+                    world.destroyedPixelCounts[idx] = (world.destroyedPixelCounts[idx] - 1).coerceAtLeast(0)
                     world.markChunkDirtyAtTile(tx, ty)
                 }
             }
+        }
+    }
+
+    /**
+     * Upgrades legacy un-branched natural trees in existing saved worlds to v2 branching trees with
+     * forked trunks, multi-tile limbs, and terminating canopy branches.
+     * Skips any tree that has player-placed blocks nearby or has already been upgraded.
+     */
+    fun upgradeLegacyNaturalTrees(world: WorldBuffers) {
+        val w = world.width
+        val h = world.height
+        val treeBases = ArrayList<Triple<Int, Int, Int>>() // (trunkTx, baseTy, species)
+
+        for (tx in 14 until (w - 14)) {
+            val surfY = world.surfaceHeights[tx]
+            if (surfY !in 8 until (h - 8)) continue
+            val baseTy = surfY - 1
+            val baseIdx = baseTy * w + tx
+            if (BlockId.fromInt(world.blocks[baseIdx]) != BlockId.WOOD) continue
+            val meta = world.floraMeta[baseIdx]
+            if ((meta and PLAYER_PLACED_BIT) != 0 || (meta and TREE_ATTACHMENT_BIT) != 0) continue
+            if ((meta and TREE_CROWN_ROUNDED_V3_BIT) != 0) continue
+
+            // Verify there is at least 3 tiles of vertical trunk above baseTy
+            var trunkH = 0
+            while (baseTy - trunkH > 4) {
+                val tIdx = (baseTy - trunkH) * w + tx
+                val tBlock = BlockId.fromInt(world.blocks[tIdx])
+                val tMeta = world.floraMeta[tIdx]
+                if (tBlock == BlockId.WOOD && (tMeta and PLAYER_PLACED_BIT) == 0 && (tMeta and TREE_ATTACHMENT_BIT) == 0) {
+                    trunkH++
+                } else {
+                    break
+                }
+            }
+            if (trunkH >= 4) {
+                treeBases.add(Triple(tx, baseTy, meta and 0x03))
+            }
+        }
+
+        if (treeBases.isEmpty()) return
+
+        for ((trunkTx, baseTy, species) in treeBases) {
+            // Check that no player-placed blocks sit within the tree's immediate envelope
+            var hasPlayerBuild = false
+            var trunkH = 0
+            for (dy in 0..16) {
+                val ty = baseTy - dy
+                if (ty <= 3) break
+                val cIdx = ty * w + trunkTx
+                if (BlockId.fromInt(world.blocks[cIdx]) == BlockId.WOOD &&
+                    (world.floraMeta[cIdx] and TREE_ATTACHMENT_BIT) == 0
+                ) {
+                    trunkH = dy + 1
+                }
+                for (dx in -6..6) {
+                    val tx = trunkTx + dx
+                    if (tx !in 2 until (w - 2)) continue
+                    if ((world.floraMeta[ty * w + tx] and PLAYER_PLACED_BIT) != 0) {
+                        hasPlayerBuild = true
+                        break
+                    }
+                }
+                if (hasPlayerBuild) break
+            }
+            if (hasPlayerBuild) continue
+
+            // Clear old tree's connected natural WOOD & LEAVES via BFS
+            val visited = HashSet<Int>()
+            val queue = ArrayDeque<Int>()
+            val startIdx = baseTy * w + trunkTx
+            visited.add(startIdx)
+            queue.addLast(startIdx)
+            while (queue.isNotEmpty()) {
+                val curr = queue.removeFirst()
+                val cx = curr % w
+                val cy = curr / w
+                world.blocks[curr] = BlockId.AIR.id
+                world.floraMeta[curr] = 0
+                world.destroyedPixelCounts[curr] = 0
+                resetTilePixels(world, curr)
+
+                for (nyOff in -1..1) {
+                    val ny = cy + nyOff
+                    if (ny !in 3..baseTy) continue
+                    for (nxOff in -1..1) {
+                        val nx = cx + nxOff
+                        if (nx !in 3 until (w - 3) || abs(nx - trunkTx) > 6) continue
+                        val nIdx = ny * w + nx
+                        if (nIdx in visited) continue
+                        val nb = BlockId.fromInt(world.blocks[nIdx])
+                        val nMeta = world.floraMeta[nIdx]
+                        if ((nMeta and PLAYER_PLACED_BIT) != 0) continue
+                        if (nb == BlockId.WOOD || nb == BlockId.LEAVES) {
+                            visited.add(nIdx)
+                            queue.addLast(nIdx)
+                        }
+                    }
+                }
+            }
+
+            val sizeClass = when {
+                trunkH >= 11 -> 2
+                trunkH >= 7 -> 1
+                else -> 0
+            }
+            plantOrganicTree(world, trunkTx, baseTy, species, sizeClass, Random(world.seed xor (trunkTx * 73 + baseTy)))
         }
     }
 
@@ -1370,103 +2005,307 @@ object WorldEngine {
         }
     }
 
-    private fun canSoilHoldGrassOverlay(world: WorldBuffers, tx: Int, ty: Int): Boolean {
-        if (tx !in 1 until (world.width - 1) || ty !in 2 until (world.height - 4)) return false
-        val idx = ty * world.width + tx
-        if (world.blocks[idx] != BlockId.DIRT.id) return false
-        if (world.fluids[idx] > 0.25f) return false
-
-        val aboveIdx = (ty - 1) * world.width + tx
-        val aboveBlock = BlockId.fromInt(world.blocks[aboveIdx])
-        if (world.fluids[aboveIdx] > 0.25f) return false
-        return aboveBlock == BlockId.AIR ||
-            aboveBlock == BlockId.TORCH ||
-            aboveBlock == BlockId.TREE_SAPLING ||
-            aboveBlock == BlockId.BERRY_BUSH ||
-            aboveBlock == BlockId.WOOD_PLATFORM
+    private fun isTileAirOrAmbientLightPassable(world: WorldBuffers, checkIdx: Int): Boolean {
+        if (world.fluids[checkIdx] > 0.30f) return false
+        val bId = BlockId.fromInt(world.blocks[checkIdx])
+        return when (bId) {
+            BlockId.AIR,
+            BlockId.TORCH,
+            BlockId.TREE_SAPLING,
+            BlockId.BERRY_BUSH,
+            BlockId.WOOD_PLATFORM,
+            BlockId.GLASS,
+            BlockId.LEAVES -> true
+            BlockId.WOOD -> (world.floraMeta[checkIdx] and PLAYER_PLACED_BIT) == 0
+            else -> {
+                // A partially carved solid tile with an open vertical air channel lets ambient surface light through
+                val meta = GameRegistry.BLOCK_REGISTRY[bId]
+                if (meta?.solid == true) {
+                    world.destroyedPixelCounts[checkIdx] >= 28
+                } else {
+                    true
+                }
+            }
+        }
     }
 
     /**
-     * Spreads the visual grass overlay steadily onto air-exposed bare Loam Soil (BlockId.DIRT)
-     * from neighboring grass-covered soil (or sunlit surface soil) and sprouts tufts & flowers.
+     * Checks whether the air space at `(airTx, airTy)` receives direct or canopy-dappled
+     * ambient surface light from the sky through open air / foliage / glass — NOT light
+     * diffused through solid terrain tiles and NOT sealed inside a room or cave.
+     */
+    private fun hasAmbientSurfaceSkyLightAtAirTile(world: WorldBuffers, airTx: Int, airTy: Int): Boolean {
+        if (airTx !in 1 until (world.width - 1) || airTy !in 1 until (world.height - 4)) return false
+        val w = world.width
+        val airIdx = airTy * w + airTx
+        if (!isTileAirOrAmbientLightPassable(world, airIdx)) return false
+
+        // Must be near the surface horizon (never deep underground in caverns)
+        val localSurfY = world.surfaceHeights[airTx]
+        if (airTy > localSurfY + 14) return false
+
+        // Trace an unblocked ambient sky path upward (allowing up to 1 tile lateral drift per step for overhangs/slopes)
+        var curMinX = airTx
+        var curMaxX = airTx
+        val targetSkyY = (localSurfY - 2).coerceAtLeast(1)
+        if (airTy <= targetSkyY) return true
+
+        for (ty in (airTy - 1) downTo targetSkyY) {
+            var nextMinX = w
+            var nextMaxX = -1
+            val expandMin = (curMinX - 1).coerceAtLeast(1)
+            val expandMax = (curMaxX + 1).coerceAtMost(w - 2)
+            for (tx in expandMin..expandMax) {
+                val idx = ty * w + tx
+                // Background walls placed inside an enclosed player shelter block open ambient sky
+                val wallId = WallId.fromInt(world.walls[idx])
+                val isEnclosedSolidRoof = !isTileAirOrAmbientLightPassable(world, idx)
+                val isNaturalOrOpenWall = wallId == WallId.NONE || wallId == WallId.DIRT_WALL || wallId == WallId.DYNAMIC_DIRT_WALL
+                if (!isEnclosedSolidRoof && isNaturalOrOpenWall) {
+                    if (tx < nextMinX) nextMinX = tx
+                    if (tx > nextMaxX) nextMaxX = tx
+                }
+            }
+            if (nextMinX > nextMaxX) {
+                // Solid terrain roof blocks direct ambient surface light (only diffused through-tile light reaches below)
+                return false
+            }
+            curMinX = nextMinX.coerceIn(airTx - 4, airTx + 4)
+            curMaxX = nextMaxX.coerceIn(airTx - 4, airTx + 4)
+        }
+        return true
+    }
+
+    /**
+     * Returns true if the sub-pixel `(subX, subY)` of neighbor tile `(nTx, nTy)` is open air
+     * (either an air/flora tile without deep fluid, or a carved-out sub-pixel with no sand overlay).
+     */
+    private fun isNeighborSubPixelOpenAir(world: WorldBuffers, nTx: Int, nTy: Int, subX: Int, subY: Int): Boolean {
+        if (nTx !in 0 until world.width || nTy !in 0 until world.height) return false
+        val nIdx = nTy * world.width + nTx
+        if (world.fluids[nIdx] > 0.25f) return false
+        val nBlock = BlockId.fromInt(world.blocks[nIdx])
+        if (nBlock == BlockId.AIR ||
+            nBlock == BlockId.TORCH ||
+            nBlock == BlockId.TREE_SAPLING ||
+            nBlock == BlockId.BERRY_BUSH ||
+            nBlock == BlockId.WOOD_PLATFORM
+        ) {
+            return true
+        }
+        val nMeta = GameRegistry.BLOCK_REGISTRY[nBlock]
+        if (nMeta?.solid != true) return true
+        val row = nIdx * PIXELS_PER_BLOCK_SIDE + subY
+        val bit = 1 shl subX
+        return (world.pixelRows[row] and bit) != 0 && (world.sandOverlayRows[row] and bit) == 0
+    }
+
+    /**
+     * Checks if a `BlockId.DIRT` tile (whether full, sloped, stepped, or carved at an angle)
+     * has at least one intact dirt sub-pixel exposed to open air on its top or angled side face
+     * AND receives direct ambient surface light through that open air (not diffused through solid tiles).
+     */
+    private fun canSoilHoldGrassOverlay(world: WorldBuffers, tx: Int, ty: Int): Boolean {
+        if (tx !in 1 until (world.width - 1) || ty !in 2 until (world.height - 4)) return false
+        val w = world.width
+        val idx = ty * w + tx
+        val bId = world.blocks[idx]
+        if (bId != BlockId.DIRT.id && bId != BlockId.GRASS.id) return false
+        if (world.fluids[idx] > 0.25f) return false
+        if (world.destroyedPixelCounts[idx] >= PIXELS_PER_FULL_BLOCK) return false
+
+        val rowBase = idx * PIXELS_PER_BLOCK_SIDE
+        var exposedAtTopEdge = false
+        var exposedInsideCarvedSlope = false
+        var exposedAtLeftSlope = false
+        var exposedAtRightSlope = false
+
+        for (subY in 0 until PIXELS_PER_BLOCK_SIDE) {
+            val rowMask = world.pixelRows[rowBase + subY]
+            for (subX in 0 until PIXELS_PER_BLOCK_SIDE) {
+                val bit = 1 shl subX
+                if ((rowMask and bit) != 0) continue // Destroyed sub-pixel
+
+                // 1. Intact sub-pixel at top boundary of tile (subY == 0)
+                if (subY == 0) {
+                    if (isNeighborSubPixelOpenAir(world, tx, ty - 1, subX, PIXELS_PER_BLOCK_SIDE - 1)) {
+                        exposedAtTopEdge = true
+                    }
+                } else {
+                    // 2. Intact sub-pixel inside a carved slope/angle whose sub-pixel directly above (subX, subY - 1) is carved open air
+                    val aboveRow = rowBase + subY - 1
+                    if ((world.pixelRows[aboveRow] and bit) != 0 && (world.sandOverlayRows[aboveRow] and bit) == 0) {
+                        exposedInsideCarvedSlope = true
+                    }
+                }
+
+                // 3. Diagonal / side slope exposure on left or right faces
+                if (subX == 0) {
+                    if (isNeighborSubPixelOpenAir(world, tx - 1, ty, PIXELS_PER_BLOCK_SIDE - 1, subY)) {
+                        exposedAtLeftSlope = true
+                    }
+                } else {
+                    val lBit = 1 shl (subX - 1)
+                    if ((rowMask and lBit) != 0 && (world.sandOverlayRows[rowBase + subY] and lBit) == 0) {
+                        exposedInsideCarvedSlope = true
+                    }
+                }
+                if (subX == PIXELS_PER_BLOCK_SIDE - 1) {
+                    if (isNeighborSubPixelOpenAir(world, tx + 1, ty, 0, subY)) {
+                        exposedAtRightSlope = true
+                    }
+                } else {
+                    val rBit = 1 shl (subX + 1)
+                    if ((rowMask and rBit) != 0 && (world.sandOverlayRows[rowBase + subY] and rBit) == 0) {
+                        exposedInsideCarvedSlope = true
+                    }
+                }
+            }
+        }
+
+        if (!exposedAtTopEdge && !exposedInsideCarvedSlope && !exposedAtLeftSlope && !exposedAtRightSlope) {
+            return false
+        }
+
+        // Verify that at least one of the open air spaces touching this exposed dirt surface
+        // receives true ambient surface sky light (not underground light diffused through solid tiles)
+        if (exposedAtTopEdge && hasAmbientSurfaceSkyLightAtAirTile(world, tx, ty - 1)) return true
+        if (exposedInsideCarvedSlope && (
+                hasAmbientSurfaceSkyLightAtAirTile(world, tx, ty - 1) ||
+                    (tx > 1 && hasAmbientSurfaceSkyLightAtAirTile(world, tx - 1, ty)) ||
+                    (tx < w - 2 && hasAmbientSurfaceSkyLightAtAirTile(world, tx + 1, ty)) ||
+                    (tx > 1 && hasAmbientSurfaceSkyLightAtAirTile(world, tx - 1, ty - 1)) ||
+                    (tx < w - 2 && hasAmbientSurfaceSkyLightAtAirTile(world, tx + 1, ty - 1))
+                )
+        ) {
+            return true
+        }
+        if (exposedAtLeftSlope && (
+                hasAmbientSurfaceSkyLightAtAirTile(world, tx - 1, ty) ||
+                    hasAmbientSurfaceSkyLightAtAirTile(world, tx - 1, ty - 1)
+                )
+        ) {
+            return true
+        }
+        if (exposedAtRightSlope && (
+                hasAmbientSurfaceSkyLightAtAirTile(world, tx + 1, ty) ||
+                    hasAmbientSurfaceSkyLightAtAirTile(world, tx + 1, ty - 1)
+                )
+        ) {
+            return true
+        }
+
+        return false
+    }
+
+    /**
+     * Slowly grows grass outward from existing grass tiles onto adjacent bare dirt tiles
+     * (including carved slopes, steps, and angles) when exposed to open air and ambient surface light.
+     * Never spontaneously auto-fills isolated bare dirt without a neighboring grass source.
      */
     fun stepGrassSpreadTick(world: WorldBuffers, centerTx: Int, centerTy: Int) {
         val w = world.width
         val h = world.height
-        val minTx = (centerTx - 64).coerceAtLeast(2)
-        val maxTx = (centerTx + 64).coerceAtMost(w - 3)
+        val minTx = (centerTx - 56).coerceAtLeast(2)
+        val maxTx = (centerTx + 56).coerceAtMost(w - 3)
         var spreadCount = 0
+        val maxSpreadPerTick = 2
+        val hasDaylightForGrowth = world.currentSunBrightness >= 0.25f
+
+        // Snapshot existing grass tiles before spreading so a single tick never chain-cascades across multiple tiles
+        val eligibleToGrow = ArrayList<Int>(4)
 
         fun evaluateSoilTile(tx: Int, ty: Int) {
             val idx = ty * w + tx
-            if (world.blocks[idx] != BlockId.DIRT.id) return
-            val hasGrass = (world.floraMeta[idx] and GRASS_OVERLAY_BIT) != 0
+            val bId = world.blocks[idx]
+            if (bId != BlockId.DIRT.id && bId != BlockId.GRASS.id) return
+            val hasGrass = hasGrassOverlay(world, idx)
             val canHold = canSoilHoldGrassOverlay(world, tx, ty)
 
             if (hasGrass && !canHold) {
+                if (bId == BlockId.GRASS.id) {
+                    world.blocks[idx] = BlockId.DIRT.id
+                }
                 world.floraMeta[idx] = world.floraMeta[idx] and (GRASS_OVERLAY_BIT or GRASS_FLORA_MASK).inv()
                 world.markChunkDirtyAtTile(tx, ty)
                 world.markChunkDirtyAtTile(tx, ty - 1)
                 return
             }
 
-            if (!hasGrass && canHold && spreadCount < 22) {
-                var neighborHasGrass = false
-                for (dy in -2..2) {
+            // Grass only grows during ambient surface daylight/twilight and only from an adjacent existing grass tile
+            if (!hasGrass && canHold && hasDaylightForGrowth && spreadCount < maxSpreadPerTick) {
+                var adjacentGrassWeight = 0f
+                for (dy in -1..1) {
                     val ny = ty + dy
                     if (ny !in 2 until (h - 4)) continue
-                    for (dx in -2..2) {
+                    for (dx in -1..1) {
                         if (dx == 0 && dy == 0) continue
                         val nx = tx + dx
                         if (nx !in 1 until (w - 1)) continue
-                        if (hasGrassOverlay(world, ny * w + nx)) {
-                            neighborHasGrass = true
-                            break
+                        val nIdx = ny * w + nx
+                        if (hasGrassOverlay(world, nIdx)) {
+                            // Direct horizontal or 1-tile diagonal slope neighbor
+                            adjacentGrassWeight += if (dy == 0) 1.0f else 0.85f
                         }
                     }
-                    if (neighborHasGrass) break
+                }
+                // Also support steep 2-tile vertical steps/slopes if the intermediate air column is open
+                if (adjacentGrassWeight == 0f) {
+                    for (dx in -1..1) {
+                        if (dx == 0) continue
+                        val nx = tx + dx
+                        if (nx !in 1 until (w - 1)) continue
+                        for (dy in intArrayOf(-2, 2)) {
+                            val ny = ty + dy
+                            if (ny !in 2 until (h - 4)) continue
+                            if (hasGrassOverlay(world, ny * w + nx)) {
+                                adjacentGrassWeight += 0.45f
+                            }
+                        }
+                    }
                 }
 
-                val surfY = world.surfaceHeights[tx]
-                val biome = getBiomeAtTile(tx, ty, w, h, world.desertOnWest)
-                val isSunlitSurface = ty <= surfY + 1 &&
-                    (biome == BiomeId.GRASSLANDS || biome == BiomeId.VERDANT_FRONTIER)
-
-                val chance = when {
-                    neighborHasGrass -> 0.42f
-                    isSunlitSurface -> 0.08f
-                    else -> 0f
-                }
-
-                if (chance > 0f && Random.nextFloat() < chance) {
-                    val floraVariant = Random.nextInt(4)
-                    val baseMeta = world.floraMeta[idx] and (GRASS_OVERLAY_BIT or GRASS_FLORA_MASK).inv()
-                    world.floraMeta[idx] = baseMeta or GRASS_OVERLAY_BIT or (floraVariant shl GRASS_FLORA_SHIFT)
-                    world.markChunkDirtyAtTile(tx, ty)
-                    world.markChunkDirtyAtTile(tx, ty - 1)
-                    spreadCount++
+                if (adjacentGrassWeight > 0f) {
+                    // Slow, organic spread chance (~6.5% for 1 neighbor, capped at 11% for multiple neighbors)
+                    val chance = (0.065f * adjacentGrassWeight).coerceAtMost(0.11f)
+                    if (Random.nextFloat() < chance) {
+                        eligibleToGrow.add(idx)
+                        spreadCount++
+                    }
                 }
             }
         }
 
-        // 1. Evaluate active region around the player (surface to upper caverns)
+        // 1. Evaluate active region around the player (surface to upper slopes/trenches)
         for (tx in minTx..maxTx) {
             val surfY = world.surfaceHeights[tx]
-            val minTy = (min(surfY - 3, centerTy - 28)).coerceAtLeast(4)
-            val maxTy = (max(surfY + 18, centerTy + 24)).coerceAtMost(h - 6)
+            val minTy = (min(surfY - 4, centerTy - 24)).coerceAtLeast(4)
+            val maxTy = (max(surfY + 14, centerTy + 20)).coerceAtMost(h - 6)
             for (ty in minTy..maxTy) {
                 evaluateSoilTile(tx, ty)
             }
         }
 
-        // 2. Sample a light sweep of global surface columns so distant grass also heals over time
-        repeat(48) {
+        // 2. Sample a light sweep of global surface columns so distant grass also creeps slowly
+        repeat(24) {
             val tx = Random.nextInt(4, w - 4)
             val surfY = world.surfaceHeights[tx]
-            for (dy in -1..3) {
+            for (dy in -2..3) {
                 val ty = (surfY + dy).coerceIn(4, h - 6)
                 evaluateSoilTile(tx, ty)
             }
+        }
+
+        // Apply newly grown grass overlays after scan completes
+        for (i in 0 until eligibleToGrow.size) {
+            val idx = eligibleToGrow[i]
+            val tx = idx % w
+            val ty = idx / w
+            val floraVariant = Random.nextInt(4)
+            val baseMeta = world.floraMeta[idx] and (GRASS_OVERLAY_BIT or GRASS_FLORA_MASK).inv()
+            world.floraMeta[idx] = baseMeta or GRASS_OVERLAY_BIT or (floraVariant shl GRASS_FLORA_SHIFT)
+            world.markChunkDirtyAtTile(tx, ty)
+            world.markChunkDirtyAtTile(tx, ty - 1)
         }
     }
 
@@ -1768,7 +2607,7 @@ object WorldEngine {
         } else 1f
 
         val effectiveArcDegrees = (baseArcDeg * 1.35f * mod.arcWidthMult * gear.arcMult).coerceIn(20f, 168f)
-        val effectiveReachTiles = ((baseReachTiles + 0.45f) * gear.reachMult).coerceIn(1.2f, 5.2f)
+        val effectiveReachTiles = ((baseReachTiles + 0.65f) * gear.reachMult).coerceIn(2.0f, 6.5f)
         val effectiveDamageFloat = baseDamage * mod.damageMult * gear.damageMult * tierMult * weatherSynergyMult * elementWeatherMult
         val effectiveToolPowerInt = (baseToolPower * gear.miningMult * tierMult).roundToInt()
         val effectiveCarveBudgetFloat = (baseBudget * 1.2f * (effectiveDamageFloat / 15f) *
@@ -1884,7 +2723,11 @@ object WorldEngine {
             for (tx in minTx..maxTx) {
                 val idx = ty * world.width + tx
                 val blockId = BlockId.fromInt(world.blocks[idx])
-                if (blockId == BlockId.AIR || blockId == BlockId.BEDROCK) continue
+                if (blockId == BlockId.AIR ||
+                    blockId == BlockId.BEDROCK ||
+                    blockId == BlockId.PORTAL_MONOLITH ||
+                    blockId == BlockId.PORTAL_RIFT
+                ) continue
                 val hasSandOverlay = blockId != BlockId.SAND && WorldParityEngine.countOverlaySandPixels(world, idx) > 0
 
                 val pRowBase = idx * PIXELS_PER_BLOCK_SIDE
@@ -2037,6 +2880,19 @@ object WorldEngine {
             modifiedTiles.add(c.tileIdx)
             world.markChunkDirtyAtTile(c.tx, c.ty)
             if (c.py == 0 && c.ty > 0) world.markChunkDirtyAtTile(c.tx, c.ty - 1)
+
+            // If top-surface turf sub-pixels of a grass-covered dirt block are carved away, strip the grass overlay
+            // so the newly exposed/sloped bare soil must slowly regrow grass from a neighboring grass tile
+            if (c.py <= 1 && (blockId == BlockId.DIRT || blockId == BlockId.GRASS) && hasGrassOverlay(world, c.tileIdx)) {
+                val topRowCarved = Integer.bitCount(world.pixelRows[c.tileIdx * PIXELS_PER_BLOCK_SIDE] and 0xFF)
+                if (topRowCarved >= 3) {
+                    if (world.blocks[c.tileIdx] == BlockId.GRASS.id) {
+                        world.blocks[c.tileIdx] = BlockId.DIRT.id
+                    }
+                    world.floraMeta[c.tileIdx] = world.floraMeta[c.tileIdx] and (GRASS_OVERLAY_BIT or GRASS_FLORA_MASK).inv()
+                    if (c.ty > 0) world.markChunkDirtyAtTile(c.tx, c.ty - 1)
+                }
+            }
 
             val gKey = c.tileIdx shl 1
             val grp = carvedGroups.getOrPut(gKey) {
@@ -2351,12 +3207,12 @@ object WorldEngine {
             for (nyOffset in -1..1) {
                 val ny = cy + nyOffset
                 if (ny !in 2 until (h - 2)) continue
-                // Allow canopy leaves slightly below rootTy only on Small trees with low crowns, otherwise stay at/above rootTy
+                // Allow low-hanging limb canopies up to 1 tile below rootTy (without touching ground root flares below a mid-trunk cut)
                 if (ny > rootTy) continue
                 for (nxOffset in -1..1) {
                     if (nxOffset == 0 && nyOffset == 0) continue
                     val nx = cx + nxOffset
-                    if (nx !in 2 until (w - 2) || abs(nx - trunkTx) > 6) continue
+                    if (nx !in 2 until (w - 2) || abs(nx - trunkTx) > 10) continue
                     val nIdx = ny * w + nx
                     if (nIdx in visited) continue
                     val nb = BlockId.fromInt(world.blocks[nIdx])
@@ -2533,7 +3389,12 @@ object WorldEngine {
         if (px !in 0 until PIXELS_PER_BLOCK_SIDE || py !in 0 until PIXELS_PER_BLOCK_SIDE) return false
         val idx = ty * world.width + tx
         val blockId = BlockId.fromInt(world.blocks[idx])
-        if (blockId == BlockId.AIR || blockId == BlockId.BEDROCK || blockId == BlockId.TORCH) return false
+        if (blockId == BlockId.AIR ||
+            blockId == BlockId.BEDROCK ||
+            blockId == BlockId.TORCH ||
+            blockId == BlockId.PORTAL_MONOLITH ||
+            blockId == BlockId.PORTAL_RIFT
+        ) return false
         val meta = GameRegistry.BLOCK_REGISTRY[blockId] ?: return false
         if (meta.isFurniture || meta.isStation) return false
 
@@ -2560,6 +3421,16 @@ object WorldEngine {
             }
         }
         if (changed) {
+            if (carve && py <= 1 && (blockId == BlockId.DIRT || blockId == BlockId.GRASS) && hasGrassOverlay(world, idx)) {
+                val topRowCarved = Integer.bitCount(world.pixelRows[idx * PIXELS_PER_BLOCK_SIDE] and 0xFF)
+                if (topRowCarved >= 3) {
+                    if (world.blocks[idx] == BlockId.GRASS.id) {
+                        world.blocks[idx] = BlockId.DIRT.id
+                    }
+                    world.floraMeta[idx] = world.floraMeta[idx] and (GRASS_OVERLAY_BIT or GRASS_FLORA_MASK).inv()
+                    if (ty > 0) world.markChunkDirtyAtTile(tx, ty - 1)
+                }
+            }
             world.markChunkDirtyAtTile(tx, ty)
             if (carve) {
                 detachUnsupportedTreesAround(world, tx, ty, fallDir = 1f, outFallingTrees = outFallingTrees)
@@ -2583,6 +3454,29 @@ object WorldEngine {
      * Water conserves 100% of its volume (zero soil drainage) and flows continuously downward, diagonally,
      * and horizontally across connected basins until every fluid surface settles completely flat.
      */
+    private fun wakeConnectedHorizontalFluidSpan(world: WorldBuffers, tx: Int, ty: Int, maxSpanTiles: Int = 8) {
+        val w = world.width
+        val h = world.height
+        for (dy in -1..1) {
+            val ny = ty + dy
+            if (ny !in 1 until (h - 1)) continue
+            val rowOff = ny * w
+            for (dir in intArrayOf(-1, 1)) {
+                for (step in 1..maxSpanTiles) {
+                    val nx = tx + dir * step
+                    if (nx !in 1 until (w - 1)) break
+                    val nIdx = rowOff + nx
+                    if (world.fluidTypes[nIdx] != FluidType.NONE.id && world.fluids[nIdx] > 0.005f) {
+                        world.wakePhysicsTile(nx, ny)
+                        if (ny > 1) world.wakePhysicsTile(nx, ny - 1)
+                    } else if (isTileSolidForCollision(world, nx, ny) && world.destroyedPixelCounts[nIdx] == 0) {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
     fun stepFluidSimulation(
         world: WorldBuffers,
         centerTx: Int = world.width / 2,
@@ -2592,6 +3486,7 @@ object WorldEngine {
         outFallingTrees: MutableList<FallingTreeEntity>? = null,
         outDrops: MutableList<DroppedPixelEntity>? = null
     ) {
+        if (world.activePhysicsTotalCount <= 0) return
         val w = world.width
         val h = world.height
         val minX = (centerTx - 54).coerceAtLeast(2)
@@ -2601,9 +3496,20 @@ object WorldEngine {
         val leftToRight = (fluidTickCount and 1) == 0
 
         for (ty in maxY downTo minY) {
+            if (world.activePhysicsRowCounts[ty] <= 0) continue
+            val rowOff = ty * w
             for (stepTx in minX..maxX) {
                 val tx = if (leftToRight) stepTx else (maxX - (stepTx - minX))
-                stepFluidTileAt(
+                val idx = rowOff + tx
+                if (!world.activePhysicsTiles[idx]) continue
+                val fType = FluidType.fromInt(world.fluidTypes[idx])
+                val hasFluid = fType != FluidType.NONE && world.fluids[idx] > 0.005f
+                if (!hasFluid) {
+                    continue
+                }
+                val isPendingMagma = fType == FluidType.MAGMA && (fluidTickCount % 3 != 0)
+                val isActiveAcid = fType == FluidType.ACID
+                val moved = stepFluidTileAt(
                     world = world,
                     tx = tx,
                     ty = ty,
@@ -2615,10 +3521,39 @@ object WorldEngine {
                     magmaEveryTick = false,
                     markDirty = true,
                     outFallingTrees = outFallingTrees,
-                    outDrops = outDrops
+                    outDrops = outDrops,
+                    onMovedTarget = { nTx, nTy ->
+                        world.wakePhysicsNeighborhood(nTx, nTy, 2)
+                        if (nTx != tx || nTy != ty) {
+                            wakeConnectedHorizontalFluidSpan(world, nTx, nTy, 7)
+                        }
+                    }
                 )
+                if (moved) {
+                    world.wakePhysicsNeighborhood(tx, ty, 2)
+                    wakeConnectedHorizontalFluidSpan(world, tx, ty, 7)
+                }
+                if (moved || isPendingMagma || isActiveAcid) {
+                    world.fluidMovedThisTick[idx] = true
+                }
             }
         }
+    }
+
+    private fun isFluidSubPixelSupportedBelow(
+        world: WorldBuffers,
+        subX: Int,
+        subY: Int
+    ): Boolean {
+        val belowSubY = subY + 1
+        val bTx = subX shr 3
+        val bTy = belowSubY shr 3
+        if (bTx !in 1 until (world.width - 1) || bTy !in 1 until (world.height - 1)) return true
+        val bPx = subX and 7
+        val bPy = belowSubY and 7
+        if (isSubPixelSolid(world, bTx, bTy, bPx, bPy)) return true
+        val bIdx = bTy * world.width + bTx
+        return (world.fluidRows[bIdx * PIXELS_PER_BLOCK_SIDE + bPy] and (1 shl bPx)) != 0
     }
 
     private inline fun stepFluidTileAt(
@@ -2706,6 +3641,7 @@ object WorldEngine {
         }
 
         val scanDir = if (((tx + ty + fluidTickCount) and 1) == 0) 1 else -1
+        val maxFallSteps = if (fType == FluidType.MAGMA) 2 else 4
         var tileModified = false
 
         for (py in (PIXELS_PER_BLOCK_SIDE - 1) downTo 0) {
@@ -2720,29 +3656,46 @@ object WorldEngine {
                 val globalSubX = (tx shl 3) + px
                 val globalSubY = (ty shl 3) + py
 
-                // 1. Try move straight down to (px, py + 1)
-                if (tryMoveFluidSubPixel(world, idx, rowBase + py, bit, fType, globalSubX, globalSubY + 1, markDirty)) {
+                // 1. Continuous gravity fall & diagonal cascade (up to maxFallSteps sub-pixels per step so waterfalls pour naturally)
+                var curSubX = globalSubX
+                var curSubY = globalSubY
+                var fellSteps = 0
+                while (fellSteps < maxFallSteps) {
+                    val cTx = curSubX shr 3
+                    val cTy = curSubY shr 3
+                    val cPx = curSubX and 7
+                    val cPy = curSubY and 7
+                    val cIdx = cTy * w + cTx
+                    val cRowIdx = cIdx * PIXELS_PER_BLOCK_SIDE + cPy
+                    val cBit = 1 shl cPx
+                    val stepDir = if (((cTx + cTy + cPy + fluidTickCount) and 1) == 0) scanDir else -scanDir
+
+                    if (tryMoveFluidSubPixel(world, cIdx, cRowIdx, cBit, fType, curSubX, curSubY + 1, markDirty)) {
+                        curSubY += 1
+                        fellSteps++
+                    } else if (tryMoveFluidSubPixel(world, cIdx, cRowIdx, cBit, fType, curSubX + stepDir, curSubY + 1, markDirty)) {
+                        curSubX += stepDir
+                        curSubY += 1
+                        fellSteps++
+                    } else if (tryMoveFluidSubPixel(world, cIdx, cRowIdx, cBit, fType, curSubX - stepDir, curSubY + 1, markDirty)) {
+                        curSubX -= stepDir
+                        curSubY += 1
+                        fellSteps++
+                    } else {
+                        break
+                    }
+                }
+                if (fellSteps > 0) {
                     tileModified = true
-                    activeSubPixels--
-                    onMovedTarget(globalSubX shr 3, (globalSubY + 1) shr 3)
+                    if ((curSubX shr 3) != tx || (curSubY shr 3) != ty) {
+                        activeSubPixels--
+                    }
+                    onMovedTarget(curSubX shr 3, curSubY shr 3)
                     continue
                 }
 
-                // 2. Try down-diagonal (px ± 1, py + 1)
-                if (tryMoveFluidSubPixel(world, idx, rowBase + py, bit, fType, globalSubX + scanDir, globalSubY + 1, markDirty)) {
-                    tileModified = true
-                    activeSubPixels--
-                    onMovedTarget((globalSubX + scanDir) shr 3, (globalSubY + 1) shr 3)
-                    continue
-                }
-                if (tryMoveFluidSubPixel(world, idx, rowBase + py, bit, fType, globalSubX - scanDir, globalSubY + 1, markDirty)) {
-                    tileModified = true
-                    activeSubPixels--
-                    onMovedTarget((globalSubX - scanDir) shr 3, (globalSubY + 1) shr 3)
-                    continue
-                }
-
-                // 3. Hydrostatic horizontal surface scan across up to 48 sub-pixels (6 tiles)
+                // 2. Hydrostatic horizontal surface scan across supported surface / fluid pool
+                //    (Never projects horizontally across open unsupported air; stops and pours down at the very first ledge drop!)
                 var movedHorizontally = false
                 val maxRun = if (fType == FluidType.MAGMA) 16 else 48
                 for (dirPass in 0..1) {
@@ -2770,6 +3723,10 @@ object WorldEngine {
                         val nBit = 1 shl nPx
                         val targetOccupied = (world.fluidRows[nRowIdx] and nBit) != 0
                         if (targetOccupied) {
+                            // If this occupied fluid cell has no support underneath it, stop scanning through mid-air fluid
+                            if (!isFluidSubPixelSupportedBelow(world, targetSubX, globalSubY)) {
+                                break
+                            }
                             continue
                         }
 
@@ -2781,19 +3738,35 @@ object WorldEngine {
                             !isSubPixelSolid(world, bTx, bTy, nPx, bPy) &&
                             (world.fluidRows[(bTy * w + bTx) * PIXELS_PER_BLOCK_SIDE + bPy] and nBit) == 0
 
-                        val targetSubCount = if (nIdx == idx) activeSubPixels else countTileFluidSubPixels(world, nIdx)
-                        val shouldLevelCrest = (nIdx != idx && activeSubPixels - targetSubCount >= 2) ||
-                            (py < 7 && (world.fluidRows[rowBase + py + 1] and bit) != 0 && targetSubCount == 0)
-
-                        if (hasLowerDrop || shouldLevelCrest) {
-                            if (tryMoveFluidSubPixel(world, idx, rowBase + py, bit, fType, targetSubX, globalSubY, markDirty)) {
+                        if (hasLowerDrop) {
+                            // Reached a ledge / drain drop! Pour directly into the drop cell (targetSubX, belowSubY)
+                            // and NEVER continue scanning horizontally across open air beyond this ledge.
+                            val movedIntoDrop = tryMoveFluidSubPixel(world, idx, rowBase + py, bit, fType, targetSubX, belowSubY, markDirty) ||
+                                tryMoveFluidSubPixel(world, idx, rowBase + py, bit, fType, targetSubX, globalSubY, markDirty)
+                            if (movedIntoDrop) {
                                 tileModified = true
                                 activeSubPixels--
                                 movedHorizontally = true
+                                onMovedTarget(nTx, bTy)
+                            }
+                            break
+                        }
+
+                        // Target is empty and supported below (by solid floor or fluid below): level crest into the nearest basin low spot
+                        val targetSubCount = if (nIdx == idx) activeSubPixels else countTileFluidSubPixels(world, nIdx)
+                        val shouldLevelCrest = (nIdx != idx && activeSubPixels - targetSubCount >= 1) ||
+                            (py < 7 && (world.fluidRows[rowBase + py + 1] and bit) != 0)
+
+                        if (shouldLevelCrest) {
+                            if (tryMoveFluidSubPixel(world, idx, rowBase + py, bit, fType, targetSubX, globalSubY, markDirty)) {
+                                tileModified = true
+                                if (nIdx != idx) activeSubPixels--
+                                movedHorizontally = true
                                 onMovedTarget(nTx, ty)
-                                break
                             }
                         }
+                        // Always stop at the first empty cell in this direction so fluid advances contiguously instead of teleporting across air
+                        break
                     }
                     if (movedHorizontally) break
                 }
@@ -2873,6 +3846,7 @@ object WorldEngine {
         outFallingTrees: MutableList<FallingTreeEntity>? = null,
         outDrops: MutableList<DroppedPixelEntity>? = null
     ) {
+        if (world.activePhysicsTotalCount <= 0) return
         val w = world.width
         val h = world.height
         val minX = (centerTx - 48).coerceAtLeast(2)
@@ -2881,15 +3855,27 @@ object WorldEngine {
         val maxY = (centerTy + 38).coerceAtMost(h - 5)
 
         for (ty in maxY downTo minY) {
+            if (world.activePhysicsRowCounts[ty] <= 0) continue
+            val rowOff = ty * w
             for (tx in minX..maxX) {
-                stepSandTileAt(
+                val idx = rowOff + tx
+                if (!world.activePhysicsTiles[idx]) continue
+                val fluidKeptAwake = world.fluidMovedThisTick[idx]
+                world.fluidMovedThisTick[idx] = false
+                val sandMoved = stepSandTileAt(
                     world = world,
                     tx = tx,
                     ty = ty,
                     markDirty = true,
                     outFallingTrees = outFallingTrees,
-                    outDrops = outDrops
+                    outDrops = outDrops,
+                    onMovedTarget = { nTx, nTy -> world.wakePhysicsNeighborhood(nTx, nTy, 2) }
                 )
+                if (sandMoved) {
+                    world.wakePhysicsNeighborhood(tx, ty, 2)
+                } else if (!fluidKeptAwake) {
+                    world.sleepPhysicsTile(tx, ty)
+                }
             }
         }
     }
@@ -3110,8 +4096,8 @@ object WorldEngine {
     }
 
     // Pre-allocated zero-GC scratch arrays for the windowed 2x2 sub-pixel lighting solver
-    private const val LIGHT_WIN_HALF_TX = 24
-    private const val LIGHT_WIN_HALF_TY = 18
+    private const val LIGHT_WIN_HALF_TX = 36
+    private const val LIGHT_WIN_HALF_TY = 32
     private const val MAX_WIN_SUB_W = (LIGHT_WIN_HALF_TX * 2 + 1) * PIXELS_PER_BLOCK_SIDE
     private const val MAX_WIN_SUB_H = (LIGHT_WIN_HALF_TY * 2 + 1) * PIXELS_PER_BLOCK_SIDE
     private val subLightScratch = IntArray(MAX_WIN_SUB_W * MAX_WIN_SUB_H)
@@ -3120,7 +4106,7 @@ object WorldEngine {
     private val subBfsQueue = IntArray(MAX_WIN_SUB_W * MAX_WIN_SUB_H)
 
     /**
-     * Traces a volumetric light ray in 2x2 sub-pixel increments from `(startWorldX, startWorldY)`
+     * Traces a volumetric light ray in sub-pixel increments from `(startWorldX, startWorldY)`
      * along `angleRad` up to `maxDistPx`. Passes through open air, GLASS, and carved 2x2 sub-pixel gaps
      * (`pixelRows` bit == 1), and stops at intact opaque 2x2 solid sub-pixels.
      */
@@ -3133,8 +4119,8 @@ object WorldEngine {
     ): Float {
         val dirX = cos(angleRad)
         val dirY = sin(angleRad)
-        var dist = 3f
-        val step = 2.0f // 1 sub-pixel (2 world px)
+        var dist = 4f
+        val step = 4.0f // 2 sub-pixels (4 world px) for fast 60 FPS ray fan tracing
         while (dist < maxDistPx) {
             val wx = startWorldX + dirX * dist
             val wy = startWorldY + dirY * dist
@@ -3142,7 +4128,7 @@ object WorldEngine {
             val ty = (wy / TILE_SIZE).toInt()
             if (tx !in 0 until world.width || ty !in 0 until world.height) return dist
             val bId = BlockId.fromInt(world.blocks[ty * world.width + tx])
-            if (bId != BlockId.AIR && bId != BlockId.GLASS && bId != BlockId.TORCH) {
+            if (bId != BlockId.AIR && bId != BlockId.GLASS && bId != BlockId.TORCH && bId != BlockId.PORTAL_RIFT) {
                 val px = ((wx % TILE_SIZE) / SUB_PIXEL_SIZE_PX).toInt().coerceIn(0, 7)
                 val py = ((wy % TILE_SIZE) / SUB_PIXEL_SIZE_PX).toInt().coerceIn(0, 7)
                 if (isSubPixelSolid(world, tx, ty, px, py)) {
@@ -3152,6 +4138,35 @@ object WorldEngine {
             dist += step
         }
         return maxDistPx
+    }
+
+    private const val VOLUMETRIC_EMITTER_RAY_COUNT = 16
+
+    /**
+     * Pre-computes the 16-vertex occluded world-space polygon for a VolumetricPointEmitter
+     * during lighting solver updates so the 60 FPS draw loop never runs ray marches per frame.
+     */
+    fun buildVolumetricEmitterPolygon(
+        world: WorldBuffers,
+        worldX: Float,
+        worldY: Float,
+        radiusPx: Float
+    ): FloatArray {
+        val pts = FloatArray(VOLUMETRIC_EMITTER_RAY_COUNT * 2)
+        val angleStep = (2f * PI.toFloat()) / VOLUMETRIC_EMITTER_RAY_COUNT
+        for (rIdx in 0 until VOLUMETRIC_EMITTER_RAY_COUNT) {
+            val theta = rIdx * angleStep
+            val hitDistWorld = traceVolumetricRayDistancePx(
+                world = world,
+                startWorldX = worldX,
+                startWorldY = worldY,
+                angleRad = theta,
+                maxDistPx = radiusPx
+            )
+            pts[rIdx * 2] = worldX + cos(theta) * hitDistWorld
+            pts[rIdx * 2 + 1] = worldY + sin(theta) * hitDistWorld
+        }
+        return pts
     }
 
     /**
@@ -3216,13 +4231,20 @@ object WorldEngine {
                     for (px in 0 until PIXELS_PER_BLOCK_SIDE) {
                         val bit = 1 shl px
                         val hasFluid = (fluidMask and bit) != 0
+                        val isNaturalTreeWood = bId == BlockId.WOOD &&
+                            (world.floraMeta[idx] and PLAYER_PLACED_BIT) == 0 &&
+                            ty < world.surfaceHeights[tx]
                         val medium: Byte = when {
-                            bId == BlockId.AIR || bId == BlockId.GLASS || bId == BlockId.TORCH -> {
+                            bId == BlockId.AIR ||
+                                bId == BlockId.GLASS ||
+                                bId == BlockId.TORCH ||
+                                bId == BlockId.PORTAL_RIFT ||
+                                (bId == BlockId.PORTAL_MONOLITH && (world.floraMeta[idx] and 0x01) != 0) -> {
                                 if (hasFluid && fType == FluidType.WATER) 1 else 0
                             }
-                            bId == BlockId.LEAVES || bId == BlockId.BERRY_BUSH -> {
+                            bId == BlockId.LEAVES || bId == BlockId.BERRY_BUSH || isNaturalTreeWood -> {
                                 val isCarved = (world.pixelRows[rowBase + py] and bit) != 0
-                                if (isCarved) 0 else 3
+                                if (isCarved && !isNaturalTreeWood) 0 else 3
                             }
                             else -> {
                                 if (isSubPixelSolid(world, tx, ty, px, py)) 2 else 0
@@ -3236,18 +4258,16 @@ object WorldEngine {
 
         var qHead = 0
         var qTail = 0
-        val sunColorHex = when {
-            sunBrightness > 0.68f -> 0xFFFFFBEB // Bright Solar Ivory
-            sunBrightness > 0.36f -> 0xFFFDE68A // Warm Morning/Dusk Gold
-            else -> 0xFF7DD3FC                  // Moonlit Starlight Cyan
-        }
-        val sunTiltPerSubY = sin((worldTime - 0.5f) * PI.toFloat()) * 0.28f
+        val sunColorHex = computeAmbientSkyTintRgb(sunBrightness)
+        world.currentSunBrightness = sunBrightness
+        world.currentSkyTintRgb = (sunColorHex and 0xFFFFFFL).toInt()
+        val sunTiltPerSubY = sin((worldTime - 0.25f) * PI.toFloat() * 2f) * 0.28f
 
-        world.activeVolumetricShafts.clear()
-        world.activeVolumetricEmitters.clear()
+        val nextShafts = ArrayList<VolumetricLightShaft>(48)
+        val nextEmitters = ArrayList<VolumetricPointEmitter>(32)
 
-        // 2. Stage 1: Sub-Pixel Sky Ray Pass, Bright Surface Skin & Faint Leaf Dapple
-        val skyBaseLum = (sunBrightness * 255f).roundToInt().coerceIn(64, 255)
+        // 2. Stage 1: Sub-Pixel Sky Ray Pass, Surface Skin & Leaf Dapple tied directly to Day/Night sunBrightness
+        val skyBaseLum = (sunBrightness * 255f).roundToInt().coerceIn(24, 255)
         val leafDappleFloor = (skyBaseLum * 0.84f).roundToInt().coerceAtLeast(ambientFloor)
         for (localSubX in 0 until winSubW) {
             val globalSubX = (minX shl 3) + localSubX
@@ -3255,16 +4275,19 @@ object WorldEngine {
             val px = globalSubX and 7
             val surfY = world.surfaceHeights[tx]
 
-            // Trace from surface downward (even above minY) so solid attenuation depth is accurate
+            // Trace from surface downward (even above minY) so solid attenuation depth is accurate.
+            // Never count natural tree trunks/branches above surfY as underground solid roof occlusion!
             var solidSubsTraversed = 0
             var rayLum = if (minY <= surfY) {
                 skyBaseLum
             } else {
                 var accumSolidSubs = 0
                 for (checkTy in surfY until minY) {
-                    val cBId = BlockId.fromInt(world.blocks[checkTy * w + tx])
+                    val cIdx = checkTy * w + tx
+                    val cBId = BlockId.fromInt(world.blocks[cIdx])
+                    val isNaturalWood = cBId == BlockId.WOOD && (world.floraMeta[cIdx] and PLAYER_PLACED_BIT) == 0
                     if (cBId != BlockId.AIR && cBId != BlockId.GLASS && cBId != BlockId.TORCH &&
-                        cBId != BlockId.LEAVES && cBId != BlockId.BERRY_BUSH
+                        cBId != BlockId.LEAVES && cBId != BlockId.BERRY_BUSH && !isNaturalWood
                     ) {
                         for (cpy in 0 until PIXELS_PER_BLOCK_SIDE) {
                             if (isSubPixelSolid(world, tx, checkTy, px, cpy)) {
@@ -3329,7 +4352,7 @@ object WorldEngine {
                         if (blockedBySolidRoof) {
                             rayLum = ambientFloor
                         } else {
-                            // Tree Leaves & Berry Bushes: preserve faint dapple (~84% floor) without dark ground shadows
+                            // Tree Leaves, Canopy Branches & Berry Bushes: preserve faint dapple (~84% floor) without dark ground shadows
                             val dappleStep = if (((globalSubX + globalSubY) and 1) == 0) 1 else 0
                             rayLum = (rayLum - dappleStep).coerceAtLeast(leafDappleFloor)
                             if (rayLum > subLightScratch[winIdx]) {
@@ -3363,9 +4386,9 @@ object WorldEngine {
                         }
                         if (apertureStartSubY != -1) {
                             val shaftLenSub = globalSubY - apertureStartSubY
-                            if (!blockedBySolidRoof && shaftLenSub >= 4 && world.activeVolumetricShafts.size < 44) {
+                            if (!blockedBySolidRoof && shaftLenSub >= 4 && nextShafts.size < 44) {
                                 recordOrMergeVolumetricShaft(
-                                    shafts = world.activeVolumetricShafts,
+                                    shafts = nextShafts,
                                     entryWorldX = globalSubX * SUB_PIXEL_SIZE_PX.toFloat(),
                                     entryWorldY = apertureStartSubY * SUB_PIXEL_SIZE_PX.toFloat(),
                                     lengthPx = (shaftLenSub * SUB_PIXEL_SIZE_PX).toFloat().coerceAtMost(132f),
@@ -3376,14 +4399,16 @@ object WorldEngine {
                             }
                             apertureStartSubY = -1
                         }
-                        blockedBySolidRoof = true
-                        solidSubsTraversed++
-                        val decay = when {
-                            solidSubsTraversed <= 8 -> 1
-                            solidSubsTraversed <= 32 -> 2
-                            else -> 3
+                        if (ty >= surfY) {
+                            blockedBySolidRoof = true
+                            solidSubsTraversed++
+                            val decay = when {
+                                solidSubsTraversed <= 8 -> 1
+                                solidSubsTraversed <= 32 -> 2
+                                else -> 3
+                            }
+                            rayLum = (rayLum - decay).coerceAtLeast(ambientFloor)
                         }
-                        rayLum = (rayLum - decay).coerceAtLeast(ambientFloor)
                     }
                 }
             }
@@ -3391,9 +4416,9 @@ object WorldEngine {
             if (apertureStartSubY != -1 && !blockedBySolidRoof) {
                 val endGlobalSubY = (minY shl 3) + winSubH
                 val shaftLenSub = endGlobalSubY - apertureStartSubY
-                if (shaftLenSub >= 5 && world.activeVolumetricShafts.size < 44) {
+                if (shaftLenSub >= 5 && nextShafts.size < 44) {
                     recordOrMergeVolumetricShaft(
-                        shafts = world.activeVolumetricShafts,
+                        shafts = nextShafts,
                         entryWorldX = globalSubX * SUB_PIXEL_SIZE_PX.toFloat(),
                         entryWorldY = apertureStartSubY * SUB_PIXEL_SIZE_PX.toFloat(),
                         lengthPx = (shaftLenSub * SUB_PIXEL_SIZE_PX).toFloat().coerceAtMost(132f),
@@ -3409,29 +4434,31 @@ object WorldEngine {
         data class ColorEmitter(val tx: Int, val ty: Int, val radiusTiles: Float, val r: Int, val g: Int, val b: Int, val weight: Float)
         val colorEmitters = ArrayList<ColorEmitter>(32)
 
-        // Player Lantern: glows only underground or at dusk/night (no bright spotlight ring in daytime)
+        // Player Lantern: glows underground or at dusk/night to carve a warm playable light pool in the dark
         val safePlayerTx = playerTx.coerceIn(0, w - 1)
         val playerDepthTiles = playerTy - world.surfaceHeights[safePlayerTx]
         val isUnderground = playerDepthTiles > 2
-        val isDuskOrNight = sunBrightness < 0.66f
+        val isDuskOrNight = sunBrightness < 0.72f
         if (isUnderground || isDuskOrNight) {
-            val nightWeight = if (isDuskOrNight) ((0.66f - sunBrightness) / 0.30f).coerceIn(0.35f, 1.0f) else 0f
+            val nightWeight = if (isDuskOrNight) ((0.72f - sunBrightness) / 0.48f).coerceIn(0.28f, 1.0f) else 0f
             val depthWeight = if (isUnderground) ((playerDepthTiles - 2) / 5f).coerceIn(0.4f, 1.0f) else 0f
-            val lanternStrength = max(nightWeight, depthWeight).coerceIn(0.35f, 1.0f)
+            val lanternStrength = max(nightWeight, depthWeight).coerceIn(0.28f, 1.0f)
             val pSubX = ((playerExactX / SUB_PIXEL_SIZE_PX).toInt() - (minX shl 3)).coerceIn(0, winSubW - 1)
             val pSubY = ((playerExactY / SUB_PIXEL_SIZE_PX).toInt() - (minY shl 3)).coerceIn(0, winSubH - 1)
-            val lanternLum = (200 + 46 * lanternStrength).roundToInt().coerceIn(190, 246)
+            val lanternLum = (206 + 44 * lanternStrength).roundToInt().coerceIn(195, 250)
             seedSubPixelLight(pSubX, pSubY, lanternLum, winSubW, winSubH) { winIdx ->
                 if (qTail < subBfsQueue.size) subBfsQueue[qTail++] = winIdx
             }
-            colorEmitters.add(ColorEmitter(playerTx, playerTy, 9.5f, 255, 232, 185, 1.15f * lanternStrength))
-            world.activeVolumetricEmitters.add(
+            colorEmitters.add(ColorEmitter(playerTx, playerTy, 10.2f, 255, 230, 178, 1.25f * lanternStrength))
+            val lanternWorldY = playerExactY - 4f
+            nextEmitters.add(
                 VolumetricPointEmitter(
                     worldX = playerExactX,
-                    worldY = playerExactY - 4f,
-                    radiusPx = 88f,
+                    worldY = lanternWorldY,
+                    radiusPx = 94f,
                     colorHex = 0xFFFDE68AL,
-                    intensity = 0.55f * lanternStrength
+                    intensity = 0.60f * lanternStrength,
+                    rayVerticesWorld = buildVolumetricEmitterPolygon(world, playerExactX, lanternWorldY, 94f)
                 )
             )
         }
@@ -3459,6 +4486,7 @@ object WorldEngine {
                         BlockId.CRYO_ORE -> Triple((222 * intactRatio).toInt().coerceAtLeast(105), 0xFF7DD3FCL, 7.2f * (0.5f + 0.5f * intactRatio))
                         BlockId.SPORE_CAP -> Triple((225 * intactRatio).toInt().coerceAtLeast(105), 0xFFA855F7L, 7.5f * (0.5f + 0.5f * intactRatio))
                         BlockId.INFERNAL_ORE -> Triple((232 * intactRatio).toInt().coerceAtLeast(115), 0xFFFB7185L, 7.5f * (0.5f + 0.5f * intactRatio))
+                        BlockId.PORTAL_RIFT -> Triple(118, 0xFF525B68L, 3.2f)
                         else -> Triple(215, 0xFFFDE047L, 6.5f)
                     }
 
@@ -3477,16 +4505,26 @@ object WorldEngine {
                     val er = ((emHex ushr 16) and 0xFF).toInt()
                     val eg = ((emHex ushr 8) and 0xFF).toInt()
                     val eb = (emHex and 0xFF).toInt()
-                    colorEmitters.add(ColorEmitter(tx, ty, radTiles, er, eg, eb, intactRatio))
+                    val colorWeight = if (bId == BlockId.PORTAL_RIFT) 0.32f else intactRatio
+                    colorEmitters.add(ColorEmitter(tx, ty, radTiles, er, eg, eb, colorWeight))
 
-                    if (world.activeVolumetricEmitters.size < 28) {
-                        world.activeVolumetricEmitters.add(
+                    if (nextEmitters.size < 28) {
+                        val volIntensity = if (bId == BlockId.PORTAL_RIFT) {
+                            0.18f
+                        } else {
+                            (0.48f + 0.35f * intactRatio).coerceIn(0.35f, 0.88f)
+                        }
+                        val emWorldX = (tx + 0.5f) * TILE_SIZE
+                        val emWorldY = (ty + 0.5f) * TILE_SIZE
+                        val emRadiusPx = radTiles * TILE_SIZE * 0.85f
+                        nextEmitters.add(
                             VolumetricPointEmitter(
-                                worldX = (tx + 0.5f) * TILE_SIZE,
-                                worldY = (ty + 0.5f) * TILE_SIZE,
-                                radiusPx = radTiles * TILE_SIZE * 0.85f,
+                                worldX = emWorldX,
+                                worldY = emWorldY,
+                                radiusPx = emRadiusPx,
                                 colorHex = emHex,
-                                intensity = (0.48f + 0.35f * intactRatio).coerceIn(0.35f, 0.88f)
+                                intensity = volIntensity,
+                                rayVerticesWorld = buildVolumetricEmitterPolygon(world, emWorldX, emWorldY, emRadiusPx)
                             )
                         )
                     }
@@ -3510,14 +4548,18 @@ object WorldEngine {
                     if (magmaSubs > 0) {
                         val mRatio = (magmaSubs / 64f).coerceIn(0.2f, 1.0f)
                         colorEmitters.add(ColorEmitter(tx, ty, 7.5f, 255, 115, 36, mRatio))
-                        if (world.activeVolumetricEmitters.size < 28 && magmaSubs >= 8) {
-                            world.activeVolumetricEmitters.add(
+                        if (nextEmitters.size < 28 && magmaSubs >= 8) {
+                            val emWorldX = (tx + 0.5f) * TILE_SIZE
+                            val emWorldY = (ty + 0.5f) * TILE_SIZE
+                            val emRadiusPx = 68f * (0.55f + 0.45f * mRatio)
+                            nextEmitters.add(
                                 VolumetricPointEmitter(
-                                    worldX = (tx + 0.5f) * TILE_SIZE,
-                                    worldY = (ty + 0.5f) * TILE_SIZE,
-                                    radiusPx = 68f * (0.55f + 0.45f * mRatio),
+                                    worldX = emWorldX,
+                                    worldY = emWorldY,
+                                    radiusPx = emRadiusPx,
                                     colorHex = 0xFFF97316L,
-                                    intensity = 0.62f * mRatio
+                                    intensity = 0.62f * mRatio,
+                                    rayVerticesWorld = buildVolumetricEmitterPolygon(world, emWorldX, emWorldY, emRadiusPx)
                                 )
                             )
                         }
@@ -3525,6 +4567,9 @@ object WorldEngine {
                 }
             }
         }
+
+        world.activeVolumetricShafts = nextShafts
+        world.activeVolumetricEmitters = nextEmitters
 
         // 4. Stage 3: Sub-Pixel BFS Flood-Fill Through Carved 2x2 Gaps & Rim Illumination
         while (qHead < qTail) {
@@ -3552,7 +4597,7 @@ object WorldEngine {
             }
         }
 
-        // 5. Write back per-sub-pixel luminance, compute tile RGB light tint, and mark changed chunks dirty
+        // 5. Write back per-sub-pixel luminance and tile RGB light tint (rendered directly via High-Res 2x2 Sub-Pixel GPU Lightmap)
         val sunR = ((sunColorHex ushr 16) and 0xFF).toInt()
         val sunG = ((sunColorHex ushr 8) and 0xFF).toInt()
         val sunB = (sunColorHex and 0xFF).toInt()
@@ -3565,23 +4610,26 @@ object WorldEngine {
                 val subBase = idx shl 6
 
                 var sumLum = 0
-                var maxSubDelta = 0
 
+                var tileLightChanged = false
                 for (py in 0 until PIXELS_PER_BLOCK_SIDE) {
                     val winRow = (baseSubY + py) * winSubW + baseSubX
                     val subRow = subBase or (py shl 3)
                     for (px in 0 until PIXELS_PER_BLOCK_SIDE) {
                         val newLum = subLightScratch[winRow + px].coerceIn(18, 255)
                         sumLum += newLum
-                        val oldLum = world.subPixelLight[subRow or px].toInt() and 0xFF
-                        val delta = abs(newLum - oldLum)
-                        if (delta > maxSubDelta) maxSubDelta = delta
-                        world.subPixelLight[subRow or px] = newLum.toByte()
+                        val newByte = newLum.toByte()
+                        val prevByte = world.subPixelLight[subRow or px]
+                        if (prevByte != newByte) {
+                            world.subPixelLight[subRow or px] = newByte
+                            tileLightChanged = true
+                        }
                     }
                 }
 
                 val avgLight = (sumLum / (64f * 255f)).coerceIn(0.07f, 1.0f)
                 world.lightLevels[idx] = avgLight
+                world.tileLitSunBrightness[idx] = sunBrightness
 
                 // Compute blended RGB color temperature for this tile from sunlight + nearby emissive sources
                 val surfY = world.surfaceHeights[tx]
@@ -3591,13 +4639,16 @@ object WorldEngine {
                 var accumB = sunB * skyWeight
                 var totalWeight = skyWeight
 
-                for (em in colorEmitters) {
+                for (i in 0 until colorEmitters.size) {
+                    val em = colorEmitters[i]
                     val dx = (tx - em.tx).toFloat()
+                    if (abs(dx) >= em.radiusTiles) continue
                     val dy = (ty - em.ty).toFloat()
+                    if (abs(dy) >= em.radiusTiles) continue
                     val dSq = dx * dx + dy * dy
                     val rSq = em.radiusTiles * em.radiusTiles
                     if (dSq < rSq) {
-                        val wFactor = (1f - sqrt(dSq) / em.radiusTiles) * em.weight * 1.85f
+                        val wFactor = (1f - sqrt(dSq) / em.radiusTiles) * em.weight * 1.95f
                         accumR += em.r * wFactor
                         accumG += em.g * wFactor
                         accumB += em.b * wFactor
@@ -3605,27 +4656,29 @@ object WorldEngine {
                     }
                 }
 
-                val finalR = (accumR / totalWeight).roundToInt().coerceIn(170, 255)
-                val finalG = (accumG / totalWeight).roundToInt().coerceIn(170, 255)
-                val finalB = (accumB / totalWeight).roundToInt().coerceIn(170, 255)
-                val newColorRgb = (finalR shl 16) or (finalG shl 8) or finalB
-                val oldColorRgb = world.tileLightColorRgb[idx]
-                val colorChanged = abs(((oldColorRgb ushr 16) and 0xFF) - finalR) > 10 ||
-                    abs(((oldColorRgb ushr 8) and 0xFF) - finalG) > 10 ||
-                    abs((oldColorRgb and 0xFF) - finalB) > 10
+                val finalR = (accumR / totalWeight).roundToInt().coerceIn(88, 255)
+                val finalG = (accumG / totalWeight).roundToInt().coerceIn(105, 255)
+                val finalB = (accumB / totalWeight).roundToInt().coerceIn(120, 255)
+                val newRgb = (finalR shl 16) or (finalG shl 8) or finalB
+                if (world.tileLightColorRgb[idx] != newRgb) {
+                    world.tileLightColorRgb[idx] = newRgb
+                    tileLightChanged = true
+                }
 
-                if (maxSubDelta >= 4 || colorChanged) {
-                    world.tileLightColorRgb[idx] = newColorRgb
+                if (tileLightChanged) {
                     val cx = tx / CHUNK_SIZE_TILES
                     val cy = ty / CHUNK_SIZE_TILES
-                    val cIdx = cy * CHUNKS_X + cx
-                    if (cIdx in world.dirtyChunks.indices) {
-                        world.dirtyChunks[cIdx] = true
+                    if (cx in 0 until CHUNKS_X && cy in 0 until CHUNKS_Y) {
+                        world.dirtyChunks[cy * CHUNKS_X + cx] = true
                     }
                 }
 
-                if (avgLight >= 0.14f && hypot((tx - playerTx).toFloat(), (ty - playerTy).toFloat()) <= 20f) {
-                    world.explored[idx] = 1
+                if (avgLight >= 0.14f) {
+                    val pdx = (tx - playerTx).toFloat()
+                    val pdy = (ty - playerTy).toFloat()
+                    if (pdx * pdx + pdy * pdy <= 400f) {
+                        world.explored[idx] = 1
+                    }
                 }
             }
         }

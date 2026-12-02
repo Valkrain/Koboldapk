@@ -19,19 +19,161 @@ object CharacterCatalog {
         "slender" to SpriteJointLandmarks(crownY = 8, neckY = 24, shoulderY = 28, waistY = 60, hipY = 72)
     )
 
+    data class CharacterArchetypePreset(
+        val id: String,
+        val label: String,
+        val subtitle: String,
+        val furPaletteId: String,
+        val clothPaletteId: String,
+        val armorPaletteId: String,
+        val fxPaletteId: String,
+        val parts: Map<String, String>
+    )
+
+    val CHARACTER_ARCHETYPE_PRESETS: List<CharacterArchetypePreset> = listOf(
+        CharacterArchetypePreset(
+            id = "wolf_vanguard",
+            label = "Wolf Vanguard",
+            subtitle = "Fur-Collared Lupine Knight",
+            furPaletteId = "golden_sun",
+            clothPaletteId = "crimson_guard",
+            armorPaletteId = "forged_steel",
+            fxPaletteId = "solar_gold",
+            parts = mapOf(
+                "cloak_back" to "heroic_cloak",
+                "tail" to "heroic_tail",
+                "body_limbs" to "heroic_body",
+                "head_snout_eye" to "heroic_head",
+                "horns_crest" to "heroic_horns",
+                "markings_scars" to "battle_scars",
+                "greaves_boots" to "heroic_greaves",
+                "torso_kilt_collar" to "heroic_torso",
+                "pauldron_bracers" to "heroic_pauldron",
+                "weapons_offhand_fx" to "heroic_fx"
+            )
+        ),
+        CharacterArchetypePreset(
+            id = "lynx_ranger",
+            label = "Lynx Stalker",
+            subtitle = "Twin-Scarf Feline Duelist",
+            furPaletteId = "obsidian_wolf",
+            clothPaletteId = "forest_cloak",
+            armorPaletteId = "burnished_bronze",
+            fxPaletteId = "emerald_wisp",
+            parts = mapOf(
+                "cloak_back" to "slender_cloak",
+                "tail" to "slender_tail",
+                "body_limbs" to "slender_body",
+                "head_snout_eye" to "slender_head",
+                "horns_crest" to "none",
+                "markings_scars" to "markings_slot_01",
+                "greaves_boots" to "slender_greaves",
+                "torso_kilt_collar" to "slender_torso",
+                "pauldron_bracers" to "slender_pauldron",
+                "weapons_offhand_fx" to "slender_fx"
+            )
+        ),
+        CharacterArchetypePreset(
+            id = "fennec_scout",
+            label = "Fennec Scout",
+            subtitle = "Big-Eared Desert Explorer",
+            furPaletteId = "russet_fox",
+            clothPaletteId = "cobalt_banner",
+            armorPaletteId = "gilded_plate",
+            fxPaletteId = "arcane_cyan",
+            parts = mapOf(
+                "cloak_back" to "chibi_cloak",
+                "tail" to "chibi_tail",
+                "body_limbs" to "chibi_body",
+                "head_snout_eye" to "chibi_head",
+                "horns_crest" to "halo_crest",
+                "markings_scars" to "badger_mask",
+                "greaves_boots" to "chibi_greaves",
+                "torso_kilt_collar" to "chibi_torso",
+                "pauldron_bracers" to "chibi_pauldron",
+                "weapons_offhand_fx" to "chibi_fx"
+            )
+        ),
+        CharacterArchetypePreset(
+            id = "scaled_drake",
+            label = "Scaled Drake",
+            subtitle = "Horned Wyrm Delver",
+            furPaletteId = "moss_warden",
+            clothPaletteId = "ochre_nomad",
+            armorPaletteId = "infernal_slag",
+            fxPaletteId = "crimson_ember",
+            parts = mapOf(
+                "cloak_back" to "drake_wings",
+                "tail" to "drake_tail",
+                "body_limbs" to "heroic_body",
+                "head_snout_eye" to "drake_head",
+                "horns_crest" to "drake_horns",
+                "markings_scars" to "runic_war_paint",
+                "greaves_boots" to "talon_wraps",
+                "torso_kilt_collar" to "tribal_harness",
+                "pauldron_bracers" to "slender_pauldron",
+                "weapons_offhand_fx" to "runic_orbit"
+            )
+        ),
+        CharacterArchetypePreset(
+            id = "ursine_brawler",
+            label = "Ursine Brawler",
+            subtitle = "Heavy Bear Excavator",
+            furPaletteId = "chestnut_bear",
+            clothPaletteId = "charcoal_scout",
+            armorPaletteId = "forged_steel",
+            fxPaletteId = "solar_gold",
+            parts = mapOf(
+                "cloak_back" to "expedition_pack",
+                "tail" to "lion_tuft",
+                "body_limbs" to "ursa_body",
+                "head_snout_eye" to "ursa_head",
+                "horns_crest" to "chibi_horns",
+                "markings_scars" to "battle_scars",
+                "greaves_boots" to "heroic_greaves",
+                "torso_kilt_collar" to "tribal_harness",
+                "pauldron_bracers" to "heroic_pauldron",
+                "weapons_offhand_fx" to "lightning_arc"
+            )
+        ),
+        CharacterArchetypePreset(
+            id = "mystic_stag",
+            label = "Aether Stag",
+            subtitle = "Antlered Runic Alchemist",
+            furPaletteId = "dusk_panther",
+            clothPaletteId = "amethyst_robe",
+            armorPaletteId = "mythril_weave",
+            fxPaletteId = "violet_rift",
+            parts = mapOf(
+                "cloak_back" to "slender_cloak",
+                "tail" to "slender_tail",
+                "body_limbs" to "slender_body",
+                "head_snout_eye" to "heroic_head",
+                "horns_crest" to "slender_horns",
+                "markings_scars" to "spotted_leopard",
+                "greaves_boots" to "slender_greaves",
+                "torso_kilt_collar" to "scholar_robe",
+                "pauldron_bracers" to "runic_pauldron",
+                "weapons_offhand_fx" to "runic_orbit"
+            )
+        )
+    )
+
     val CHARACTER_PART_SLOTS: List<CharacterPartSlotSpec> = listOf(
         CharacterPartSlotSpec(
             slot = CharacterPartSlotId.CLOAK_BACK,
             anchorGroup = PartAnchorGroup.SHOULDER,
             armorSlotBinding = "chest",
             variants = listOf(
-                CharacterPartVariant("heroic_cloak", "Heroic Mantle", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_cloak", "Slender Cape", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_cloak", "Fur-Collar Mantle", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_cloak", "Twin Ranger Scarf", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_cloak", "Chibi Cloak", "chibi",
+                    "chibi_cloak", "Hooded Scout Poncho", "chibi",
                     assetPath = "aistudio/01_cloak_back_60f_4x_29474c48.png",
                     lutAssetPath = "aistudio/01_cloak_back_indexed_lut_60f_4x_696070bc.png"
                 ),
+                CharacterPartVariant("drake_wings", "Draconic Wing Cape", "heroic"),
+                CharacterPartVariant("expedition_pack", "Bedroll & Lantern Pack", "heroic"),
                 CharacterPartVariant("none", "None", "none")
             )
         ),
@@ -39,40 +181,45 @@ object CharacterCatalog {
             slot = CharacterPartSlotId.TAIL,
             anchorGroup = PartAnchorGroup.HIP,
             variants = listOf(
-                CharacterPartVariant("heroic_tail", "Heroic Tail", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_tail", "Slender Whip", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_tail", "Plush Wolf Plume", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_tail", "Ringed Lynx Whip", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_tail", "Chibi Tuft", "chibi",
+                    "chibi_tail", "Fluffy Cottontail Pom", "chibi",
                     assetPath = "aistudio/02_tail_60f_4x_e3db3110.png",
                     lutAssetPath = "aistudio/02_tail_indexed_lut_60f_4x_e75a0899.png"
                 ),
-                CharacterPartVariant("none", "None", "none")
+                CharacterPartVariant("drake_tail", "Spined Drake Tail", "heroic"),
+                CharacterPartVariant("lion_tuft", "Tufted Lion Brush", "slender"),
+                CharacterPartVariant("none", "Tailless", "none")
             )
         ),
         CharacterPartSlotSpec(
             slot = CharacterPartSlotId.BODY_LIMBS,
             anchorGroup = PartAnchorGroup.GROUND,
             variants = listOf(
-                CharacterPartVariant("heroic_body", "Heroic Frame", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_body", "Slender Frame", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_body", "Vanguard Athletic", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_body", "Stalker Lithe", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_body", "Chibi Frame", "chibi",
+                    "chibi_body", "Compact Scout", "chibi",
                     assetPath = "aistudio/03_body_limbs_60f_4x_34efa55e.png",
                     lutAssetPath = "aistudio/03_body_limbs_indexed_lut_60f_4x_2273f9f6.png"
-                )
+                ),
+                CharacterPartVariant("ursa_body", "Ursine Brawler", "heroic")
             )
         ),
         CharacterPartSlotSpec(
             slot = CharacterPartSlotId.HEAD_SNOUT_EYE,
             anchorGroup = PartAnchorGroup.NECK,
             variants = listOf(
-                CharacterPartVariant("heroic_head", "Heroic Head", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_head", "Slender Head", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_head", "Lupine Wolf", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_head", "Tufted Lynx Cat", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_head", "Chibi Head", "chibi",
+                    "chibi_head", "Fennec Fox", "chibi",
                     assetPath = "aistudio/04_head_snout_eye_60f_4x_8f9429ac.png",
                     lutAssetPath = "aistudio/04_head_snout_eye_indexed_lut_60f_4x_1fb634b1.png"
-                )
+                ),
+                CharacterPartVariant("drake_head", "Scaled Wyrm Drake", "heroic"),
+                CharacterPartVariant("ursa_head", "Ursine Grizzly", "heroic")
             )
         ),
         CharacterPartSlotSpec(
@@ -80,13 +227,15 @@ object CharacterCatalog {
             anchorGroup = PartAnchorGroup.CROWN,
             armorSlotBinding = "head",
             variants = listOf(
-                CharacterPartVariant("heroic_horns", "Heroic Crest", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_horns", "Slender Horns", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_horns", "Curved Ram Horns", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_horns", "Royal Stag Antlers", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_horns", "Chibi Ridge", "chibi",
+                    "chibi_horns", "Wild Mohawk Mane", "chibi",
                     assetPath = "aistudio/05_horns_crest_60f_4x_c2402846.png",
                     lutAssetPath = "aistudio/05_horns_crest_indexed_lut_60f_4x_fc54de54.png"
                 ),
+                CharacterPartVariant("drake_horns", "Swept Dragon Spires", "heroic"),
+                CharacterPartVariant("halo_crest", "Runic Gem Diadem", "slender"),
                 CharacterPartVariant("none", "None", "none")
             )
         ),
@@ -94,12 +243,16 @@ object CharacterCatalog {
             slot = CharacterPartSlotId.MARKINGS_SCARS,
             anchorGroup = PartAnchorGroup.NECK,
             variants = listOf(
-                CharacterPartVariant("none", "None", "none"),
+                CharacterPartVariant("none", "Clean Pelt", "none"),
                 CharacterPartVariant(
-                    "markings_slot_01", "Markings Layer", "chibi",
+                    "markings_slot_01", "Tiger Stripes", "chibi",
                     assetPath = "aistudio/06_markings_scars_60f_4x_c6ba7cec.png",
                     lutAssetPath = "aistudio/06_markings_scars_indexed_lut_60f_4x_c6ba7cec.png"
-                )
+                ),
+                CharacterPartVariant("battle_scars", "Veteran Eye & Snout Scar", "heroic"),
+                CharacterPartVariant("runic_war_paint", "Glowing War Paint", "slender"),
+                CharacterPartVariant("spotted_leopard", "Leopard Rosettes", "slender"),
+                CharacterPartVariant("badger_mask", "Bandit Mask & Blaze", "chibi")
             )
         ),
         CharacterPartSlotSpec(
@@ -107,14 +260,15 @@ object CharacterCatalog {
             anchorGroup = PartAnchorGroup.GROUND,
             armorSlotBinding = "legs",
             variants = listOf(
-                CharacterPartVariant("heroic_greaves", "Heroic Greaves", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_greaves", "Slender Boots", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_greaves", "Plated Sabatons", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_greaves", "Buckled Ranger Boots", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_greaves", "Chibi Greaves", "chibi",
+                    "chibi_greaves", "Fur-Cuff Mukluks", "chibi",
                     assetPath = "aistudio/07_greaves_boots_60f_4x_8356ffb6.png",
                     lutAssetPath = "aistudio/07_greaves_boots_indexed_lut_60f_4x_0384e7c9.png"
                 ),
-                CharacterPartVariant("none", "Barefoot", "none")
+                CharacterPartVariant("talon_wraps", "Clawed Shin Wraps", "slender"),
+                CharacterPartVariant("none", "Barefoot Claws", "none")
             )
         ),
         CharacterPartSlotSpec(
@@ -122,14 +276,16 @@ object CharacterCatalog {
             anchorGroup = PartAnchorGroup.WAIST,
             armorSlotBinding = "chest",
             variants = listOf(
-                CharacterPartVariant("heroic_torso", "Heroic Kilt", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_torso", "Slender Tunic", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_torso", "Brigandine & Kilt", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_torso", "Bandolier Vest & Sash", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_torso", "Chibi Tunic", "chibi",
+                    "chibi_torso", "Buttoned Scout Tunic", "chibi",
                     assetPath = "aistudio/08_torso_kilt_collar_60f_4x_2fb2a31b.png",
                     lutAssetPath = "aistudio/08_torso_kilt_collar_indexed_lut_60f_4x_2f347cfb.png"
                 ),
-                CharacterPartVariant("none", "None", "none")
+                CharacterPartVariant("tribal_harness", "Fur Sling & Fang Belt", "heroic"),
+                CharacterPartVariant("scholar_robe", "Alchemist Tailcoat", "slender"),
+                CharacterPartVariant("none", "Bare Fur & Belt", "none")
             )
         ),
         CharacterPartSlotSpec(
@@ -137,27 +293,30 @@ object CharacterCatalog {
             anchorGroup = PartAnchorGroup.SHOULDER,
             armorSlotBinding = "chest",
             variants = listOf(
-                CharacterPartVariant("heroic_pauldron", "Heroic Pauldron", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_pauldron", "Slender Guard", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_pauldron", "Tiered Vanguard Spaulder", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_pauldron", "Spiked Fin Guard", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_pauldron", "Chibi Pauldron", "chibi",
+                    "chibi_pauldron", "Fur-Trimmed Epaulet", "chibi",
                     assetPath = "aistudio/09_pauldron_bracers_60f_4x_677d04bb.png",
                     lutAssetPath = "aistudio/09_pauldron_bracers_indexed_lut_60f_4x_5ef693c8.png"
                 ),
-                CharacterPartVariant("none", "None", "none")
+                CharacterPartVariant("runic_pauldron", "Crystal Core Mantle", "slender"),
+                CharacterPartVariant("none", "Unarmored Arms", "none")
             )
         ),
         CharacterPartSlotSpec(
             slot = CharacterPartSlotId.WEAPONS_OFFHAND_FX,
             anchorGroup = PartAnchorGroup.FX,
             variants = listOf(
-                CharacterPartVariant("heroic_fx", "Heroic Sparks", "heroic", extractFromMaster = "heroic"),
-                CharacterPartVariant("slender_fx", "Slender Motes", "slender", extractFromMaster = "slender"),
+                CharacterPartVariant("heroic_fx", "Rising Ember Sparks", "heroic", extractFromMaster = "heroic"),
+                CharacterPartVariant("slender_fx", "Crescent Wind Blades", "slender", extractFromMaster = "slender"),
                 CharacterPartVariant(
-                    "chibi_fx", "Chibi Sparks", "chibi",
+                    "chibi_fx", "Starlight Halo & Twinkles", "chibi",
                     assetPath = "aistudio/10_weapons_offhand_fx_60f_4x_044c1ead.png",
                     lutAssetPath = "aistudio/10_weapons_offhand_fx_indexed_lut_60f_4x_37e11c1f.png"
                 ),
+                CharacterPartVariant("runic_orbit", "Orbiting Rune Orbs", "heroic"),
+                CharacterPartVariant("lightning_arc", "Crackling Storm Arcs", "slender"),
                 CharacterPartVariant("none", "None", "none")
             )
         )
@@ -325,13 +484,9 @@ object CharacterCatalog {
     fun randomizeCharacterCustomization(): CharacterCustomization {
         val parts = mutableMapOf<String, String>()
         for (slotSpec in CHARACTER_PART_SLOTS) {
-            if (slotSpec.slot == CharacterPartSlotId.MARKINGS_SCARS) {
-                parts[slotSpec.slot.key] = "none"
-                continue
-            }
             val nonEmpty = slotSpec.variants.filter { it.id != "none" }
             parts[slotSpec.slot.key] = if (slotSpec.slot.optional && nonEmpty.isNotEmpty()) {
-                if (Random.nextFloat() < 0.8f) nonEmpty[Random.nextInt(nonEmpty.size)].id else "none"
+                if (Random.nextFloat() < 0.78f) nonEmpty[Random.nextInt(nonEmpty.size)].id else "none"
             } else {
                 nonEmpty[Random.nextInt(nonEmpty.size)].id
             }

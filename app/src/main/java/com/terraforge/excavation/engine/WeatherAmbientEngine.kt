@@ -21,6 +21,8 @@ import kotlin.math.*
  * - Monsoon Rain: surface/pool micro-splash droplet crowns where falling rain strikes exposed ground or puddles
  */
 object WeatherAmbientEngine {
+    private val cachedColumnRoofY = IntArray(WORLD_WIDTH)
+    private val swirlPath = Path()
 
     /**
      * Scans from top of sky down to `surfaceHeights[tx]` to find the first solid roof/overhang
@@ -67,7 +69,7 @@ object WeatherAmbientEngine {
         if (ty > surfY) return false
         val colBiome = WorldEngine.getBiomeAtTile(tx, surfY, world.width, world.height, world.desertOnWest)
         if (!GameRegistry.isWeatherAllowedInBiome(weather, colBiome)) return false
-        val roofY = getColumnWeatherRoofTileY(world, tx)
+        val roofY = if (tx in cachedColumnRoofY.indices) cachedColumnRoofY[tx] else getColumnWeatherRoofTileY(world, tx)
         if (ty >= roofY) return false
         if (WallId.fromInt(world.walls[ty * world.width + tx]) != WallId.NONE) return false
         return true
@@ -161,15 +163,19 @@ object WeatherAmbientEngine {
         renderShelterAwareHaze(weather, animClockMs, hazeExposureFactor)
         if (weather == WeatherId.CLEAR) return
 
+        val cacheMinTx = (startTx - 4).coerceIn(1, world.width - 2)
+        val cacheMaxTx = (endTx + 4).coerceIn(cacheMinTx, world.width - 2)
         var anyValidCol = false
-        for (tx in startTx.coerceIn(1, world.width - 2)..endTx.coerceIn(1, world.width - 2)) {
+        for (tx in cacheMinTx..cacheMaxTx) {
             val surfY = world.surfaceHeights[tx]
             if (startTy <= surfY) {
                 val colBiome = WorldEngine.getBiomeAtTile(tx, surfY, world.width, world.height, world.desertOnWest)
                 if (GameRegistry.isWeatherAllowedInBiome(weather, colBiome)) {
                     anyValidCol = true
-                    break
                 }
+            }
+            if (tx in cachedColumnRoofY.indices) {
+                cachedColumnRoofY[tx] = getColumnWeatherRoofTileY(world, tx)
             }
         }
         if (!anyValidCol) return
@@ -185,7 +191,7 @@ object WeatherAmbientEngine {
                     Color(0xFFFDE047), Color(0xFFF59E0B), Color(0xFFD97706), Color(0xFFB45309)
                 )
 
-                // Layer A: 14 Swirling Sinusoidal Sand Eddies
+                // Layer A: 14 Swirling Sinusoidal Sand Eddies (zero per-frame Path allocations)
                 for (e in 0 until 14) {
                     val speedX = 0.52f + (e % 3) * 0.14f
                     val baseSx = wrapMod(e * 137f + animClockMs * speedX, cw + 120f) - 60f
@@ -194,17 +200,17 @@ object WeatherAmbientEngine {
                     val ty = floor((camTopWorldY + sy / renderZoom) / TILE_SIZE).toInt()
                     if (!isTileValidForWeatherParticle(world, weather, tx, ty)) continue
 
-                    val path = Path()
+                    swirlPath.reset()
                     val segs = 6
                     for (s in 0..segs) {
                         val t = s.toFloat() / segs
                         val swirlPhase = animClockMs * 0.008f + e * 2.1f + t * PI.toFloat() * 1.65f
                         val px = baseSx + t * 34f + cos(swirlPhase) * 5f
                         val py = sy + sin(swirlPhase) * (6f + (e % 3) * 2f)
-                        if (s == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                        if (s == 0) swirlPath.moveTo(px, py) else swirlPath.lineTo(px, py)
                     }
                     drawPath(
-                        path = path,
+                        path = swirlPath,
                         color = if (e % 2 == 0) Color(0xFFFDE047).copy(alpha = 0.26f) else Color(0xFFF59E0B).copy(alpha = 0.24f),
                         style = Stroke(width = 1.6f)
                     )
@@ -247,7 +253,7 @@ object WeatherAmbientEngine {
                     val surfY = world.surfaceHeights[tx]
                     val colBiome = WorldEngine.getBiomeAtTile(tx, surfY, world.width, world.height, world.desertOnWest)
                     if (!GameRegistry.isWeatherAllowedInBiome(weather, colBiome)) continue
-                    val roofY = getColumnWeatherRoofTileY(world, tx)
+                    val roofY = if (tx in cachedColumnRoofY.indices) cachedColumnRoofY[tx] else getColumnWeatherRoofTileY(world, tx)
                     val aboveIdx = max(1, roofY - 1) * world.width + tx
                     if (WallId.fromInt(world.walls[aboveIdx]) != WallId.NONE) continue
 
@@ -352,7 +358,7 @@ object WeatherAmbientEngine {
                     val colBiome = WorldEngine.getBiomeAtTile(tx, surfY, world.width, world.height, world.desertOnWest)
                     if (!GameRegistry.isWeatherAllowedInBiome(weather, colBiome)) continue
 
-                    val roofY = getColumnWeatherRoofTileY(world, tx)
+                    val roofY = if (tx in cachedColumnRoofY.indices) cachedColumnRoofY[tx] else getColumnWeatherRoofTileY(world, tx)
                     val landTy = roofY - 1
                     if (landTy < 1 || landTy > surfY) continue
                     val landIdx = landTy * world.width + tx

@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.*
 import kotlin.random.Random
@@ -55,7 +57,7 @@ data class TerraForgeUiState(
     val isPlayerSheltered: Boolean = false,
     val nearbyStations: List<BlockId> = emptyList(),
     val cameraZoom: Float = 1.65f,
-    val worldTime: Float = 0.44f,
+    val worldTime: Float = 0.14f,
     val unlockedWorldTier: Int = 0,
     val defeatedBossIds: List<String> = emptyList(),
     val settlingProgress: Float = 0f,
@@ -64,7 +66,7 @@ data class TerraForgeUiState(
     val worldRevision: Int = 0
 )
 
-private const val ENABLE_ENEMY_SPAWNING = true
+private const val ENABLE_ENEMY_SPAWNING = false
 
 class GameViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(TerraForgeUiState())
@@ -80,7 +82,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     // Live 60 FPS player & simulation state (avoids full Compose HUD recomposition every 16ms)
     var livePlayer: PlayerState = PlayerState()
         private set
-    var liveWorldTime: Float = 0.44f
+    var liveWorldTime: Float = 0.14f
         private set
     var hazeExposure: Float = 0f
         private set
@@ -118,7 +120,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private var bannerClearTimeMs: Long = 0L
     private var lastLitPlayerTx: Int = -1
     private var lastLitPlayerTy: Int = -1
+    private var lastLitSunBrightness: Float = -1f
     private var hudSyncCounter: Int = 0
+    private val saveMutex = Mutex()
 
     init {
         loadPersistedProfile()
@@ -222,6 +226,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
             delay(40)
 
+            generated.seedActivePhysicsTiles()
             worldBuffers = generated
             enemies.clear()
             combatParticles.clear()
@@ -238,20 +243,42 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             val globalAvgSurfY = ParallaxBackgroundEngine.computeGlobalAverageSurfaceTileY(generated)
             ParallaxBackgroundEngine.resetTransitionState(startBiome, globalAvgSurfY)
 
-            val starterPlayer = PlayerState(
-                x = generated.spawnX,
-                y = generated.spawnY,
-                spawnX = generated.spawnX,
-                spawnY = generated.spawnY
+            val starterPlayer = WorldEngine.resolveSafePlayerPosition(
+                world = generated,
+                player = PlayerState(
+                    x = generated.spawnX,
+                    y = generated.spawnY,
+                    spawnX = generated.spawnX,
+                    spawnY = generated.spawnY,
+                    onGround = true
+                )
             )
+            generated.spawnY = starterPlayer.spawnY
             livePlayer = starterPlayer
-            liveWorldTime = 0.44f
+            liveWorldTime = 0.14f
             hazeExposure = 0f
             coyoteTimerMs = 0L
             grassSpreadTimerMs = 0L
             enemySpawnTimerMs = 4000L
             lastLitPlayerTx = spawnTx
             lastLitPlayerTy = spawnTy
+            val startSunB = WorldEngine.computeSunBrightness(liveWorldTime)
+            lastLitSunBrightness = startSunB
+
+            withContext(Dispatchers.Default) {
+                val appCtx = getApplication<Application>()
+                WorldEngine.updateLightingAndExploration(
+                    world = generated,
+                    playerTx = spawnTx,
+                    playerTy = spawnTy,
+                    sunBrightness = startSunB,
+                    worldTime = liveWorldTime,
+                    playerExactX = starterPlayer.x + starterPlayer.width * 0.5f,
+                    playerExactY = starterPlayer.y + starterPlayer.height * 0.5f
+                )
+                ParallaxBackgroundEngine.prewarmAssets(appCtx, startBiome)
+                ChunkRenderer.prewarmVisibleChunks(appCtx, generated, spawnTx, spawnTy)
+            }
 
             _uiState.update {
                 it.copy(
@@ -267,7 +294,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     activeWeather = WeatherId.CLEAR,
                     isPlayerSheltered = false,
                     cameraZoom = 1.65f,
-                    worldTime = 0.44f,
+                    worldTime = 0.14f,
                     unlockedWorldTier = 0,
                     defeatedBossIds = emptyList(),
                     worldRevision = it.worldRevision + 1,
@@ -300,6 +327,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val (w, meta) = loaded
+            w.seedActivePhysicsTiles()
             ChunkRenderer.clearAllCaches()
             worldBuffers = w
             enemies.clear()
@@ -313,34 +341,44 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             AmbientWildlifeEngine.clear()
             activeBobber = null
 
-            livePlayer = meta.player
+            val safeLoadedPlayer = WorldEngine.resolveSafePlayerPosition(w, meta.player)
+            w.spawnY = safeLoadedPlayer.spawnY
+            livePlayer = safeLoadedPlayer
             liveWorldTime = meta.worldTime
             hazeExposure = 0f
             enemySpawnTimerMs = 4000L
 
-            val pTx = (meta.player.x / TILE_SIZE).roundToInt().coerceIn(0, w.width - 1)
-            val pTy = (meta.player.y / TILE_SIZE).roundToInt().coerceIn(0, w.height - 1)
+            val pTx = (safeLoadedPlayer.x / TILE_SIZE).roundToInt().coerceIn(0, w.width - 1)
+            val pTy = (safeLoadedPlayer.y / TILE_SIZE).roundToInt().coerceIn(0, w.height - 1)
             val startBiome = WorldEngine.getBiomeAtTile(pTx, pTy, w.width, w.height, w.desertOnWest)
             val globalAvgSurfY = ParallaxBackgroundEngine.computeGlobalAverageSurfaceTileY(w)
             ParallaxBackgroundEngine.resetTransitionState(startBiome, globalAvgSurfY)
 
             val sunB = WorldEngine.computeSunBrightness(liveWorldTime)
-            WorldEngine.updateLightingAndExploration(
-                world = w,
-                playerTx = pTx,
-                playerTy = pTy,
-                sunBrightness = sunB,
-                worldTime = liveWorldTime,
-                playerExactX = meta.player.x + meta.player.width * 0.5f,
-                playerExactY = meta.player.y + meta.player.height * 0.5f
-            )
+            lastLitPlayerTx = pTx
+            lastLitPlayerTy = pTy
+            lastLitSunBrightness = sunB
+
+            withContext(Dispatchers.Default) {
+                WorldEngine.updateLightingAndExploration(
+                    world = w,
+                    playerTx = pTx,
+                    playerTy = pTy,
+                    sunBrightness = sunB,
+                    worldTime = liveWorldTime,
+                    playerExactX = safeLoadedPlayer.x + safeLoadedPlayer.width * 0.5f,
+                    playerExactY = safeLoadedPlayer.y + safeLoadedPlayer.height * 0.5f
+                )
+                ParallaxBackgroundEngine.prewarmAssets(ctx, startBiome)
+                ChunkRenderer.prewarmVisibleChunks(ctx, w, pTx, pTy)
+            }
 
             _uiState.update {
                 it.copy(
                     screenState = GameScreenState.PLAYING,
                     worldName = meta.worldName,
                     worldSeed = meta.worldSeed,
-                    player = meta.player,
+                    player = safeLoadedPlayer,
                     inventory = meta.inventory.ifEmpty { GameRegistry.createStarterInventory() },
                     selectedHotbarIdx = meta.selectedHotbarIdx.coerceIn(0, 7),
                     cameraZoom = meta.cameraZoom.coerceIn(1.1f, 2.75f),
@@ -371,7 +409,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveWorldNow() {
+    private fun snapshotSaveMetadata(): Pair<WorldBuffers, WorldSaveMetadata> {
         val s = _uiState.value
         val w = worldBuffers
         val metadata = WorldSaveMetadata(
@@ -390,42 +428,84 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             containerStorage = s.containerStorage,
             edgePortals = w.edgePortals.toList()
         )
-        val ok = WorldSaveStorage.saveWorld(getApplication(), w, metadata)
-        if (ok) {
-            showBanner("World Saved", "${s.worldName} archived locally (GZIP v2)", 0xFF166534)
-            _uiState.update {
-                it.copy(
-                    player = livePlayer,
-                    hasSavedWorld = true,
-                    savedWorldName = s.worldName
-                )
+        return w to metadata
+    }
+
+    fun saveWorldNow() {
+        val (w, metadata) = snapshotSaveMetadata()
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                saveMutex.withLock {
+                    WorldSaveStorage.saveWorld(getApplication(), w, metadata)
+                }
             }
-        } else {
-            showBanner("Save Error", "Could not write local world archive", 0xFFB52B36)
+            if (ok) {
+                showBanner("World Saved", "${metadata.worldName} archived locally (GZIP v2)", 0xFF166534)
+                _uiState.update {
+                    it.copy(
+                        player = metadata.player,
+                        hasSavedWorld = true,
+                        savedWorldName = metadata.worldName
+                    )
+                }
+            } else {
+                showBanner("Save Error", "Could not write local world archive", 0xFFB52B36)
+            }
+        }
+    }
+
+    fun autoSaveWorldInBackground() {
+        if (_uiState.value.screenState != GameScreenState.PLAYING) return
+        val (w, metadata) = snapshotSaveMetadata()
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = saveMutex.withLock {
+                WorldSaveStorage.saveWorld(getApplication(), w, metadata)
+            }
+            if (ok) {
+                _uiState.update {
+                    it.copy(
+                        player = metadata.player,
+                        hasSavedWorld = true,
+                        savedWorldName = metadata.worldName
+                    )
+                }
+            }
         }
     }
 
     fun deleteSavedWorld() {
-        WorldSaveStorage.deleteSavedWorld(getApplication())
-        _uiState.update {
-            it.copy(
-                hasSavedWorld = false,
-                savedWorldName = ""
-            )
+        viewModelScope.launch(Dispatchers.IO) {
+            saveMutex.withLock {
+                WorldSaveStorage.deleteSavedWorld(getApplication())
+            }
+            _uiState.update {
+                it.copy(
+                    hasSavedWorld = false,
+                    savedWorldName = ""
+                )
+            }
+            showBanner("Save Deleted", "Local world archive removed", 0xFF92400E)
         }
-        showBanner("Save Deleted", "Local world archive removed", 0xFF92400E)
     }
 
     fun saveAndQuitToTitle() {
-        saveWorldNow()
+        val (w, metadata) = snapshotSaveMetadata()
         _uiState.update {
             it.copy(
                 screenState = GameScreenState.TITLE_MENU,
+                player = metadata.player,
+                hasSavedWorld = true,
+                savedWorldName = metadata.worldName,
                 activeDrawerTab = null,
                 isFullMapOpen = false,
                 isChiselModalOpen = false,
                 activeContainerKey = null
             )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            saveMutex.withLock {
+                WorldSaveStorage.saveWorld(getApplication(), w, metadata)
+            }
         }
     }
 
@@ -638,10 +718,10 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
             BlockId.BED -> {
                 val newSpawnX = (origin.originTx + 1) * TILE_SIZE.toFloat()
-                val newSpawnY = (origin.originTy - 2).coerceAtLeast(2) * TILE_SIZE.toFloat()
+                val newSpawnY = ((origin.originTy + 1) * TILE_SIZE.toFloat() - livePlayer.height).coerceAtLeast(2f * TILE_SIZE)
                 val sunBrightness = WorldEngine.computeSunBrightness(liveWorldTime)
                 if (sunBrightness < 0.48f) {
-                    liveWorldTime = 0.27f // Dawn 06:30 AM
+                    liveWorldTime = 0.02f // Dawn 06:28 AM
                     val regrown = WorldParityEngine.respawnGrasslandsBerryBushes(worldBuffers)
                     livePlayer = livePlayer.copy(
                         spawnX = newSpawnX,
@@ -968,22 +1048,31 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private fun startGameLoop() {
         viewModelScope.launch {
             var lastTick = System.currentTimeMillis()
+            var nextSleepMs = 16L
             while (true) {
-                delay(16L) // 60 FPS reference frame step (16.6667 ms)
-                val now = System.currentTimeMillis()
-                val dtMs = (now - lastTick).coerceIn(8L, 45L)
-                lastTick = now
+                delay(nextSleepMs)
+                val tickStart = System.currentTimeMillis()
+                val dtMs = (tickStart - lastTick).coerceIn(8L, 40L)
+                lastTick = tickStart
 
                 val state = _uiState.value
-                if (state.screenState != GameScreenState.PLAYING) continue
+                if (state.screenState != GameScreenState.PLAYING) {
+                    nextSleepMs = 16L
+                    continue
+                }
 
                 val isPaused = state.activeDrawerTab != null ||
                     state.isFullMapOpen ||
                     state.isChiselModalOpen ||
                     state.activeContainerKey != null
-                if (isPaused) continue
+                if (isPaused) {
+                    nextSleepMs = 16L
+                    continue
+                }
 
-                stepGameplayTick(dtMs, now)
+                stepGameplayTick(dtMs, tickStart)
+                val stepElapsedMs = System.currentTimeMillis() - tickStart
+                nextSleepMs = (16L - stepElapsedMs).coerceIn(4L, 16L)
             }
         }
     }
@@ -998,13 +1087,15 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         var player = livePlayer
         val prevHp = player.hp
 
-        // 1. Advance in-game day/night cycle + daily 6:00 AM berry regrowth check
+        // 1. Advance in-game day/night cycle + daily 6:00 AM (0.00 wrap) berry regrowth check
         val prevWorldTime = liveWorldTime
         liveWorldTime = (liveWorldTime + dtMs * 0.0000032f) % 1.0f
-        if (prevWorldTime < 0.25f && liveWorldTime >= 0.25f) {
+        if (liveWorldTime < prevWorldTime) {
             WorldParityEngine.respawnGrasslandsBerryBushes(w)
         }
         val sunBrightness = WorldEngine.computeSunBrightness(liveWorldTime)
+        w.currentSunBrightness = sunBrightness
+        w.currentSkyTintRgb = (WorldEngine.computeAmbientSkyTintRgb(sunBrightness) and 0xFFFFFFL).toInt()
 
         // 2. Section 5.2: Player Movement, Buoyancy, Jump & Automatic 4-Sub-Pixel Ground Step-Up
         val pCenterTx = ((player.x + player.width * 0.5f) / TILE_SIZE).toInt().coerceIn(0, w.width - 1)
@@ -1080,6 +1171,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Vertical collision & platform landing
+        val prevOnGround = player.onGround
+        val preCollisionVy = vy
         val candidateY = (nextY + vy * dtFactor).coerceIn(TILE_SIZE.toFloat(), (w.height - 4) * TILE_SIZE.toFloat())
         var onGround = false
         val droppingThrough = moveThumbY > 0.55f
@@ -1092,7 +1185,15 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             nextY = candidateY
         }
 
-        val nextSwingProgress = (player.swingProgress - dtFactor * 0.085f).coerceAtLeast(0f)
+        val justLandedHard = !prevOnGround && onGround && preCollisionVy > 1.8f
+        val nextLandSquashMs = if (justLandedHard) {
+            145L
+        } else {
+            (player.landSquashTimerMs - dtMs).coerceAtLeast(0L)
+        }
+
+        val swingDur = player.swingDurationMs.coerceIn(110L, 360L).toFloat()
+        val nextSwingProgress = (player.swingProgress - (dtMs.toFloat() / swingDur)).coerceAtLeast(0f)
         val nextInvuln = (player.invulnerableMs - dtMs).coerceAtLeast(0L)
         val nextHitAnim = (player.hitAnimTimerMs - dtMs).coerceAtLeast(0L)
         val isCrouching = onGround && moveThumbY > 0.35f && abs(moveThumbX) < 0.35f
@@ -1106,6 +1207,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             onGround = onGround,
             isCrouching = isCrouching,
             swingProgress = nextSwingProgress,
+            landSquashTimerMs = nextLandSquashMs,
             invulnerableTimer = nextInvuln,
             hitAnimTimerMs = nextHitAnim
         )
@@ -1138,8 +1240,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val activeSlot = s.inventory.getOrNull(s.selectedHotbarIdx)
         val activeItem = activeSlot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
         val swingStats = WorldEngine.resolveActiveSwingStats(activeSlot, player, s.activeWeather)
+        val itemUseMs = (activeItem?.useTimeMs ?: 190L).coerceIn(110L, 340L)
 
-        if (attackActive && nowMs - lastActionTimeMs >= (activeItem?.useTimeMs ?: 190L)) {
+        if (attackActive && nowMs - lastActionTimeMs >= itemUseMs) {
             lastActionTimeMs = nowMs
             val pCenterX = player.x + player.width * 0.5f
             val pCenterY = player.y + player.height * 0.5f
@@ -1147,7 +1250,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             player = player.copy(
                 facing = aimFacing,
                 aimAngle = attackAimAngle,
-                swingProgress = 1.0f
+                swingProgress = 1.0f,
+                swingDurationMs = itemUseMs
             )
 
             val shouldUseNonCombatOrBuild = activeItem != null &&
@@ -1222,17 +1326,18 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         // Step active fishing pole bobber if cast
         stepFishingBobberTick(w, player, activeItem, dtMs, dtFactor)
 
-        // 4. Section 5.3 & 5.4: Step Fluid, Dual-Layer Sand & Sky-Borne Monsoon Rain every 32ms
+        // 4. Section 5.3 & 5.4: Step Cellular Fluid seamlessly every 16ms frame (60 Hz), and Granular Sand / Sky Rain every 32ms
         val pCenterX = player.x + player.width * 0.5f
         val pCenterY = player.y + player.height * 0.5f
         val pTx = (pCenterX / TILE_SIZE).toInt().coerceIn(0, w.width - 1)
         val pTy = (pCenterY / TILE_SIZE).toInt().coerceIn(0, w.height - 1)
 
+        fluidTickCounter++
+        WorldEngine.stepFluidSimulation(w, pTx, pTy, fluidTickCounter, s.activeWeather, fallingTrees, droppedPixels)
+
         simAccumulator32Ms += dtMs
         if (simAccumulator32Ms >= 32L) {
             simAccumulator32Ms %= 32L
-            fluidTickCounter++
-            WorldEngine.stepFluidSimulation(w, pTx, pTy, fluidTickCounter, s.activeWeather, fallingTrees, droppedPixels)
             WorldParityEngine.computePlayerSandHeadGuard(w, player)
             WorldEngine.stepSandPhysics(w, pTx, pTy, fallingTrees, droppedPixels)
             player = WorldParityEngine.liftPlayerOutOfSettlingSand(w, player)
@@ -1256,9 +1361,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             WorldEngine.stepSaplingGrowthCheck(w)
         }
 
-        // Living Grass Overlay Spread Tick (spreads steadily to air-exposed Loam Soil with tufts & flowers)
+        // Living Grass Overlay Spread Tick (slowly creeps outward from grass tiles onto air + ambient-lit bare dirt & slopes)
         grassSpreadTimerMs += dtMs
-        if (grassSpreadTimerMs >= 1_200L) {
+        if (grassSpreadTimerMs >= 3_200L) {
             grassSpreadTimerMs = 0L
             WorldEngine.stepGrassSpreadTick(w, pTx, pTy)
         }
@@ -1358,9 +1463,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (w.subPixelLightingDirty || pTx != lastLitPlayerTx || pTy != lastLitPlayerTy || hudSyncCounter % 8 == 0) {
+        val sunDelta = abs(sunBrightness - lastLitSunBrightness)
+        if (w.subPixelLightingDirty || pTx != lastLitPlayerTx || pTy != lastLitPlayerTy || sunDelta >= 0.012f) {
             lastLitPlayerTx = pTx
             lastLitPlayerTy = pTy
+            lastLitSunBrightness = sunBrightness
             WorldEngine.updateLightingAndExploration(
                 world = w,
                 playerTx = pTx,

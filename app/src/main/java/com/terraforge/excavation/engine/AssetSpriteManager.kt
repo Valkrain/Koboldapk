@@ -19,7 +19,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -48,12 +50,12 @@ object AssetSpriteManager {
     const val SLENDER_MASTER = "aistudio/slender_master_60f_4x_fc99d6e0.png"
     const val CHIBI_MASTER = "aistudio/chibi_master_60f_4x_58a25265.png"
 
-    const val CHAR_SHEET_W = 768
-    const val CHAR_SHEET_H = 896
-    const val CHAR_CELL_W = 64
-    const val CHAR_CELL_H = 128
-    const val CHAR_SHEET_COLS = 12
-    const val CHAR_SHEET_ROWS = 7
+    const val CHAR_SHEET_W = BeastfolkSpriteEngine.SHEET_W
+    const val CHAR_SHEET_H = BeastfolkSpriteEngine.SHEET_H
+    const val CHAR_CELL_W = BeastfolkSpriteEngine.CELL_W
+    const val CHAR_CELL_H = BeastfolkSpriteEngine.CELL_H
+    const val CHAR_SHEET_COLS = BeastfolkSpriteEngine.SHEET_COLS
+    const val CHAR_SHEET_ROWS = BeastfolkSpriteEngine.SHEET_ROWS
 
     private val CANONICAL_HEX_TO_LUT = mapOf(
         0x241708 to 12,
@@ -406,9 +408,9 @@ object AssetSpriteManager {
     }
 
     /**
-     * Full 10-Layer Character Sprite Compositor matching web `characterSpriteEngine`:
-     * Mixes Heroic, Slender, and Chibi per-slot pieces with joint anchoring, custom hex color ramps,
-     * and independent Head/Chest/Legs equipped armor material LUT tinting.
+     * Full 10-Layer Native 32x48 Pixel-Art Beastfolk Explorer Sprite Compositor:
+     * Mixes Heroic, Slender, and Chibi/Scout per-slot pieces with crisp 1px #14181F component outlines,
+     * custom hex color ramps, and independent Head/Chest/Legs equipped armor geometry & material tinting.
      */
     fun getTintedCharacterSheet(
         context: Context,
@@ -424,6 +426,7 @@ object AssetSpriteManager {
             "${slotSpec.slot.key}:${customization.parts[slotSpec.slot.key] ?: "none"}"
         }
         val cacheKey = listOf(
+            "beastfolk_v2",
             customization.furPaletteId, customization.customFurHex ?: "",
             customization.clothPaletteId, customization.customClothHex ?: "",
             customization.armorPaletteId, customization.customArmorHex ?: "",
@@ -433,79 +436,10 @@ object AssetSpriteManager {
 
         tintedCharSheetCache[cacheKey]?.let { return it }
 
-        val bodySlot = CharacterCatalog.CHARACTER_PART_SLOTS.first { it.slot == CharacterPartSlotId.BODY_LIMBS }
-        val headSlot = CharacterCatalog.CHARACTER_PART_SLOTS.first { it.slot == CharacterPartSlotId.HEAD_SNOUT_EYE }
-        val bodyVariant = bodySlot.variants.find { it.id == customization.parts["body_limbs"] } ?: bodySlot.variants.first()
-        val headVariant = headSlot.variants.find { it.id == customization.parts["head_snout_eye"] } ?: headSlot.variants.first()
-        val bodyArchetype = bodyVariant.archetype.takeIf { it != "none" } ?: "heroic"
-        val headArchetype = headVariant.archetype.takeIf { it != "none" } ?: bodyArchetype
-
-        val palettes = CharacterCatalog.resolveCharacterPalettes(customization)
-        val headRamp = headDef?.let { CharacterCatalog.deriveArmorMaterialRamp(it.iconColorHex, it.iconAccentHex) }
-        val chestRamp = chestDef?.let { CharacterCatalog.deriveArmorMaterialRamp(it.iconColorHex, it.iconAccentHex) }
-        val legsRamp = legsDef?.let { CharacterCatalog.deriveArmorMaterialRamp(it.iconColorHex, it.iconAccentHex) }
-        val trimOverride = chestDef?.iconAccentHex ?: headDef?.iconAccentHex ?: legsDef?.iconAccentHex
-
-        val baseLut = buildLutLookupTable(palettes.fur, palettes.cloth, palettes.armor, palettes.fx, trimOverride)
-        val headLut = if (headRamp != null) buildLutLookupTable(headRamp, palettes.cloth, headRamp, palettes.fx, trimOverride) else baseLut
-        val chestLut = if (chestRamp != null) buildLutLookupTable(palettes.fur, palettes.cloth, chestRamp, palettes.fx, trimOverride) else baseLut
-        val legsLut = if (legsRamp != null) buildLutLookupTable(palettes.fur, palettes.cloth, legsRamp, palettes.fx, trimOverride) else baseLut
-
-        val total = CHAR_SHEET_W * CHAR_SHEET_H
-        val outPixels = IntArray(total)
-        var drewAnyLayer = false
-
-        for (slotSpec in CharacterCatalog.CHARACTER_PART_SLOTS.sortedBy { it.slot.order }) {
-            val chosenId = customization.parts[slotSpec.slot.key] ?: continue
-            if (chosenId == "none") continue
-            val variant = slotSpec.variants.find { it.id == chosenId } ?: continue
-
-            val buf: ByteArray = when {
-                variant.lutAssetPath != null -> loadLutBuffer(context, variant.lutAssetPath)
-                variant.extractFromMaster != null -> getDecomposedMasterParts(context, variant.extractFromMaster)?.get(slotSpec.slot)
-                else -> null
-            } ?: continue
-
-            drewAnyLayer = true
-            val dy = computeJointOffsetY(slotSpec.anchorGroup, variant.archetype, bodyArchetype, headArchetype)
-            val activeLut = when (slotSpec.armorSlotBinding) {
-                "head" -> headLut
-                "chest" -> chestLut
-                "legs" -> legsLut
-                else -> baseLut
-            }
-
-            if (dy == 0) {
-                for (p in 0 until total) {
-                    val lutIdx = buf[p].toInt() and 0xFF
-                    if (lutIdx == 0) continue
-                    val mapped = activeLut[lutIdx]
-                    if (mapped != 0) outPixels[p] = mapped
-                }
-            } else {
-                for (row in 0 until CHAR_SHEET_ROWS) {
-                    val cellY0 = row * CHAR_CELL_H
-                    for (ly in 0 until CHAR_CELL_H) {
-                        val dstLy = ly + dy
-                        if (dstLy !in 0 until CHAR_CELL_H) continue
-                        val srcRowOff = (cellY0 + ly) * CHAR_SHEET_W
-                        val dstRowOff = (cellY0 + dstLy) * CHAR_SHEET_W
-                        for (sx in 0 until CHAR_SHEET_W) {
-                            val lutIdx = buf[srcRowOff + sx].toInt() and 0xFF
-                            if (lutIdx == 0) continue
-                            val mapped = activeLut[lutIdx]
-                            if (mapped != 0) outPixels[dstRowOff + sx] = mapped
-                        }
-                    }
-                }
-            }
-        }
-
-        if (!drewAnyLayer) return null
-
-        val outBmp = Bitmap.createBitmap(CHAR_SHEET_W, CHAR_SHEET_H, Bitmap.Config.ARGB_8888)
-        outBmp.setPixels(outPixels, 0, CHAR_SHEET_W, 0, 0, CHAR_SHEET_W, CHAR_SHEET_H)
-        val imgBmp = outBmp.asImageBitmap()
+        val imgBmp = BeastfolkSpriteEngine.buildTintedBeastfolkSheet(
+            customization = customization,
+            equippedArmor = equippedArmor
+        )
         if (tintedCharSheetCache.size >= 16) {
             val oldestKey = tintedCharSheetCache.keys.firstOrNull()
             if (oldestKey != null) tintedCharSheetCache.remove(oldestKey)
@@ -522,27 +456,26 @@ object AssetSpriteManager {
         footBottomY: Float,
         drawWidthPx: Float,
         drawHeightPx: Float,
-        facing: Int
+        facing: Int,
+        scaleX: Float = 1f,
+        scaleY: Float = 1f,
+        torsoLeanDeg: Float = 0f
     ) {
         val clampedFrame = ((frameIndex % animState.frames) + animState.frames) % animState.frames
         val srcX = clampedFrame * CHAR_CELL_W
         val srcY = animState.row * CHAR_CELL_H
-        val footRatio = 124f / 128f
+        val footRatio = (BeastfolkSpriteEngine.FOOT_GROUND_Y + 1f) / CHAR_CELL_H.toFloat()
         val topY = footBottomY - drawHeightPx * footRatio
         val leftX = footCenterX - drawWidthPx * 0.5f
+        val dirSign = if (facing == -1) -1f else 1f
+        val pivot = Offset(footCenterX, footBottomY)
 
-        if (facing == -1) {
-            scale(scaleX = -1f, scaleY = 1f, pivot = Offset(footCenterX, footBottomY)) {
-                drawImage(
-                    image = sheet,
-                    srcOffset = IntOffset(srcX, srcY),
-                    srcSize = IntSize(CHAR_CELL_W, CHAR_CELL_H),
-                    dstOffset = IntOffset(leftX.roundToInt(), topY.roundToInt()),
-                    dstSize = IntSize(drawWidthPx.roundToInt(), drawHeightPx.roundToInt()),
-                    filterQuality = FilterQuality.None
-                )
+        withTransform({
+            if (abs(torsoLeanDeg) > 0.05f) {
+                rotate(degrees = torsoLeanDeg, pivot = pivot)
             }
-        } else {
+            scale(scaleX = dirSign * scaleX, scaleY = scaleY, pivot = pivot)
+        }) {
             drawImage(
                 image = sheet,
                 srcOffset = IntOffset(srcX, srcY),
@@ -750,14 +683,206 @@ fun ItemIconComposable(
             }
 
             ItemCategory.ARMOR -> {
-                val shield = Path().apply {
-                    moveTo(6f * u, 5f * u); lineTo(12f * u, 3f * u); lineTo(18f * u, 5f * u)
-                    lineTo(20f * u, 11f * u); lineTo(16f * u, 13f * u); lineTo(16f * u, 20f * u)
-                    lineTo(8f * u, 20f * u); lineTo(8f * u, 13f * u); lineTo(4f * u, 11f * u)
-                    close()
+                val ink = Color(0xFF14181F)
+                val darkCol = Color(
+                    red = (col.red * 0.62f).coerceIn(0f, 1f),
+                    green = (col.green * 0.60f).coerceIn(0f, 1f),
+                    blue = (col.blue * 0.58f).coerceIn(0f, 1f),
+                    alpha = 1f
+                )
+                val barkLenticel = Color(0xFF2E241E)
+                val steelRivet = Color(0xFFCBD5E1)
+
+                when (item.armorSlot) {
+                    "head" -> {
+                        when (item.woodSpecies) {
+                            0 -> {
+                                // Oak Bark Casque: rounded heartwood dome, vertical bark grooves, cheek flaps, emerald leaf crest
+                                p24(10f, 2f, 4f, 3f, ink)
+                                p24(5f, 5f, 14f, 12f, ink)
+                                p24(4f, 10f, 3f, 8f, ink)
+                                p24(17f, 10f, 3f, 8f, ink)
+                                // Main oak dome
+                                p24(6f, 6f, 12f, 7f, col)
+                                p24(7f, 6f, 10f, 2f, acc)
+                                // Cheek guards & open brow
+                                p24(5f, 11f, 3f, 6f, col)
+                                p24(16f, 11f, 3f, 6f, col)
+                                p24(8f, 13f, 8f, 3f, ink) // visor opening
+                                // Vertical bark grooves
+                                p24(8f, 7f, 1f, 5f, darkCol)
+                                p24(12f, 7f, 1f, 5f, darkCol)
+                                p24(15f, 7f, 1f, 5f, darkCol)
+                                // Emerald leaf crest on top
+                                p24(11f, 3f, 2f, 3f, Color(0xFF22C55E))
+                                p24(9f, 4f, 2f, 2f, Color(0xFF15803D))
+                                p24(13f, 4f, 2f, 2f, Color(0xFF86EFAC))
+                            }
+                            1 -> {
+                                // Birch Winged Visor: ivory crown, swept winged fins, dark horizontal lenticels, amber brow gem
+                                p24(3f, 5f, 18f, 12f, ink)
+                                p24(2f, 4f, 3f, 6f, ink)
+                                p24(19f, 4f, 3f, 6f, ink)
+                                // Pale ivory helm body
+                                p24(6f, 6f, 12f, 6f, col)
+                                p24(7f, 6f, 10f, 2f, acc)
+                                // Swept winged side fins
+                                p24(3f, 5f, 3f, 5f, acc)
+                                p24(4f, 8f, 2f, 6f, col)
+                                p24(18f, 5f, 3f, 5f, acc)
+                                p24(18f, 8f, 2f, 6f, col)
+                                // Open visor cutout
+                                p24(7f, 12f, 10f, 4f, ink)
+                                // Horizontal Birch lenticel marks
+                                p24(7f, 8f, 3f, 1f, barkLenticel)
+                                p24(14f, 9f, 3f, 1f, barkLenticel)
+                                p24(9f, 10f, 2f, 1f, barkLenticel)
+                                // Amber center gem
+                                p24(11f, 9f, 2f, 3f, Color(0xFFD97706))
+                                p24(11f, 9f, 1f, 1f, Color(0xFFFDE68A))
+                            }
+                            2 -> {
+                                // Ironwood Ridge Helm: twin top horns, slate-grey casque, nasal guard, steel rivets
+                                p24(5f, 2f, 3f, 4f, ink)
+                                p24(16f, 2f, 3f, 4f, ink)
+                                p24(5f, 5f, 14f, 14f, ink)
+                                // Twin horn spikes
+                                p24(6f, 3f, 2f, 3f, acc)
+                                p24(16f, 3f, 2f, 3f, acc)
+                                // Heavy slate dome & cheek plates
+                                p24(6f, 6f, 12f, 6f, col)
+                                p24(7f, 6f, 10f, 2f, acc)
+                                p24(6f, 12f, 3f, 6f, darkCol)
+                                p24(15f, 12f, 3f, 6f, darkCol)
+                                // Central nasal bar & visor slits
+                                p24(9f, 12f, 6f, 5f, ink)
+                                p24(11f, 11f, 2f, 6f, acc)
+                                // Frost-steel rivets
+                                p24(7f, 8f, 1f, 1f, steelRivet)
+                                p24(16f, 8f, 1f, 1f, steelRivet)
+                                p24(7f, 15f, 1f, 1f, steelRivet)
+                                p24(16f, 15f, 1f, 1f, steelRivet)
+                            }
+                            else -> {
+                                // Metal Helm / Mythril Crown
+                                p24(5f, 4f, 14f, 15f, ink)
+                                p24(6f, 5f, 12f, 7f, col)
+                                p24(7f, 5f, 10f, 2f, acc)
+                                p24(6f, 12f, 3f, 6f, col)
+                                p24(15f, 12f, 3f, 6f, col)
+                                p24(9f, 12f, 6f, 5f, ink)
+                                p24(8f, 10f, 8f, 2f, acc)
+                            }
+                        }
+                    }
+
+                    "legs" -> {
+                        // Pair of sculpted Greaves (left & right leg guards)
+                        p24(4f, 4f, 7f, 16f, ink)
+                        p24(13f, 4f, 7f, 16f, ink)
+                        p24(3f, 16f, 8f, 4f, ink)
+                        p24(13f, 16f, 8f, 4f, ink)
+                        // Main greave shafts & boot toes
+                        p24(5f, 5f, 5f, 11f, col)
+                        p24(14f, 5f, 5f, 11f, col)
+                        p24(4f, 17f, 6f, 2f, darkCol)
+                        p24(14f, 17f, 6f, 2f, darkCol)
+
+                        when (item.woodSpecies) {
+                            0 -> {
+                                // Oak Greaves: vertical bark slats + emerald leaf knee trim
+                                p24(5f, 5f, 5f, 2f, Color(0xFF22C55E))
+                                p24(14f, 5f, 5f, 2f, Color(0xFF22C55E))
+                                p24(6f, 5f, 2f, 1f, Color(0xFF86EFAC))
+                                p24(15f, 5f, 2f, 1f, Color(0xFF86EFAC))
+                                p24(7f, 7f, 1f, 9f, darkCol)
+                                p24(16f, 7f, 1f, 9f, darkCol)
+                            }
+                            1 -> {
+                                // Birch Greaves: pale ivory cuffs + dark horizontal lenticel stripes + amber knee stud
+                                p24(5f, 5f, 5f, 2f, acc)
+                                p24(14f, 5f, 5f, 2f, acc)
+                                p24(6f, 6f, 2f, 1f, Color(0xFFD97706))
+                                p24(15f, 6f, 2f, 1f, Color(0xFFD97706))
+                                p24(5f, 9f, 4f, 1f, barkLenticel)
+                                p24(15f, 10f, 4f, 1f, barkLenticel)
+                                p24(6f, 13f, 3f, 1f, barkLenticel)
+                                p24(14f, 13f, 3f, 1f, barkLenticel)
+                            }
+                            2 -> {
+                                // Ironwood Greaves: angular knee poleyn spurs + frost-steel rivets
+                                p24(4f, 5f, 6f, 3f, acc)
+                                p24(14f, 5f, 6f, 3f, acc)
+                                p24(6f, 9f, 1f, 1f, steelRivet)
+                                p24(17f, 9f, 1f, 1f, steelRivet)
+                                p24(6f, 14f, 1f, 1f, steelRivet)
+                                p24(17f, 14f, 1f, 1f, steelRivet)
+                            }
+                            else -> {
+                                // Metal / Infernal Greaves
+                                p24(5f, 5f, 5f, 2f, acc)
+                                p24(14f, 5f, 5f, 2f, acc)
+                                p24(5f, 11f, 5f, 1f, acc)
+                                p24(14f, 11f, 5f, 1f, acc)
+                            }
+                        }
+                    }
+
+                    else -> {
+                        // Chestplate / Cuirass ("chest")
+                        p24(3f, 4f, 18f, 8f, ink)
+                        p24(5f, 11f, 14f, 9f, ink)
+                        // Shoulder pauldrons & chest torso
+                        p24(4f, 5f, 4f, 6f, acc)
+                        p24(16f, 5f, 4f, 6f, acc)
+                        p24(6f, 6f, 12f, 13f, col)
+                        // Neckline scoop
+                        p24(9f, 4f, 6f, 3f, ink)
+                        // Belt band
+                        p24(6f, 16f, 12f, 2f, darkCol)
+
+                        when (item.woodSpecies) {
+                            0 -> {
+                                // Oak Cuirass: vertical heartwood bark slats + emerald leaf chest emblem
+                                p24(8f, 8f, 1f, 8f, darkCol)
+                                p24(11f, 8f, 1f, 8f, darkCol)
+                                p24(15f, 8f, 1f, 8f, darkCol)
+                                p24(4f, 5f, 3f, 2f, Color(0xFF22C55E))
+                                p24(17f, 5f, 3f, 2f, Color(0xFF22C55E))
+                                p24(10f, 15f, 4f, 3f, Color(0xFF22C55E))
+                                p24(11f, 16f, 2f, 1f, Color(0xFF86EFAC))
+                            }
+                            1 -> {
+                                // Birch Cuirass: horizontal lamellar bands, dark bark lenticels, winged shoulders, amber buckle
+                                p24(3f, 4f, 3f, 2f, acc)
+                                p24(18f, 4f, 3f, 2f, acc)
+                                p24(6f, 9f, 12f, 1f, barkLenticel)
+                                p24(6f, 13f, 12f, 1f, barkLenticel)
+                                p24(7f, 7f, 3f, 1f, barkLenticel)
+                                p24(14f, 11f, 3f, 1f, barkLenticel)
+                                p24(10f, 16f, 4f, 2f, Color(0xFFD97706))
+                                p24(11f, 16f, 2f, 1f, Color(0xFFFDE68A))
+                            }
+                            2 -> {
+                                // Ironwood Cuirass: spiked pauldrons, heavy center ridge, frost-steel rivets
+                                p24(3f, 3f, 2f, 3f, acc)
+                                p24(19f, 3f, 2f, 3f, acc)
+                                p24(11f, 7f, 2f, 9f, acc)
+                                p24(7f, 8f, 1f, 1f, steelRivet)
+                                p24(16f, 8f, 1f, 1f, steelRivet)
+                                p24(7f, 14f, 1f, 1f, steelRivet)
+                                p24(16f, 14f, 1f, 1f, steelRivet)
+                                p24(10f, 16f, 4f, 2f, steelRivet)
+                            }
+                            else -> {
+                                // Metal Cuirass (Iron / Cobalt Aegis)
+                                p24(7f, 7f, 10f, 2f, acc)
+                                p24(11f, 8f, 2f, 8f, acc)
+                                p24(10f, 16f, 4f, 2f, acc)
+                            }
+                        }
+                    }
                 }
-                drawPath(shield, col)
-                drawPath(shield, acc, style = Stroke(width = 1.5f * u))
             }
 
             ItemCategory.TREE_SEED -> {

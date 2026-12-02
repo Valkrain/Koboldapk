@@ -18,7 +18,7 @@ const val CHUNKS_Y = (WORLD_HEIGHT + CHUNK_SIZE_TILES - 1) / CHUNK_SIZE_TILES //
 
 // Minimum baseline swing stats (1-to-1 with game.ts)
 const val MINIMUM_SWING_ARC_DEGREES = 20f
-const val MINIMUM_SWING_REACH_TILES = 1.0f
+const val MINIMUM_SWING_REACH_TILES = 2.0f
 const val MINIMUM_SWING_DAMAGE = 2
 const val MINIMUM_TOOL_POWER = 6
 const val MINIMUM_PIXEL_CARVE_BUDGET = 10
@@ -83,7 +83,9 @@ enum class BlockId(val id: Int) {
     BARREL(40),
     CACTUS(41),
     BERRY_BUSH(42),
-    TREE_SAPLING(43);
+    TREE_SAPLING(43),
+    PORTAL_MONOLITH(44),
+    PORTAL_RIFT(45);
 
     companion object {
         private val byId = entries.associateBy { it.id }
@@ -622,6 +624,8 @@ data class PlayerState(
     val facing: Int = 1,
     val onGround: Boolean = false,
     val swingProgress: Float = 0f,
+    val swingDurationMs: Long = 210L,
+    val landSquashTimerMs: Long = 0L,
     val aimAngle: Float = 0f,
     val invulnerableTimer: Long = 0L,
     val isCrouching: Boolean = false,
@@ -776,7 +780,8 @@ data class VolumetricPointEmitter(
     val worldY: Float,
     val radiusPx: Float,
     val colorHex: Long,
-    val intensity: Float
+    val intensity: Float,
+    val rayVerticesWorld: FloatArray = FloatArray(0)
 )
 
 data class AmbientCritterEntity(

@@ -88,39 +88,179 @@ object WorldParityEngine {
     }
 
     /**
-     * Records West/East 12-tile map-edge portal reservations as empty/reserved (no physical monoliths).
+     * Stamps the West and East map-edge portal monoliths flush against the left (tx = 0) and right (tx = w - 1)
+     * screen edges in a side-facing C-shaped profile:
+     * - Solid dark-stone vertical spine against the screen edge (depthFromEdge in 0..1, ty in surfY - 6..surfY)
+     * - Solid dark-stone base plinth (depthFromEdge in 0..4, ty = surfY)
+     * - Solid dark-stone overhanging upper lintel (depthFromEdge in 0..4 at ty = surfY - 5, 0..3 at ty = surfY - 6)
+     * - Walk-through swirling dull-grey portal veil emanating outward from the stone spine (depthFromEdge in 2..3, ty in surfY - 4..surfY - 1)
      */
     fun buildMapEdgePortalReservations(world: WorldBuffers) {
         val w = world.width
         val h = world.height
         val westMidTx = (MAP_EDGE_PORTAL_RESERVED_TILES / 2).coerceIn(1, w - 2)
         val eastMidTx = (w - 1 - MAP_EDGE_PORTAL_RESERVED_TILES / 2).coerceIn(1, w - 2)
-        val westSurfY = world.surfaceHeights[westMidTx].coerceIn(8, h - 10)
-        val eastSurfY = world.surfaceHeights[eastMidTx].coerceIn(8, h - 10)
+        val westSurfY = world.surfaceHeights[westMidTx].coerceIn(10, h - 10)
+        val eastSurfY = world.surfaceHeights[eastMidTx].coerceIn(10, h - 10)
         val westBiome = WorldEngine.getBiomeAtTile(westMidTx, westSurfY, w, h, world.desertOnWest)
         val eastBiome = WorldEngine.getBiomeAtTile(eastMidTx, eastSurfY, w, h, world.desertOnWest)
+
+        stampFlushSidePortalMonolith(world, isEastEdge = false, surfY = westSurfY, biome = westBiome)
+        stampFlushSidePortalMonolith(world, isEastEdge = true, surfY = eastSurfY, biome = eastBiome)
 
         world.edgePortals.clear()
         world.edgePortals.add(
             MapEdgePortalReservation(
                 edge = "west",
-                minTx = 1,
+                minTx = 0,
                 maxTx = MAP_EDGE_PORTAL_RESERVED_TILES,
                 surfaceTy = westSurfY,
                 biome = westBiome,
-                status = "reserved_empty"
+                status = "active_dormant_side_monolith"
             )
         )
         world.edgePortals.add(
             MapEdgePortalReservation(
                 edge = "east",
                 minTx = (w - 1 - MAP_EDGE_PORTAL_RESERVED_TILES).coerceAtLeast(1),
-                maxTx = w - 2,
+                maxTx = w - 1,
                 surfaceTy = eastSurfY,
                 biome = eastBiome,
-                status = "reserved_empty"
+                status = "active_dormant_side_monolith"
             )
         )
+    }
+
+    private fun stampFlushSidePortalMonolith(
+        world: WorldBuffers,
+        isEastEdge: Boolean,
+        surfY: Int,
+        biome: BiomeId
+    ) {
+        val w = world.width
+        val h = world.height
+        if (surfY - 7 < 1 || surfY + 1 >= h - 1) return
+
+        fun txAt(depthFromEdge: Int): Int = if (!isEastEdge) depthFromEdge else (w - 1 - depthFromEdge)
+
+        // 1. Clean up any legacy inland portal blocks or flora across the 12-tile terrace (depthFromEdge in 1..11)
+        for (depth in 1..MAP_EDGE_PORTAL_RESERVED_TILES) {
+            val tx = txAt(depth)
+            if (tx !in 1 until (w - 1)) continue
+            for (dy in 1..7) {
+                val ty = surfY - dy
+                if (ty !in 1 until (h - 1)) continue
+                val idx = ty * w + tx
+                val bId = BlockId.fromInt(world.blocks[idx])
+                if (depth <= 7 || bId == BlockId.PORTAL_MONOLITH || bId == BlockId.PORTAL_RIFT) {
+                    world.blocks[idx] = BlockId.AIR.id
+                    world.floraMeta[idx] = 0
+                    if (bId == BlockId.PORTAL_MONOLITH || bId == BlockId.PORTAL_RIFT) {
+                        world.walls[idx] = WallId.NONE.id
+                    }
+                    world.fluids[idx] = 0f
+                    world.fluidTypes[idx] = FluidType.NONE.id
+                    world.destroyedPixelCounts[idx] = 0
+                    WorldEngine.resetTilePixels(world, idx)
+                    world.markChunkDirtyAtTile(tx, ty)
+                }
+            }
+            // Restore natural terrace surface block for inland tiles beyond the 5-tile C-bracket plinth (depth in 5..11)
+            if (depth >= 5) {
+                val surfIdx = surfY * w + tx
+                val surfBlock = BlockId.fromInt(world.blocks[surfIdx])
+                if (surfBlock == BlockId.PORTAL_MONOLITH || surfBlock == BlockId.PORTAL_RIFT || surfBlock == BlockId.AIR) {
+                    val isDesert = biome == BiomeId.SCORCHED_DUNES
+                    world.blocks[surfIdx] = if (isDesert) BlockId.SAND.id else BlockId.DIRT.id
+                    world.floraMeta[surfIdx] = if (isDesert) 0 else WorldEngine.GRASS_OVERLAY_BIT
+                    world.walls[surfIdx] = if (isDesert) WallId.SANDSTONE_WALL.id else WallId.DIRT_WALL.id
+                    world.destroyedPixelCounts[surfIdx] = 0
+                    WorldEngine.resetTilePixels(world, surfIdx)
+                    world.surfaceHeights[tx] = surfY
+                    world.markChunkDirtyAtTile(tx, surfY)
+                }
+            }
+        }
+
+        // 2. Ensure solid stone sub-foundation directly beneath the plinth (ty = surfY + 1, depthFromEdge in 0..4)
+        val subTy = surfY + 1
+        if (subTy in 1 until (h - 1)) {
+            for (depth in 0..4) {
+                val tx = txAt(depth)
+                if (tx !in 0 until w) continue
+                val idx = subTy * w + tx
+                if (depth == 0) {
+                    world.blocks[idx] = BlockId.BEDROCK.id
+                } else if (world.blocks[idx] == BlockId.AIR.id) {
+                    world.blocks[idx] = BlockId.BASALT.id
+                }
+                world.destroyedPixelCounts[idx] = 0
+                WorldEngine.resetTilePixels(world, idx)
+            }
+        }
+
+        fun setPortalStone(depthFromEdge: Int, ty: Int, runeAccentBit: Boolean = false) {
+            val tx = txAt(depthFromEdge)
+            if (tx !in 0 until w || ty !in 1 until (h - 1)) return
+            val idx = ty * w + tx
+            world.blocks[idx] = BlockId.PORTAL_MONOLITH.id
+            // bit 0 = 0 (SOLID collision for entire C-shaped stone spine, plinth, and lintel)
+            // bit 1 = 1 for carved runic emitter conduits
+            world.floraMeta[idx] = if (runeAccentBit) 0x02 else 0x00
+            world.walls[idx] = WallId.BASALT_WALL.id
+            world.fluids[idx] = 0f
+            world.fluidTypes[idx] = FluidType.NONE.id
+            world.destroyedPixelCounts[idx] = 0
+            WorldEngine.resetTilePixels(world, idx)
+            world.markChunkDirtyAtTile(tx, ty)
+        }
+
+        // 3. Solid Base Plinth flush with screen edge (ty = surfY, depthFromEdge in 0..4)
+        for (depth in 0..4) {
+            val tx = txAt(depth)
+            setPortalStone(depth, surfY, runeAccentBit = (depth == 1 || depth == 3))
+            if (tx in 0 until w) {
+                world.surfaceHeights[tx] = surfY
+            }
+        }
+
+        // 4. Solid Vertical Dark-Stone Spine flush against screen edge (ty in surfY - 4..surfY - 1, depthFromEdge in 0..1)
+        for (dy in 1..4) {
+            val ty = surfY - dy
+            // Outermost screen-edge column (depth = 0): heavy solid monolith spine
+            setPortalStone(depthFromEdge = 0, ty = ty, runeAccentBit = false)
+            // Inner spine column facing the portal veil (depth = 1): carved runic emitter column
+            setPortalStone(depthFromEdge = 1, ty = ty, runeAccentBit = true)
+        }
+
+        // 5. Walk-Through Swirling Dull-Grey Portal Veil emanating outward from the stone spine (depthFromEdge in 2..3, ty in surfY - 4..surfY - 1)
+        val eastFlag = if (isEastEdge) 0x10 else 0x00
+        for (dy in 1..4) {
+            val ty = surfY - dy
+            val localY = (dy - 1) and 0x03 // 0 = bottom of veil, 3 = top of veil
+            for (depth in 2..3) {
+                val tx = txAt(depth)
+                if (tx !in 1 until (w - 1) || ty !in 1 until (h - 1)) continue
+                val distFromStone = (depth - 2) and 0x03 // 0 = emerging from stone spine, 1 = outer billowing veil front
+                val idx = ty * w + tx
+                world.blocks[idx] = BlockId.PORTAL_RIFT.id
+                world.floraMeta[idx] = distFromStone or (localY shl 2) or eastFlag
+                world.walls[idx] = if (distFromStone == 0) WallId.BASALT_WALL.id else WallId.NONE.id
+                world.fluids[idx] = 0f
+                world.fluidTypes[idx] = FluidType.NONE.id
+                world.destroyedPixelCounts[idx] = 0
+                WorldEngine.resetTilePixels(world, idx)
+                world.markChunkDirtyAtTile(tx, ty)
+            }
+        }
+
+        // 6. Solid Overhanging Upper Stone Lintel (ty = surfY - 5 for depth 0..4, and ty = surfY - 6 for depth 0..3)
+        for (depth in 0..4) {
+            setPortalStone(depth, surfY - 5, runeAccentBit = (depth == 1 || depth == 3))
+        }
+        for (depth in 0..3) {
+            setPortalStone(depth, surfY - 6, runeAccentBit = (depth == 1 || depth == 2))
+        }
     }
 
     /**
@@ -750,7 +890,11 @@ object WorldParityEngine {
             if (tx !in 1 until (world.width - 1) || ty !in 1 until (world.height - 1)) return false
             val idx = ty * world.width + tx
             val bId = BlockId.fromInt(world.blocks[idx])
-            if (bId == BlockId.AIR || bId == BlockId.BEDROCK) return false
+            if (bId == BlockId.AIR ||
+                bId == BlockId.BEDROCK ||
+                bId == BlockId.PORTAL_MONOLITH ||
+                bId == BlockId.PORTAL_RIFT
+            ) return false
             val playerPlaced = (world.floraMeta[idx] and WorldEngine.PLAYER_PLACED_BIT) != 0 ||
                 FurnitureRegistry.isFurnitureBlockId(bId) ||
                 bId == BlockId.TORCH
@@ -1003,7 +1147,9 @@ object WorldParityEngine {
         viewWorldH: Float,
         sunBrightness: Float
     ) {
-        if (enemies.size >= MAX_ACTIVE_ENEMIES) return
+        // Enemy spawning is disabled; only desert cacti deal contact damage to the player.
+        enemies.clear()
+        return
 
         val playerCenterTx = floor((player.x + player.width * 0.5f) / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
         val playerCenterTy = floor((player.y + player.height * 0.5f) / TILE_SIZE).toInt().coerceIn(0, world.height - 1)

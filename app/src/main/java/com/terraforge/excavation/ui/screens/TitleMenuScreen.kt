@@ -69,16 +69,18 @@ fun CharacterMiniPreview(
         label = "idle_frame"
     )
 
-    Canvas(modifier = modifier.size(width = 40.dp, height = 44.dp)) {
+    Canvas(modifier = modifier.size(width = 46.dp, height = 44.dp)) {
         if (sheet != null) {
+            val drawH = size.height * 0.96f
+            val drawW = drawH * (com.terraforge.excavation.engine.BeastfolkSpriteEngine.CELL_W.toFloat() / com.terraforge.excavation.engine.BeastfolkSpriteEngine.CELL_H.toFloat())
             drawCharacterFrame(
                 sheet = sheet,
                 animState = CharacterAnimationState.IDLE,
                 frameIndex = frameFloat.toInt(),
                 footCenterX = size.width * 0.5f,
                 footBottomY = size.height - 2.dp.toPx(),
-                drawWidthPx = size.width * 0.9f,
-                drawHeightPx = size.height * 1.45f,
+                drawWidthPx = drawW,
+                drawHeightPx = drawH,
                 facing = 1
             )
         }

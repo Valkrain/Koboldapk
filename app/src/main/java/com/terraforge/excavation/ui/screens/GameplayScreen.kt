@@ -25,6 +25,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
@@ -38,15 +40,18 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.terraforge.excavation.data.GameRegistry
 import com.terraforge.excavation.data.ToolFramework
 import com.terraforge.excavation.engine.AmbientWildlifeEngine
 import com.terraforge.excavation.engine.AssetSpriteManager
 import com.terraforge.excavation.engine.AssetSpriteManager.drawCharacterFrame
+import com.terraforge.excavation.engine.BeastfolkSpriteEngine
 import com.terraforge.excavation.engine.ChunkRenderer.drawBibleEnemy
 import com.terraforge.excavation.engine.ChunkRenderer.drawEntityContactShadow
-import com.terraforge.excavation.engine.ChunkRenderer.drawViewportLightmapPass
 import com.terraforge.excavation.engine.ChunkRenderer.drawVisibleChunks
 import com.terraforge.excavation.engine.ChunkRenderer.drawWholeBlockDamageOverlays
 import com.terraforge.excavation.engine.ItemIconComposable
@@ -70,11 +75,24 @@ fun GameplayScreen(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
     val world = viewModel.worldBuffers
     val zoom = uiState.cameraZoom
     // Decoupled 60 FPS canvas clock (read only inside the Canvas DrawScope)
     val frameTickState = viewModel.frameTick.collectAsStateWithLifecycle()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.autoSaveWorldInBackground()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     // Tinted 10-layer indexed LUT character sprite sheet
     val characterSheet = remember(uiState.characterCustomization, uiState.player.equippedArmor) {
@@ -87,8 +105,19 @@ fun GameplayScreen(
 
     val activeSlot = uiState.inventory.getOrNull(uiState.selectedHotbarIdx)
     val activeItem = activeSlot?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
-    val heldSprite = remember(activeItem?.id) {
-        activeItem?.spriteAssetPath?.let { AssetSpriteManager.loadImageBitmap(context, it) }
+    val stowedBackItem = remember(uiState.inventory, uiState.selectedHotbarIdx) {
+        (0 until 7).firstNotNullOfOrNull { idx ->
+            if (idx == uiState.selectedHotbarIdx) null
+            else {
+                val s = uiState.inventory.getOrNull(idx)
+                val def = s?.let { GameRegistry.ITEM_REGISTRY[it.itemId] }
+                if (def != null && (def.category == ItemCategory.PICKAXE ||
+                        def.category == ItemCategory.AXE ||
+                        def.category == ItemCategory.SWORD ||
+                        def.category == ItemCategory.UTILITY_TOOL)
+                ) def else null
+            }
+        }
     }
     val isChiselEquipped = activeItem?.utilityKind == UtilityToolKind.CHISEL
     val swingStats = remember(activeSlot, uiState.player.equippedArmor, uiState.activeWeather) {
@@ -104,6 +133,14 @@ fun GameplayScreen(
 
     // Frame dt tracker for smooth ParallaxBackgroundEngine cross-fades
     val lastDrawMsRef = remember { longArrayOf(System.currentTimeMillis()) }
+    val reusableVolumetricPath = remember { Path() }
+    val floatingTextPaint = remember {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            textAlign = android.graphics.Paint.Align.CENTER
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+    }
     val globalSurfaceTileY = remember(uiState.worldRevision, world.seed) {
         ParallaxBackgroundEngine.computeGlobalAverageSurfaceTileY(world)
     }
@@ -258,8 +295,10 @@ fun GameplayScreen(
             val viewWorldH = screenH / scale
             viewModel.updateViewportWorldBounds(viewWorldW, viewWorldH)
 
-            val camX = (pCenterX - viewWorldW * 0.5f).coerceIn(0f, (world.width * TILE_SIZE - viewWorldW).coerceAtLeast(0f))
-            val camY = (pCenterY - viewWorldH * 0.5f).coerceIn(0f, (world.height * TILE_SIZE - viewWorldH).coerceAtLeast(0f))
+            val rawCamX = (pCenterX - viewWorldW * 0.5f).coerceIn(0f, (world.width * TILE_SIZE - viewWorldW).coerceAtLeast(0f))
+            val rawCamY = (pCenterY - viewWorldH * 0.5f).coerceIn(0f, (world.height * TILE_SIZE - viewWorldH).coerceAtLeast(0f))
+            val camX = (rawCamX * scale).roundToInt() / scale
+            val camY = (rawCamY * scale).roundToInt() / scale
             val camCenterX = camX + viewWorldW * 0.5f
             val camCenterY = camY + viewWorldH * 0.5f
 
@@ -291,7 +330,7 @@ fun GameplayScreen(
             val tileScreenPx = TILE_SIZE * scale
             val subPixelScreenPx = tileScreenPx / PIXELS_PER_BLOCK_SIDE
 
-            // 2. Render Cached 16x16-Tile Chunks (Walls, Blocks, Sub-Pixels, Sand Overlays, Flora, 45 Furniture Props)
+            // 2. Render Cached 16x16-Tile Chunks with Per-2x2-Sub-Pixel Volumetric Lighting & Day/Night Color Temperature
             drawVisibleChunks(
                 context = context,
                 world = world,
@@ -304,6 +343,78 @@ fun GameplayScreen(
                 maxTy = maxTy
             )
 
+            // 2b. Live 60 FPS Dormant Side-Facing Dark-Ash Portal Veil Pass (muted dark-ash swirl with slow drift)
+            val portalTimeSec = (nowMs % 3600_000L) / 1000f
+            val riftDeepGrey = Color(0xFF1B1F26)
+            val riftMidGrey = Color(0xFF232830)
+            val riftSwirlGrey = Color(0xFF2E343E)
+            val riftCoreGrey = Color(0xFF3B424E)
+            val riftMoteGrey = Color(0xFF4A5260)
+            val riftOutline = Color(0xFF14181F)
+            val px1 = (scale * 1f).coerceAtLeast(1f)
+            for (ty in minTy..maxTy) {
+                val rowOff = ty * world.width
+                for (tx in minTx..maxTx) {
+                    val idx = rowOff + tx
+                    if (BlockId.fromInt(world.blocks[idx]) != BlockId.PORTAL_RIFT) continue
+                    val fMeta = world.floraMeta[idx]
+                    val distFromStone = fMeta and 0x03 // 0 = emerging from dark stone spine, 1 = outer billowing veil front
+                    val localY = (fMeta ushr 2) and 0x03 // 0 = bottom row, 3 = top row
+                    val isEast = (fMeta and 0x10) != 0
+                    val tileLeftScreen = (tx * TILE_SIZE - camX) * scale
+                    val tileTopScreen = (ty * TILE_SIZE - camY) * scale
+
+                    for (subY in 0 until PIXELS_PER_BLOCK_SIDE) {
+                        val archSubY = (3 - localY) * 8 + subY // 0..31 from top of the 4-tile opening to bottom
+                        val normY = (archSubY - 15.5f) / 15.5f
+                        val billowOffset = 0.45f * sin(normY * 4.0f - portalTimeSec * 0.85f)
+                        val maxOutwardSub = (14.6f - 2.8f * (normY * normY) + billowOffset).toInt().coerceIn(9, 15)
+                        val sy = tileTopScreen + subY * subPixelScreenPx
+                        for (subX in 0 until PIXELS_PER_BLOCK_SIDE) {
+                            val localSubFromStone = if (!isEast) subX else (7 - subX)
+                            val outwardSubX = distFromStone * 8 + localSubFromStone // 0..15 outward from the stone spine
+                            if (outwardSubX > maxOutwardSub) continue
+
+                            val normOut = outwardSubX / 15f
+                            // Slow, sluggish dormant ash waves & eddies drifting outward from the dark stone spine
+                            val outwardStream = sin(normOut * 6.4f - portalTimeSec * 1.15f + sin(normY * 3.4f + portalTimeSec * 0.65f))
+                            val eddyCurl = cos(normY * 5.2f - normOut * 4.0f + portalTimeSec * 0.82f)
+                            val wave = outwardStream * 0.62f + eddyCurl * 0.38f - normOut * 0.36f
+                            val isMote = outwardSubX in 1 until (maxOutwardSub - 1) &&
+                                sin(normOut * 11f - portalTimeSec * 1.45f + archSubY * 0.95f) > 0.94f
+
+                            val isLeadingOutline = outwardSubX == maxOutwardSub
+                            val subColor = when {
+                                isLeadingOutline -> riftOutline
+                                isMote -> riftMoteGrey
+                                outwardSubX <= 1 || wave > 0.46f -> riftCoreGrey
+                                wave > -0.02f -> riftSwirlGrey
+                                wave > -0.46f && outwardSubX < maxOutwardSub - 1 -> riftMidGrey
+                                else -> riftDeepGrey
+                            }
+                            val sx = tileLeftScreen + subX * subPixelScreenPx
+                            drawRect(
+                                color = subColor,
+                                topLeft = Offset(sx, sy),
+                                size = Size(subPixelScreenPx + 0.4f, subPixelScreenPx + 0.4f)
+                            )
+                        }
+                    }
+
+                    // Crisp 1px #14181F outline where the portal veil meets the dark stone emitter spine, lintel, and plinth
+                    if (distFromStone == 0) {
+                        val spineEdgeX = if (!isEast) tileLeftScreen else (tileLeftScreen + tileScreenPx - px1)
+                        drawRect(riftOutline, Offset(spineEdgeX, tileTopScreen), Size(px1, tileScreenPx))
+                    }
+                    if (localY == 3) {
+                        drawRect(riftOutline, Offset(tileLeftScreen, tileTopScreen), Size(tileScreenPx, px1))
+                    }
+                    if (localY == 0) {
+                        drawRect(riftOutline, Offset(tileLeftScreen, tileTopScreen + tileScreenPx - px1), Size(tileScreenPx, px1))
+                    }
+                }
+            }
+
             // 3. Felled Falling Trees rotating/dropping before bursting into wood & foliage pixels
             for (tree in viewModel.fallingTrees) {
                 val pivotScreenX = (tree.pivotWorldX - camX) * scale
@@ -312,15 +423,15 @@ fun GameplayScreen(
                 val treeTx = (tree.pivotWorldX / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
                 val treeTy = (tree.pivotWorldY / TILE_SIZE).toInt().coerceIn(0, world.height - 1)
                 val treeIdx = treeTy * world.width + treeTx
-                val treeShade = world.lightLevels[treeIdx].coerceIn(0.10f, 1.0f).pow(0.84f)
-                val treeTint = world.tileLightColorRgb[treeIdx]
+                val treeShade = world.getEffectiveTileLight(treeIdx, treeTx, treeTy).coerceIn(0.08f, 1.0f).pow(0.85f)
+                val treeTint = world.getEffectiveTileTintRgb(treeIdx, treeTx, treeTy)
                 val tTr = ((treeTint ushr 16) and 0xFF) / 255f
                 val tTg = ((treeTint ushr 8) and 0xFF) / 255f
                 val tTb = (treeTint and 0xFF) / 255f
                 fun shadeTreeColor(c: Color): Color = Color(
-                    red = (c.red * treeShade * (0.82f + 0.18f * tTr)).coerceIn(0f, 1f),
-                    green = (c.green * treeShade * (0.82f + 0.18f * tTg)).coerceIn(0f, 1f),
-                    blue = (c.blue * treeShade * (0.82f + 0.18f * tTb)).coerceIn(0f, 1f),
+                    red = (c.red * treeShade * (0.72f + 0.28f * tTr)).coerceIn(0f, 1f),
+                    green = (c.green * treeShade * (0.72f + 0.28f * tTg)).coerceIn(0f, 1f),
+                    blue = (c.blue * treeShade * (0.72f + 0.28f * tTb)).coerceIn(0f, 1f),
                     alpha = c.alpha
                 )
                 val outlineColor = shadeTreeColor(Color(0xFF14181F))
@@ -436,9 +547,9 @@ fun GameplayScreen(
                             val screenX = (tx * TILE_SIZE - camX) * scale
                             val rowBase = idx * PIXELS_PER_BLOCK_SIDE
                             val isMagma = fType == FluidType.MAGMA
-                            val tileLight = world.lightLevels[idx].coerceIn(0.07f, 1.0f)
-                            val fluidShade = if (isMagma) 1.0f else tileLight.pow(0.84f)
-                            val tintRgb = world.tileLightColorRgb[idx]
+                            val tileLight = world.getEffectiveTileLight(idx, tx, ty).coerceIn(0.07f, 1.0f)
+                            val fluidShade = if (isMagma) 1.0f else tileLight.pow(0.85f)
+                            val tintRgb = world.getEffectiveTileTintRgb(idx, tx, ty)
                             val tr = ((tintRgb ushr 16) and 0xFF) / 255f
                             val tg = ((tintRgb ushr 8) and 0xFF) / 255f
                             val tb = (tintRgb and 0xFF) / 255f
@@ -446,9 +557,9 @@ fun GameplayScreen(
                                 c
                             } else {
                                 Color(
-                                    red = (c.red * fluidShade * (0.82f + 0.18f * tr)).coerceIn(0f, 1f),
-                                    green = (c.green * fluidShade * (0.82f + 0.18f * tg)).coerceIn(0f, 1f),
-                                    blue = (c.blue * fluidShade * (0.82f + 0.18f * tb)).coerceIn(0f, 1f),
+                                    red = (c.red * fluidShade * (0.72f + 0.28f * tr)).coerceIn(0f, 1f),
+                                    green = (c.green * fluidShade * (0.72f + 0.28f * tg)).coerceIn(0f, 1f),
+                                    blue = (c.blue * fluidShade * (0.72f + 0.28f * tb)).coerceIn(0f, 1f),
                                     alpha = c.alpha
                                 )
                             }
@@ -548,7 +659,7 @@ fun GameplayScreen(
             }
 
             // 5. Sub-Pixel Volumetric Light Shafts & Occluded Colored Emissive Ray Fans
-            val volumetricPath = Path()
+            val volumetricPath = reusableVolumetricPath
             for (shaft in world.activeVolumetricShafts) {
                 val topX = (shaft.entryWorldX - camX) * scale
                 val topY = (shaft.entryWorldY - camY) * scale
@@ -599,8 +710,6 @@ fun GameplayScreen(
                 }
             }
 
-            val rayCount = 24
-            val angleStep = (2f * PI.toFloat()) / rayCount
             for (emitter in world.activeVolumetricEmitters) {
                 val emScreenX = (emitter.worldX - camX) * scale
                 val emScreenY = (emitter.worldY - camY) * scale
@@ -610,24 +719,20 @@ fun GameplayScreen(
                 ) {
                     continue
                 }
+                val verts = emitter.rayVerticesWorld
+                if (verts.size < 6) continue
 
                 volumetricPath.reset()
-                for (rIdx in 0 until rayCount) {
-                    val theta = rIdx * angleStep
-                    val hitDistWorld = WorldEngine.traceVolumetricRayDistancePx(
-                        world = world,
-                        startWorldX = emitter.worldX,
-                        startWorldY = emitter.worldY,
-                        angleRad = theta,
-                        maxDistPx = emitter.radiusPx
-                    )
-                    val vx = (emitter.worldX + cos(theta) * hitDistWorld - camX) * scale
-                    val vy = (emitter.worldY + sin(theta) * hitDistWorld - camY) * scale
-                    if (rIdx == 0) {
+                var vIdx = 0
+                while (vIdx + 1 < verts.size) {
+                    val vx = (verts[vIdx] - camX) * scale
+                    val vy = (verts[vIdx + 1] - camY) * scale
+                    if (vIdx == 0) {
                         volumetricPath.moveTo(vx, vy)
                     } else {
                         volumetricPath.lineTo(vx, vy)
                     }
+                    vIdx += 2
                 }
                 volumetricPath.close()
 
@@ -671,23 +776,39 @@ fun GameplayScreen(
                     camTopWorldY = camY,
                     scale = scale,
                     viewWorldW = viewWorldW,
-                    viewWorldH = viewWorldH
+                    viewWorldH = viewWorldH,
+                    world = world
                 )
             }
 
-            // 8. Dropped Harvested Pixels (3x3 world px with 1x1 highlight corner)
+            // 8. Dropped Harvested Pixels (3x3 world px with 1x1 highlight corner, shaded by local day/night light)
             for (drop in viewModel.droppedPixels) {
                 val dx = (drop.x - camX) * scale
                 val dy = (drop.y - camY) * scale
+                val dTx = (drop.x / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
+                val dTy = (drop.y / TILE_SIZE).toInt().coerceIn(0, world.height - 1)
+                val dShade = world.getEffectiveTileLight(dTy * world.width + dTx, dTx, dTy).coerceIn(0.18f, 1.0f).pow(0.80f)
                 val pSize = (3f * scale).coerceAtLeast(3.5f)
                 val cornerSize = (1f * scale).coerceAtLeast(1.2f)
+                val mainCol = Color(drop.colorHex)
+                val accCol = Color(drop.accentColorHex)
                 drawRect(
-                    color = Color(drop.colorHex),
+                    color = Color(
+                        red = (mainCol.red * dShade).coerceIn(0f, 1f),
+                        green = (mainCol.green * dShade).coerceIn(0f, 1f),
+                        blue = (mainCol.blue * dShade).coerceIn(0f, 1f),
+                        alpha = mainCol.alpha
+                    ),
                     topLeft = Offset(dx - pSize * 0.5f, dy - pSize * 0.5f),
                     size = Size(pSize, pSize)
                 )
                 drawRect(
-                    color = Color(drop.accentColorHex),
+                    color = Color(
+                        red = (accCol.red * dShade).coerceIn(0f, 1f),
+                        green = (accCol.green * dShade).coerceIn(0f, 1f),
+                        blue = (accCol.blue * dShade).coerceIn(0f, 1f),
+                        alpha = accCol.alpha
+                    ),
                     topLeft = Offset(dx - pSize * 0.5f, dy - pSize * 0.5f),
                     size = Size(cornerSize, cornerSize)
                 )
@@ -697,6 +818,9 @@ fun GameplayScreen(
             for (enemy in viewModel.enemies) {
                 val eFootX = enemy.x + enemy.width * 0.5f
                 val eFootY = enemy.y + enemy.height
+                val eTx = (eFootX / TILE_SIZE).toInt().coerceIn(0, world.width - 1)
+                val eTy = ((enemy.y + enemy.height * 0.5f) / TILE_SIZE).toInt().coerceIn(0, world.height - 1)
+                val eLight = world.getEffectiveTileLight(eTy * world.width + eTx, eTx, eTy)
                 drawEntityContactShadow(
                     world = world,
                     entityCenterX = eFootX,
@@ -710,7 +834,8 @@ fun GameplayScreen(
                     enemy = enemy,
                     camX = camX,
                     camY = camY,
-                    scale = scale
+                    scale = scale,
+                    lightLevel = eLight
                 )
             }
 
@@ -760,7 +885,7 @@ fun GameplayScreen(
                 world = world,
                 entityCenterX = livePlayer.x + livePlayer.width * 0.5f,
                 entityBottomY = livePlayer.y + livePlayer.height,
-                entityWidth = livePlayer.width,
+                entityWidth = livePlayer.width * 1.28f,
                 camX = camX,
                 camY = camY,
                 scale = scale
@@ -768,13 +893,20 @@ fun GameplayScreen(
 
             val footCenterX = (livePlayer.x + livePlayer.width * 0.5f - camX) * scale
             val footBottomY = (livePlayer.y + livePlayer.height - camY) * scale
-            val charDrawW = 24f * scale
-            val charDrawH = 48f * scale
+            // 2.5-tile heroic proportions (40 world pixels tall, exact 32:48 aspect ratio = 26.67 x 40.0 world px)
+            val charDrawH = 40f * scale
+            val charDrawW = (40f * (BeastfolkSpriteEngine.CELL_W.toFloat() / BeastfolkSpriteEngine.CELL_H.toFloat())) * scale
+
+            val swingPhase = (1f - livePlayer.swingProgress.coerceIn(0f, 1f))
+            val easedSwingPhase = 1f - (1f - swingPhase) * (1f - swingPhase) * (1f - swingPhase)
+            val isSwinging = livePlayer.swingProgress > 0.04f
+            val lungeImpulse = if (isSwinging) sin(swingPhase * PI.toFloat()) else 0f
 
             val animState = when {
                 livePlayer.hitAnimTimerMs > 0L -> CharacterAnimationState.HIT_DEFEAT
-                livePlayer.swingProgress > 0.08f -> CharacterAnimationState.SLASH
+                isSwinging -> CharacterAnimationState.SLASH
                 !livePlayer.onGround -> CharacterAnimationState.JUMP
+                livePlayer.landSquashTimerMs > 55L && abs(livePlayer.vx) < 0.8f -> CharacterAnimationState.JUMP
                 livePlayer.isCrouching -> CharacterAnimationState.CROUCH
                 abs(livePlayer.vx) > 2.62f -> CharacterAnimationState.DASH
                 abs(livePlayer.vx) > 0.22f -> CharacterAnimationState.WALK
@@ -782,7 +914,7 @@ fun GameplayScreen(
             }
             val animFrame = when (animState) {
                 CharacterAnimationState.SLASH -> {
-                    ((1f - livePlayer.swingProgress.coerceIn(0f, 1f)) * animState.frames)
+                    (easedSwingPhase * animState.frames)
                         .toInt()
                         .coerceIn(0, animState.frames - 1)
                 }
@@ -791,70 +923,102 @@ fun GameplayScreen(
                     (progress * animState.frames).toInt().coerceIn(0, animState.frames - 1)
                 }
                 CharacterAnimationState.JUMP -> {
-                    when {
-                        livePlayer.vy < -2.2f -> 0
-                        livePlayer.vy < 0f -> 1
-                        livePlayer.vy < 2.5f -> 2
-                        else -> 3
-                    }.coerceIn(0, animState.frames - 1)
+                    if (livePlayer.onGround && livePlayer.landSquashTimerMs > 0L) {
+                        7
+                    } else {
+                        when {
+                            livePlayer.vy < -5.4f -> 0
+                            livePlayer.vy < -3.0f -> 1
+                            livePlayer.vy < -1.1f -> 2
+                            livePlayer.vy < 0.2f -> 3
+                            livePlayer.vy < 1.4f -> 4
+                            livePlayer.vy < 3.6f -> 5
+                            else -> 6
+                        }.coerceIn(0, animState.frames - 1)
+                    }
                 }
                 CharacterAnimationState.CROUCH -> (animState.frames - 1).coerceAtLeast(0)
                 else -> ((nowMs / (1000L / animState.fps)) % animState.frames).toInt()
             }
 
+            // Dynamic jump/landing squash-and-stretch + attack lunge/torso lean
+            var charScaleX = 1f
+            var charScaleY = 1f
+            var torsoLeanDeg = 0f
+
+            if (!livePlayer.onGround) {
+                when {
+                    livePlayer.vy < -1.2f -> {
+                        val riseRatio = (-livePlayer.vy / 7.65f).coerceIn(0f, 1f)
+                        charScaleX = 1f - 0.10f * riseRatio
+                        charScaleY = 1f + 0.11f * riseRatio
+                    }
+                    abs(livePlayer.vy) <= 1.2f -> {
+                        val apexRatio = 1f - (abs(livePlayer.vy) / 1.2f).coerceIn(0f, 1f)
+                        charScaleX = 1f + 0.04f * apexRatio
+                        charScaleY = 1f - 0.03f * apexRatio
+                    }
+                    else -> {
+                        val fallRatio = ((livePlayer.vy - 1.2f) / 8.5f).coerceIn(0f, 1f)
+                        charScaleX = 1f - 0.08f * fallRatio
+                        charScaleY = 1f + 0.09f * fallRatio
+                    }
+                }
+                torsoLeanDeg = (livePlayer.vx * 1.35f).coerceIn(-6.5f, 6.5f)
+            } else if (livePlayer.landSquashTimerMs > 0L) {
+                val landRatio = (livePlayer.landSquashTimerMs.toFloat() / 145f).coerceIn(0f, 1f)
+                val landWave = sin(landRatio * PI.toFloat())
+                charScaleX = 1f + 0.14f * landWave
+                charScaleY = 1f - 0.12f * landWave
+            }
+
+            if (isSwinging) {
+                charScaleX *= (1f + 0.05f * lungeImpulse)
+                charScaleY *= (1f - 0.03f * lungeImpulse)
+                torsoLeanDeg += livePlayer.facing * (7.5f * lungeImpulse)
+            }
+
+            val lungeShiftX = if (isSwinging) cos(livePlayer.aimAngle) * (1.8f * scale * lungeImpulse) else 0f
+            val renderFootX = footCenterX + lungeShiftX
+
             if (characterSheet != null) {
-                drawCharacterFrame(
-                    sheet = characterSheet,
-                    animState = animState,
-                    frameIndex = animFrame,
-                    footCenterX = footCenterX,
-                    footBottomY = footBottomY,
-                    drawWidthPx = charDrawW,
-                    drawHeightPx = charDrawH,
-                    facing = livePlayer.facing
-                )
+                with(BeastfolkSpriteEngine) {
+                    drawBeastfolkWithEquipment(
+                        sheet = characterSheet,
+                        customization = uiState.characterCustomization,
+                        equippedArmor = uiState.player.equippedArmor,
+                        animState = animState,
+                        frameIndex = animFrame,
+                        footCenterX = renderFootX,
+                        footBottomY = footBottomY,
+                        drawWidthPx = charDrawW,
+                        drawHeightPx = charDrawH,
+                        facing = livePlayer.facing,
+                        activeItem = activeItem,
+                        activeFluidPayload = activeSlot?.fluidPayload,
+                        stowedBackItem = stowedBackItem,
+                        isSwinging = isSwinging,
+                        aimAngleRad = livePlayer.aimAngle,
+                        easedSwingPhase = easedSwingPhase,
+                        lungeImpulse = lungeImpulse,
+                        arcDegrees = swingStats.arcDegrees,
+                        scaleX = charScaleX,
+                        scaleY = charScaleY,
+                        torsoLeanDeg = torsoLeanDeg
+                    )
+                }
             } else {
                 drawRect(
                     color = Color(0xFFD97706),
-                    topLeft = Offset(footCenterX - livePlayer.width * 0.5f * scale, footBottomY - livePlayer.height * scale),
+                    topLeft = Offset(renderFootX - livePlayer.width * 0.5f * scale, footBottomY - livePlayer.height * scale),
                     size = Size(livePlayer.width * scale, livePlayer.height * scale)
                 )
-            }
-
-            if (heldSprite != null && (livePlayer.swingProgress > 0.01f || activeItem != null)) {
-                val handX = footCenterX + livePlayer.facing * (4.5f * scale)
-                val handY = footBottomY - (13f * scale)
-                val swingOffsetDeg = if (livePlayer.swingProgress > 0.05f) {
-                    (0.5f - livePlayer.swingProgress) * 95f * livePlayer.facing
-                } else {
-                    livePlayer.facing * 15f
-                }
-                val baseDeg = if (livePlayer.swingProgress > 0.05f) {
-                    livePlayer.aimAngle * (180f / PI.toFloat()) + 45f
-                } else {
-                    if (livePlayer.facing >= 0) 25f else -115f
-                }
-                val toolSizePx = (15f * scale).roundToInt()
-
-                rotate(degrees = baseDeg + swingOffsetDeg, pivot = Offset(handX, handY)) {
-                    drawImage(
-                        image = heldSprite,
-                        srcOffset = IntOffset.Zero,
-                        srcSize = IntSize(heldSprite.width, heldSprite.height),
-                        dstOffset = IntOffset(
-                            (handX - toolSizePx * 0.25f).roundToInt(),
-                            (handY - toolSizePx * 0.75f).roundToInt()
-                        ),
-                        dstSize = IntSize(toolSizePx, toolSizePx),
-                        filterQuality = FilterQuality.None
-                    )
-                }
             }
 
             // 13. Cast Fishing Line, Pixel-Art Bobber & Bite Splash Rings
             val bobber = viewModel.activeBobber
             if (bobber != null) {
-                val rodTipX = footCenterX + livePlayer.facing * (11.5f * scale)
+                val rodTipX = footCenterX + livePlayer.facing * (13.2f * scale)
                 val rodTipY = footBottomY - (18.5f * scale)
                 val bobberScreenX = (bobber.x - camX) * scale
                 val bobberScreenY = (bobber.y - camY) * scale
@@ -907,20 +1071,6 @@ fun GameplayScreen(
                 )
             }
 
-            // 14. Smooth GPU-Interpolated Bilinear Viewport Lightmap Pass
-            val sunBrightness = WorldEngine.computeSunBrightness(viewModel.liveWorldTime)
-            drawViewportLightmapPass(
-                world = world,
-                camLeftWorldX = camX,
-                camTopWorldY = camY,
-                scale = scale,
-                startTx = minTx,
-                endTx = maxTx,
-                startTy = minTy,
-                endTy = maxTy,
-                sunBrightness = sunBrightness
-            )
-
             // 15. Biome-Gated Shelter-Aware Weather Ambient Pass (Rain, Sandstorm, Blizzard, Ashfall, Spores)
             with(WeatherAmbientEngine) {
                 renderBiomeWeatherAmbientPass(
@@ -937,24 +1087,19 @@ fun GameplayScreen(
                 )
             }
 
-            // 16. Floating Combat, Healing, Bucket & Harvest Numbers (on top of lightmap & haze)
+            // 16. Floating Combat, Healing, Bucket & Harvest Numbers (on top of lightmap & haze, zero per-frame Paint allocation)
             if (viewModel.floatingTexts.isNotEmpty()) {
-                val textPaint = android.graphics.Paint().apply {
-                    isAntiAlias = true
-                    textAlign = android.graphics.Paint.Align.CENTER
-                    textSize = (11f * (scale / 3.5f).coerceIn(0.85f, 1.35f)) * density.density
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                }
+                floatingTextPaint.textSize = (11f * (scale / 3.5f).coerceIn(0.85f, 1.35f)) * density.density
                 for (ft in viewModel.floatingTexts) {
                     val fx = (ft.x - camX) * scale
                     val fy = (ft.y - camY) * scale
                     val alphaInt = ((ft.ttlMs.toFloat() / ft.maxTtlMs.toFloat()).coerceIn(0f, 1f) * 255).toInt()
                     val rgb = (ft.colorHex.toInt() and 0x00FFFFFF)
-                    textPaint.color = (alphaInt shl 24) or 0x14181F
-                    drawContext.canvas.nativeCanvas.drawText(ft.text, fx + 2f, fy + 2f, textPaint)
-                    drawContext.canvas.nativeCanvas.drawText(ft.text, fx - 1.5f, fy, textPaint)
-                    textPaint.color = (alphaInt shl 24) or rgb
-                    drawContext.canvas.nativeCanvas.drawText(ft.text, fx, fy, textPaint)
+                    floatingTextPaint.color = (alphaInt shl 24) or 0x14181F
+                    drawContext.canvas.nativeCanvas.drawText(ft.text, fx + 2f, fy + 2f, floatingTextPaint)
+                    drawContext.canvas.nativeCanvas.drawText(ft.text, fx - 1.5f, fy, floatingTextPaint)
+                    floatingTextPaint.color = (alphaInt shl 24) or rgb
+                    drawContext.canvas.nativeCanvas.drawText(ft.text, fx, fy, floatingTextPaint)
                 }
             }
         }

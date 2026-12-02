@@ -225,6 +225,25 @@ object ParallaxBackgroundEngine {
         windAccumSec = 0f
     }
 
+    /**
+     * Preloads and caches overworld day/night skies, mountain/hill layers, and subterranean cavern layers
+     * on a background thread so entering gameplay never stalls the UI RenderThread.
+     */
+    fun prewarmAssets(context: Context, activeBiome: BiomeId = BiomeId.GRASSLANDS) {
+        val primaryKey = mapBiomeId(activeBiome) ?: ParallaxBiomeKey.GRASSLANDS
+        val orderedBiomes = listOf(primaryKey) + ParallaxBiomeKey.entries.filter { it != primaryKey }
+        for (biomeKey in orderedBiomes) {
+            val spec = SPECS[biomeKey] ?: continue
+            getOrBuildSky(context, spec.day)
+            getOrBuildSky(context, spec.twilight)
+            getOrBuildLayer(context, spec.day.farPath)
+            getOrBuildLayer(context, spec.twilight.farPath)
+            getOrBuildLayer(context, spec.day.midPath)
+            getOrBuildLayer(context, spec.twilight.midPath)
+        }
+        getOrBuildCavernTheme(CavernThemeKey.STONE_CAVERN)
+    }
+
     private fun mapBiomeId(biome: BiomeId): ParallaxBiomeKey? = when (biome) {
         BiomeId.GRASSLANDS -> ParallaxBiomeKey.GRASSLANDS
         BiomeId.VERDANT_FRONTIER -> ParallaxBiomeKey.FOREST
@@ -270,22 +289,31 @@ object ParallaxBackgroundEngine {
 
     private fun getOrBuildSky(context: Context, spec: BiomeTimeSpec): ProcessedSkyBundle? {
         if (skyCache.containsKey(spec.skyPath)) return skyCache[spec.skyPath]
-        val srcBmp = if (spec.skyPath.startsWith("procedural:")) {
+        val isNight = !spec.skyPath.contains("_day_")
+        val isProcedural = spec.skyPath.startsWith("procedural:")
+        val srcBmp = if (isProcedural) {
             generateGrasslandsBitmap(spec.skyPath)
         } else {
             AssetSpriteManager.loadBitmap(context, spec.skyPath)
         }
-        val processed = srcBmp?.let { processSkyBitmap(it, spec) }
+        val processed = srcBmp?.let { processSkyBitmap(it, spec, isNight = isNight, isProcedural = isProcedural) }
         skyCache[spec.skyPath] = processed
         return processed
     }
 
     private fun getOrBuildLayer(context: Context, path: String): ProcessedLayerBundle? {
         if (layerCache.containsKey(path)) return layerCache[path]
-        val srcBmp = if (path.startsWith("procedural:")) {
+        val isNight = !path.contains("_day_")
+        val isProcedural = path.startsWith("procedural:")
+        val rawBmp = if (isProcedural) {
             generateGrasslandsBitmap(path)
         } else {
             AssetSpriteManager.loadBitmap(context, path)
+        }
+        val srcBmp = if (rawBmp != null && isNight && !isProcedural) {
+            applyNocturnalNightGradeToTerrainBitmap(rawBmp)
+        } else {
+            rawBmp
         }
         val processed = srcBmp?.let {
             val baseCol = sampleBottomColor(it)
@@ -298,6 +326,35 @@ object ParallaxBackgroundEngine {
         }
         layerCache[path] = processed
         return processed
+    }
+
+    /**
+     * Transforms asset-based twilight mountain and hill layers (Forest, Desert, Snow) into distinct
+     * nocturnal moonlit Night parallax layers while preserving crisp #14181F pixel-art outlines.
+     */
+    private fun applyNocturnalNightGradeToTerrainBitmap(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (i in pixels.indices) {
+            val argb = pixels[i]
+            val a = (argb ushr 24) and 0xFF
+            if (a < 16) continue
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            // Preserve crisp #14181F dark pixel-art outlines
+            if (r <= 26 && g <= 30 && b <= 38) continue
+            val lum = (r * 0.28f + g * 0.52f + b * 0.20f)
+            val nr = (r * 0.26f + lum * 0.08f + 6f).roundToInt().coerceIn(8, 155)
+            val ng = (g * 0.34f + lum * 0.12f + 10f).roundToInt().coerceIn(12, 175)
+            val nb = (b * 0.50f + lum * 0.22f + 22f).roundToInt().coerceIn(22, 215)
+            pixels[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        return out
     }
 
     private fun getOrBuildCavernTheme(theme: CavernThemeKey): CavernParallaxBundle {
@@ -524,11 +581,11 @@ object ParallaxBackgroundEngine {
                 )
             } else {
                 listOf(
-                    76 to 0xFF111A36.toInt(),
-                    152 to 0xFF1C2B54.toInt(),
-                    226 to 0xFF2C4073.toInt(),
-                    294 to 0xFF415991.toInt(),
-                    360 to 0xFF5F73A6.toInt()
+                    76 to 0xFF070C1E.toInt(),
+                    152 to 0xFF0D1734.toInt(),
+                    226 to 0xFF15244D.toInt(),
+                    294 to 0xFF1E3264.toInt(),
+                    360 to 0xFF29417A.toInt()
                 )
             }
             var yStart = 0
@@ -538,11 +595,16 @@ object ParallaxBackgroundEngine {
             }
 
             if (!isDay) {
-                for (i in 0 until 64) {
+                for (i in 0 until 96) {
                     val sx = ((i * 197 + 43) % 318) * 2
-                    val sy = ((i * 89 + 17) % 105) * 2
+                    val sy = ((i * 89 + 17) % 116) * 2
                     if (hypot((sx - 210).toFloat(), (sy - 70).toFloat()) < 42f) continue
-                    rect(sx, sy, 2, 2, if (i % 3 == 0) 0xFFF0F6FF.toInt() else 0xFF93B4E8.toInt())
+                    val starCol = when {
+                        i % 5 == 0 -> 0xFFFFFFFF.toInt()
+                        i % 2 == 0 -> 0xFFDBEAFE.toInt()
+                        else -> 0xFF7DD3FC.toInt()
+                    }
+                    rect(sx, sy, 2, 2, starCol)
                 }
             }
 
@@ -572,9 +634,9 @@ object ParallaxBackgroundEngine {
                 drawCloud(518, 148, 64, 26, 0xFFFFFFFF.toInt(), 0xFFECF6FF.toInt(), 0xFFCEE6FA.toInt())
                 drawCloud(214, 186, 44, 18, 0xFFF5FBFF.toInt(), 0xFFE2F1FD.toInt(), 0xFFC6E2F9.toInt())
             } else {
-                drawCloud(92, 138, 54, 20, 0xFF4D659E.toInt(), 0xFF3D5285.toInt(), 0xFF2C3D69.toInt())
-                drawCloud(356, 112, 46, 18, 0xFF465C91.toInt(), 0xFF384B7A.toInt(), 0xFF283861.toInt())
-                drawCloud(526, 152, 60, 22, 0xFF546CA6.toInt(), 0xFF42588C.toInt(), 0xFF314370.toInt())
+                drawCloud(92, 138, 54, 20, 0xFF2B3E6E.toInt(), 0xFF1F2E56.toInt(), 0xFF141F3D.toInt())
+                drawCloud(356, 112, 46, 18, 0xFF273966.toInt(), 0xFF1C2A4F.toInt(), 0xFF121C38.toInt())
+                drawCloud(526, 152, 60, 22, 0xFF304475.toInt(), 0xFF22335C.toInt(), 0xFF162242.toInt())
             }
 
             val celCx = 210
@@ -623,12 +685,12 @@ object ParallaxBackgroundEngine {
         val k1 = (PI * 2.0 / w).toFloat()
         if (key.endsWith("_far")) {
             val outline = 0xFF14181F.toInt()
-            val ridgeHi = (if (isDay) 0xFF6FB59B else 0xFF3C5B78).toInt()
-            val ridgeUp = (if (isDay) 0xFF51967D else 0xFF2C4661).toInt()
-            val ridgeLo = (if (isDay) 0xFF3D7A66 else 0xFF1F344B).toInt()
-            val hillHi = (if (isDay) 0xFF478C72 else 0xFF284058).toInt()
-            val hillBody = (if (isDay) 0xFF346E5A else 0xFF1B2E43).toInt()
-            val hillDeep = (if (isDay) 0xFF27594A else 0xFF142336).toInt()
+            val ridgeHi = (if (isDay) 0xFF6FB59B else 0xFF2E4966).toInt()
+            val ridgeUp = (if (isDay) 0xFF51967D else 0xFF20354D).toInt()
+            val ridgeLo = (if (isDay) 0xFF3D7A66 else 0xFF152438).toInt()
+            val hillHi = (if (isDay) 0xFF478C72 else 0xFF223952).toInt()
+            val hillBody = (if (isDay) 0xFF346E5A else 0xFF16263A).toInt()
+            val hillDeep = (if (isDay) 0xFF27594A else 0xFF0E1A2A).toInt()
 
             var px = 0
             while (px < w) {
@@ -650,15 +712,15 @@ object ParallaxBackgroundEngine {
 
         // Layer 03: Rolling wildflower meadow hills
         val outline = 0xFF14181F.toInt()
-        val turfRim = (if (isDay) 0xFF4ADE80 else 0xFF3C8566).toInt()
-        val meadowTop = (if (isDay) 0xFF22C55E else 0xFF2A634E).toInt()
-        val meadowMid = (if (isDay) 0xFF16A34A else 0xFF1E4A3D).toInt()
-        val meadowLow = (if (isDay) 0xFF15803D else 0xFF15362F).toInt()
-        val meadowBase = (if (isDay) 0xFF14532D else 0xFF0E2421).toInt()
+        val turfRim = (if (isDay) 0xFF4ADE80 else 0xFF255947).toInt()
+        val meadowTop = (if (isDay) 0xFF22C55E else 0xFF1A4236).toInt()
+        val meadowMid = (if (isDay) 0xFF16A34A else 0xFF123029).toInt()
+        val meadowLow = (if (isDay) 0xFF15803D else 0xFF0C221E).toInt()
+        val meadowBase = (if (isDay) 0xFF14532D else 0xFF071614).toInt()
         val flowerColors = if (isDay) {
             intArrayOf(0xFFF43F5E.toInt(), 0xFFFACC15.toInt(), 0xFF60A5FA.toInt(), 0xFFC084FC.toInt(), 0xFFFFFBEB.toInt())
         } else {
-            intArrayOf(0xFF9F1239.toInt(), 0xFFCA8A04.toInt(), 0xFF3B82F6.toInt(), 0xFF7E22CE.toInt(), 0xFFCBD5E1.toInt())
+            intArrayOf(0xFF881337.toInt(), 0xFFA16207.toInt(), 0xFF2563EB.toInt(), 0xFF6B21A8.toInt(), 0xFF94A3B8.toInt())
         }
 
         var px = 0
@@ -693,7 +755,12 @@ object ParallaxBackgroundEngine {
         return bmp
     }
 
-    private fun processSkyBitmap(srcBmp: Bitmap, spec: BiomeTimeSpec): ProcessedSkyBundle {
+    private fun processSkyBitmap(
+        srcBmp: Bitmap,
+        spec: BiomeTimeSpec,
+        isNight: Boolean = false,
+        isProcedural: Boolean = false
+    ): ProcessedSkyBundle {
         val w = srcBmp.width
         val h = srcBmp.height
         val pixels = IntArray(w * h)
@@ -702,9 +769,11 @@ object ParallaxBackgroundEngine {
         val mask = spec.celestialMask
         val auroraSet = mask.preserveAuroraColors
         val bandRgb = IntArray(h)
+        val rowKeys = IntArray(32)
+        val rowCounts = IntArray(32)
 
         for (y in 0 until h) {
-            val counts = HashMap<Int, Int>(16)
+            var uniqueCount = 0
             var bestKey = 0
             var bestCount = -1
             val rowOff = y * w
@@ -713,15 +782,32 @@ object ParallaxBackgroundEngine {
                 if (abs(x - mask.cx) > mask.radius + 4 || abs(y - mask.cy) > mask.radius + 4) {
                     val rgb = pixels[rowOff + x] and 0xFFFFFF
                     if (auroraSet == null || !auroraSet.contains(rgb)) {
-                        val next = (counts[rgb] ?: 0) + 1
-                        counts[rgb] = next
+                        var matchIdx = -1
+                        for (k in 0 until uniqueCount) {
+                            if (rowKeys[k] == rgb) {
+                                matchIdx = k
+                                break
+                            }
+                        }
+                        val next = if (matchIdx >= 0) {
+                            val c = rowCounts[matchIdx] + 1
+                            rowCounts[matchIdx] = c
+                            c
+                        } else if (uniqueCount < rowKeys.size) {
+                            rowKeys[uniqueCount] = rgb
+                            rowCounts[uniqueCount] = 1
+                            uniqueCount++
+                            1
+                        } else {
+                            1
+                        }
                         if (next > bestCount) {
                             bestCount = next
                             bestKey = rgb
                         }
                     }
                 }
-                x += 3
+                x += 4
             }
             bandRgb[y] = bestKey
         }
@@ -808,6 +894,50 @@ object ParallaxBackgroundEngine {
             val aBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             aBmp.setPixels(aPixels, 0, w, 0, 0, w, h)
             auroraVeilImg = aBmp.asImageBitmap()
+        }
+
+        // Convert asset-based twilight sky layers into deep nocturnal starry night skies
+        if (isNight && !isProcedural) {
+            fun gradeNightSkyRgb(rgb: Int): Int {
+                val r = (rgb ushr 16) and 0xFF
+                val g = (rgb ushr 8) and 0xFF
+                val b = rgb and 0xFF
+                // Preserve bright star pinpoints
+                if (r > 210 && g > 210 && b > 218) return rgb
+                val lum = (r * 0.25f + g * 0.45f + b * 0.30f)
+                val nr = (r * 0.22f + lum * 0.06f + 6f).roundToInt().coerceIn(6, 130)
+                val ng = (g * 0.28f + lum * 0.10f + 12f).roundToInt().coerceIn(10, 150)
+                val nb = (b * 0.48f + lum * 0.18f + 26f).roundToInt().coerceIn(24, 195)
+                return (nr shl 16) or (ng shl 8) or nb
+            }
+            for (y in 0 until h) {
+                bandRgb[y] = gradeNightSkyRgb(bandRgb[y])
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    val rgb = pixels[rowOff + x] and 0xFFFFFF
+                    pixels[rowOff + x] = (0xFF shl 24) or gradeNightSkyRgb(rgb)
+                }
+            }
+            // Add crisp 2x2 pixel-art starfield across the upper nocturnal sky bands
+            for (i in 0 until 78) {
+                val sx = ((i * 193 + 37) % (w / 2 - 2)) * 2
+                val sy = ((i * 83 + 11) % 98) * 2
+                val starCol = when {
+                    i % 4 == 0 -> (0xFF shl 24) or 0xFFF8FAFC.toInt()
+                    i % 2 == 0 -> (0xFF shl 24) or 0xFFBFDBFE.toInt()
+                    else -> (0xFF shl 24) or 0xFF7DD3FC.toInt()
+                }
+                for (dy in 0..1) {
+                    val py = sy + dy
+                    if (py >= h) continue
+                    for (dx in 0..1) {
+                        val px = sx + dx
+                        if (px < w) {
+                            pixels[py * w + px] = starCol
+                        }
+                    }
+                }
+            }
         }
 
         val cleanBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -908,12 +1038,13 @@ object ParallaxBackgroundEngine {
         val camScreenDx = (cameraCenterX - worldCenterX) * effectiveScale
         val camScreenDy = (cameraCenterY - horizonWorldY) * effectiveScale
 
-        // Depth below horizon (and local terrain surface) drives smooth Overworld <-> Subterranean Cavern cross-fade
+        // Depth below local terrain surface drives smooth Overworld <-> Subterranean Cavern cross-fade
+        // (Never fade in the dark cavern backdrop while the player is at or above the local surface, even in low valleys)
         val depthBelowHorizonTiles = (cameraCenterY - horizonWorldY) / TILE_SIZE
         val depthBelowLocalTiles = (cameraCenterY - localSurfaceTileY * TILE_SIZE) / TILE_SIZE
-        val effectiveUndergroundTiles = max(0f, min(depthBelowHorizonTiles, depthBelowLocalTiles + 3.5f))
+        val effectiveUndergroundTiles = max(0f, depthBelowLocalTiles)
 
-        val cavernMix = smoothstep(3.0f, 16.5f, effectiveUndergroundTiles)
+        val cavernMix = smoothstep(3.5f, 16.5f, effectiveUndergroundTiles)
         val overworldMix = 1f - cavernMix
 
         // Update Cavern Theme weights smoothly
@@ -936,22 +1067,33 @@ object ParallaxBackgroundEngine {
         // A. OVERWORLD MULTI-LAYER 2D PARALLAX STACK
         // =========================================================================
         if (overworldMix > 0.003f) {
-            val solarSin = sin(worldTime * PI.toFloat() * 2f)
-            val twilightMix = 1f - smoothstep(-0.24f, 0.30f, solarSin)
+            val normTime = ((worldTime % 1f) + 1f) % 1f
+            // Unified clock convention: 0.00 = 06:00 Dawn, 0.25 = 12:00 Noon, 0.50 = 18:00 Dusk, 0.75 = 00:00 Midnight
+            val solarSin = sin(normTime * PI.toFloat() * 2f)
+            val twilightMix = 1f - smoothstep(-0.22f, 0.22f, solarSin)
             val dayMix = 1f - twilightMix
+            // Golden hour warmth peaks during the sunrise (0.94..0.08) and sunset (0.42..0.56) buffer windows
+            val dawnWarmth = 1f - smoothstep(0.0f, 0.09f, min(abs(normTime - 0.01f), abs(normTime - 1.01f)))
+            val duskWarmth = 1f - smoothstep(0.0f, 0.09f, abs(normTime - 0.49f))
+            val goldenHourWarmth = max(dawnWarmth, duskWarmth).coerceIn(0f, 1f)
 
-            // Generously upscale 640x360 layers (1.42x+ viewport height, modulated by zoom)
-            val zoomScaleMod = (effectiveScale / 3.63f).coerceIn(0.84f, 1.36f)
-            val layerScale = max(1.42f, ((ch * 1.44f) / 360f) * zoomScaleMod)
+            // Scale 640x360 layers to at least 1.56x viewport height so full pixel-art mountain & hill artwork
+            // always reaches the bottom of the screen with generous vertical parallax headroom
+            val zoomScaleMod = (effectiveScale / 3.63f).coerceIn(0.92f, 1.38f)
+            val layerScale = max(1.52f, ((ch * 1.58f) / 360f) * zoomScaleMod)
             val tileW = (640f * layerScale).roundToInt().coerceAtLeast(1)
-            val tileH = (360f * layerScale).roundToInt().coerceAtLeast(1)
+            val tileH = (360f * layerScale).roundToInt().coerceAtLeast(ch.roundToInt() + 64)
 
-            // Fixed horizon screen anchor: layers scroll up and down relative to this anchor as camScreenDy changes
-            val horizonScreenY = ch * 0.58f
-            val skyY = (horizonScreenY - tileH * 0.72f - camScreenDy * 0.14f).roundToInt()
-            val celestialOffsetY = -camScreenDy * 0.18f
-            val farY = (horizonScreenY - tileH * 0.75f - camScreenDy * 0.30f).roundToInt()
-            val midY = (horizonScreenY - tileH * 0.78f - camScreenDy * 0.52f).roundToInt()
+            // Minimum Y offset that still keeps the bottom edge of the 640x360 bitmap flush with or below screen bottom (ch)
+            val minFullCoverY = (ch.roundToInt() - tileH + 2).coerceAtMost(0)
+            // Soft-clamped vertical camera displacement so ascending to any height above surface never pulls layers off the bottom
+            val softCamDy = tanh(camScreenDy / (ch * 0.90f).coerceAtLeast(1f)) * (ch * 0.42f)
+
+            val horizonScreenY = ch * 0.64f
+            val skyY = (horizonScreenY - tileH * 0.66f - softCamDy * 0.16f).roundToInt().coerceIn(minFullCoverY, 0)
+            val celestialOffsetY = -softCamDy * 0.18f
+            val farY = (horizonScreenY - tileH * 0.68f - softCamDy * 0.28f).roundToInt().coerceIn(minFullCoverY, 0)
+            val midY = (horizonScreenY - tileH * 0.70f - softCamDy * 0.44f).roundToInt().coerceIn(minFullCoverY, 0)
 
             val activeBiomes = ParallaxBiomeKey.entries
                 .filter { (biomeWeights[it] ?: 0f) > 0.005f }
@@ -1025,7 +1167,8 @@ object ParallaxBackgroundEngine {
 
                 val rawShift = camScreenDx * speedX
                 val modShift = ((rawShift % tileW) + tileW) % tileW
-                var x = -floor(modShift).toInt()
+                val startX = -floor(modShift).toInt()
+                var x = startX
                 while (x < cw) {
                     drawImage(
                         image = layer.image,
@@ -1039,33 +1182,25 @@ object ParallaxBackgroundEngine {
                     x += tileW
                 }
 
-                // Seamless 3-band stepped pixel-art ground extension below the layer bottom to prevent any bottom black bar
-                val bottomEdgeY = (drawY + tileH - 2).toFloat()
-                if (bottomEdgeY < ch) {
-                    val remainingH = ch - bottomEdgeY + 2f
-                    val band1H = (26f * layerScale).coerceAtMost(remainingH)
-                    drawRect(
-                        color = layer.bottomFillColor.copy(alpha = a),
-                        topLeft = Offset(0f, bottomEdgeY),
-                        size = Size(cw, band1H + 1f)
-                    )
-                    val band2Start = bottomEdgeY + band1H
-                    if (band2Start < ch) {
-                        val band2H = (44f * layerScale).coerceAtMost(ch - band2Start)
-                        drawRect(
-                            color = layer.midEarthColor.copy(alpha = a),
-                            topLeft = Offset(0f, band2Start),
-                            size = Size(cw, band2H + 1f)
+                // If drawY + tileH ever sits above ch, seamlessly tile the lower pixel-art hillside strip to the bottom of the screen
+                val srcStripH = 48.coerceAtMost(layer.image.height)
+                val dstStripH = (srcStripH * layerScale).roundToInt().coerceAtLeast(16)
+                var fillY = drawY + tileH - 2
+                while (fillY < ch.roundToInt()) {
+                    var fx = startX
+                    while (fx < cw) {
+                        drawImage(
+                            image = layer.image,
+                            srcOffset = IntOffset(0, layer.image.height - srcStripH),
+                            srcSize = IntSize(layer.image.width, srcStripH),
+                            dstOffset = IntOffset(fx, fillY),
+                            dstSize = IntSize(tileW, dstStripH),
+                            alpha = a,
+                            filterQuality = FilterQuality.None
                         )
-                        val band3Start = band2Start + band2H
-                        if (band3Start < ch) {
-                            drawRect(
-                                color = layer.deepEarthColor.copy(alpha = a),
-                                topLeft = Offset(0f, band3Start),
-                                size = Size(cw, ch - band3Start + 2f)
-                            )
-                        }
+                        fx += tileW
                     }
+                    fillY += dstStripH - 2
                 }
             }
 
@@ -1162,65 +1297,96 @@ object ParallaxBackgroundEngine {
             }
 
             val cloudDriftPx = windAccumSec * 3.5f * layerScale
+            val sunBrightness = WorldEngine.computeSunBrightness(worldTime)
+            val deepNightVeilAlpha = (((0.36f - sunBrightness) / 0.26f).coerceIn(0f, 1f) * 0.36f * overworldMix).coerceIn(0f, 0.42f)
 
-            // PASS 1: Layer 01 Sky & Clouds (speedX = 0.10f, speedY = 0.14f)
+            // PASS 1: Layer 01 Sky & Clouds (speedX = 0.10f, speedY = 0.14f) with zero-ghosting dawn/dusk crossfade
             for (biome in activeBiomes) {
                 val bw = (biomeWeights[biome] ?: 0f) * overworldMix
                 val spec = SPECS[biome] ?: continue
-                if (dayMix > 0.004f) {
-                    getOrBuildSky(context, spec.day)?.let { daySky ->
-                        drawOverworldSkyLayer(daySky, 0.10f, cloudDriftPx, skyY, bw * dayMix)
+                when {
+                    dayMix >= 0.996f -> {
+                        getOrBuildSky(context, spec.day)?.let { daySky ->
+                            drawOverworldSkyLayer(daySky, 0.10f, cloudDriftPx, skyY, bw)
+                        }
                     }
-                }
-                if (twilightMix > 0.004f) {
-                    getOrBuildSky(context, spec.twilight)?.let { nightSky ->
-                        drawOverworldSkyLayer(nightSky, 0.10f, cloudDriftPx, skyY, bw * twilightMix)
+                    twilightMix >= 0.996f -> {
+                        getOrBuildSky(context, spec.twilight)?.let { nightSky ->
+                            drawOverworldSkyLayer(nightSky, 0.10f, cloudDriftPx, skyY, bw)
+                        }
+                    }
+                    else -> {
+                        // Render opaque daytime sky foundation at full biome weight and crossfade night sky cleanly on top
+                        getOrBuildSky(context, spec.day)?.let { daySky ->
+                            drawOverworldSkyLayer(daySky, 0.10f, cloudDriftPx, skyY, bw)
+                        }
+                        getOrBuildSky(context, spec.twilight)?.let { nightSky ->
+                            drawOverworldSkyLayer(nightSky, 0.10f, cloudDriftPx, skyY, bw * twilightMix)
+                        }
                     }
                 }
             }
 
-            // PASS 2: Dynamic Orbital Sun & Crescent Moon (behind Layer 02 peaks, with subtle X/Y parallax)
+            // Golden Hour Horizon Glow Band during Sunrise & Sunset Twilight Buffers
+            if (goldenHourWarmth > 0.01f) {
+                val glowAlpha = clamp01(goldenHourWarmth * overworldMix * 0.36f)
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.Transparent,
+                            0.42f to Color(0xFFFB923C).copy(alpha = glowAlpha * 0.55f),
+                            0.72f to Color(0xFFF59E0B).copy(alpha = glowAlpha),
+                            1.0f to Color(0xFF7C2D12).copy(alpha = glowAlpha * 0.35f)
+                        ),
+                        startY = (horizonScreenY - ch * 0.42f + celestialOffsetY).coerceAtLeast(0f),
+                        endY = (horizonScreenY + ch * 0.18f + celestialOffsetY).coerceAtMost(ch)
+                    ),
+                    topLeft = Offset.Zero,
+                    size = Size(cw, ch)
+                )
+            }
+
+            // PASS 2: Strictly Exclusive Orbital Sun OR Crescent Moon with Sunrise/Sunset & Moonrise/Moonset Twilight Buffer
             val celestialShiftX = -camScreenDx * 0.03f
-            val wrappedSunTime = if (worldTime > 0.85f) worldTime - 1f else worldTime
-            val sunProgress = (wrappedSunTime + 0.05f) / 0.60f
-            if (sunProgress > -0.05f && sunProgress < 1.05f) {
-                val sunElev = sin(clamp01(sunProgress) * PI.toFloat())
-                val sunEdgeAlpha = smoothstep(-0.02f, 0.08f, sunProgress) * (1f - smoothstep(0.92f, 1.02f, sunProgress))
-                val sunAlpha = sunEdgeAlpha * overworldMix * (0.25f + 0.75f * dayMix)
-                val sunX = (cw * (0.12f + clamp01(sunProgress) * 0.76f) + celestialShiftX).coerceIn(-cw * 0.2f, cw * 1.2f)
-                val sunY = horizonScreenY - ch * (0.04f + sunElev * 0.42f) + celestialOffsetY
-                val horizonWarmth = 1f - smoothstep(0.05f, 0.48f, sunElev)
-                for (biome in activeBiomes) {
-                    val bw = biomeWeights[biome] ?: 0f
-                    val daySpec = SPECS[biome]?.day ?: continue
-                    val daySky = getOrBuildSky(context, daySpec) ?: continue
-                    drawCelestial(
-                        daySky, sunX, sunY, layerScale * 0.94f, sunAlpha * bw,
-                        daySpec.glowCoreRgb, daySpec.glowOuterRgb, daySpec.glowIntensity, horizonWarmth
-                    )
+            when {
+                normTime in 0.04f..0.46f -> {
+                    val sunProgress = ((normTime - 0.04f) / 0.42f).coerceIn(0f, 1f)
+                    val sunElev = sin(sunProgress * PI.toFloat())
+                    val sunEdgeAlpha = smoothstep(0.0f, 0.11f, sunProgress) * (1f - smoothstep(0.89f, 1.0f, sunProgress))
+                    val sunAlpha = sunEdgeAlpha * overworldMix
+                    val sunX = (cw * (0.12f + sunProgress * 0.76f) + celestialShiftX).coerceIn(-cw * 0.2f, cw * 1.2f)
+                    val sunY = horizonScreenY + ch * (0.06f - sunElev * 0.50f) + celestialOffsetY
+                    val horizonWarmth = 1f - smoothstep(0.05f, 0.52f, sunElev)
+                    for (biome in activeBiomes) {
+                        val bw = biomeWeights[biome] ?: 0f
+                        val daySpec = SPECS[biome]?.day ?: continue
+                        val daySky = getOrBuildSky(context, daySpec) ?: continue
+                        drawCelestial(
+                            daySky, sunX, sunY, layerScale * 0.94f, sunAlpha * bw,
+                            daySpec.glowCoreRgb, daySpec.glowOuterRgb, daySpec.glowIntensity, horizonWarmth
+                        )
+                    }
+                }
+                normTime in 0.54f..0.96f -> {
+                    val moonProgress = ((normTime - 0.54f) / 0.42f).coerceIn(0f, 1f)
+                    val moonElev = sin(moonProgress * PI.toFloat())
+                    val moonEdgeAlpha = smoothstep(0.0f, 0.11f, moonProgress) * (1f - smoothstep(0.89f, 1.0f, moonProgress))
+                    val moonAlpha = moonEdgeAlpha * overworldMix
+                    val moonX = (cw * (0.14f + moonProgress * 0.72f) + celestialShiftX).coerceIn(-cw * 0.2f, cw * 1.2f)
+                    val moonY = horizonScreenY + ch * (0.06f - moonElev * 0.48f) + celestialOffsetY
+                    for (biome in activeBiomes) {
+                        val bw = biomeWeights[biome] ?: 0f
+                        val nightSpec = SPECS[biome]?.twilight ?: continue
+                        val nightSky = getOrBuildSky(context, nightSpec) ?: continue
+                        drawCelestial(
+                            nightSky, moonX, moonY, layerScale * 0.94f, moonAlpha * bw,
+                            nightSpec.glowCoreRgb, nightSpec.glowOuterRgb, nightSpec.glowIntensity, 0f
+                        )
+                    }
                 }
             }
 
-            val wrappedMoonTime = if (worldTime < 0.15f) worldTime + 1f else worldTime
-            val moonProgress = (wrappedMoonTime - 0.45f) / 0.60f
-            if (moonProgress > -0.05f && moonProgress < 1.05f) {
-                val moonElev = sin(clamp01(moonProgress) * PI.toFloat())
-                val moonEdgeAlpha = smoothstep(-0.02f, 0.08f, moonProgress) * (1f - smoothstep(0.92f, 1.02f, moonProgress))
-                val moonAlpha = moonEdgeAlpha * overworldMix * (0.20f + 0.80f * twilightMix)
-                val moonX = (cw * (0.14f + clamp01(moonProgress) * 0.72f) + celestialShiftX).coerceIn(-cw * 0.2f, cw * 1.2f)
-                val moonY = horizonScreenY - ch * (0.05f + moonElev * 0.40f) + celestialOffsetY
-                for (biome in activeBiomes) {
-                    val bw = biomeWeights[biome] ?: 0f
-                    val nightSpec = SPECS[biome]?.twilight ?: continue
-                    val nightSky = getOrBuildSky(context, nightSpec) ?: continue
-                    drawCelestial(
-                        nightSky, moonX, moonY, layerScale * 0.94f, moonAlpha * bw,
-                        nightSpec.glowCoreRgb, nightSpec.glowOuterRgb, nightSpec.glowIntensity, 0f
-                    )
-                }
-            }
-
-            // PASS 2B: Snow Twilight Aurora Veil
+            // PASS 2B: Snow Night Aurora Veil
             val snowWeight = biomeWeights[ParallaxBiomeKey.SNOW] ?: 0f
             if (snowWeight > 0.005f && twilightMix > 0.005f) {
                 val snowSpec = SPECS[ParallaxBiomeKey.SNOW]?.twilight
@@ -1231,17 +1397,28 @@ object ParallaxBackgroundEngine {
             }
 
             // PASS 3: Layer 02 Far Mountains / Mesas / Highland Ridges (speedX = 0.26f, speedY = 0.30f)
+            // Uses full-opacity foundation + crossfaded night overlay so solid mountains never ghost during dawn/dusk
             for (biome in activeBiomes) {
                 val bw = (biomeWeights[biome] ?: 0f) * overworldMix
                 val spec = SPECS[biome] ?: continue
-                if (dayMix > 0.004f) {
-                    getOrBuildLayer(context, spec.day.farPath)?.let { dayFar ->
-                        drawOverworldTerrainLayer(dayFar, 0.26f, farY, bw * dayMix)
+                when {
+                    dayMix >= 0.996f -> {
+                        getOrBuildLayer(context, spec.day.farPath)?.let { dayFar ->
+                            drawOverworldTerrainLayer(dayFar, 0.26f, farY, bw)
+                        }
                     }
-                }
-                if (twilightMix > 0.004f) {
-                    getOrBuildLayer(context, spec.twilight.farPath)?.let { nightFar ->
-                        drawOverworldTerrainLayer(nightFar, 0.26f, farY, bw * twilightMix)
+                    twilightMix >= 0.996f -> {
+                        getOrBuildLayer(context, spec.twilight.farPath)?.let { nightFar ->
+                            drawOverworldTerrainLayer(nightFar, 0.26f, farY, bw)
+                        }
+                    }
+                    else -> {
+                        getOrBuildLayer(context, spec.day.farPath)?.let { dayFar ->
+                            drawOverworldTerrainLayer(dayFar, 0.26f, farY, bw)
+                        }
+                        getOrBuildLayer(context, spec.twilight.farPath)?.let { nightFar ->
+                            drawOverworldTerrainLayer(nightFar, 0.26f, farY, bw * twilightMix)
+                        }
                     }
                 }
             }
@@ -1250,16 +1427,43 @@ object ParallaxBackgroundEngine {
             for (biome in activeBiomes) {
                 val bw = (biomeWeights[biome] ?: 0f) * overworldMix
                 val spec = SPECS[biome] ?: continue
-                if (dayMix > 0.004f) {
-                    getOrBuildLayer(context, spec.day.midPath)?.let { dayMid ->
-                        drawOverworldTerrainLayer(dayMid, 0.50f, midY, bw * dayMix)
+                when {
+                    dayMix >= 0.996f -> {
+                        getOrBuildLayer(context, spec.day.midPath)?.let { dayMid ->
+                            drawOverworldTerrainLayer(dayMid, 0.50f, midY, bw)
+                        }
+                    }
+                    twilightMix >= 0.996f -> {
+                        getOrBuildLayer(context, spec.twilight.midPath)?.let { nightMid ->
+                            drawOverworldTerrainLayer(nightMid, 0.50f, midY, bw)
+                        }
+                    }
+                    else -> {
+                        getOrBuildLayer(context, spec.day.midPath)?.let { dayMid ->
+                            drawOverworldTerrainLayer(dayMid, 0.50f, midY, bw)
+                        }
+                        getOrBuildLayer(context, spec.twilight.midPath)?.let { nightMid ->
+                            drawOverworldTerrainLayer(nightMid, 0.50f, midY, bw * twilightMix)
+                        }
                     }
                 }
-                if (twilightMix > 0.004f) {
-                    getOrBuildLayer(context, spec.twilight.midPath)?.let { nightMid ->
-                        drawOverworldTerrainLayer(nightMid, 0.50f, midY, bw * twilightMix)
-                    }
-                }
+            }
+
+            // Deep Night Nocturnal Ambient Veil over distant mountain & hill silhouettes so background matches deep dark night surface
+            if (deepNightVeilAlpha > 0.005f) {
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color(0xFF050814).copy(alpha = deepNightVeilAlpha * 0.22f),
+                            0.38f to Color(0xFF050814).copy(alpha = deepNightVeilAlpha * 0.65f),
+                            1.0f to Color(0xFF040711).copy(alpha = deepNightVeilAlpha)
+                        ),
+                        startY = 0f,
+                        endY = ch
+                    ),
+                    topLeft = Offset.Zero,
+                    size = Size(cw, ch)
+                )
             }
         }
 

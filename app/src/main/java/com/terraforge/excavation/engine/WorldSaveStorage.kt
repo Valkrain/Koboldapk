@@ -231,14 +231,10 @@ object WorldSaveStorage {
                     w
                 }
 
-                // Ensure 1-tile perimeter bedrock frame & edge portal reservations are intact
+                // Ensure 1-tile perimeter bedrock frame & flush side-facing edge portal monoliths are intact
                 WorldParityEngine.stampWorldBorderFrame(world, convertLegacyInnerBedrock = false)
-                if (meta.edgePortals.isNotEmpty()) {
-                    world.edgePortals.clear()
-                    world.edgePortals.addAll(meta.edgePortals)
-                } else {
-                    WorldParityEngine.buildMapEdgePortalReservations(world)
-                }
+                WorldParityEngine.buildMapEdgePortalReservations(world)
+                WorldEngine.upgradeLegacyNaturalTrees(world)
                 world.markAllChunksDirty()
                 return world to meta
             } catch (_: Exception) {
@@ -319,6 +315,7 @@ object WorldSaveStorage {
             // Upgrade legacy 4-row bedrock floor into 1-tile 4-edge perimeter border frame
             WorldParityEngine.stampWorldBorderFrame(w, convertLegacyInnerBedrock = true)
             WorldParityEngine.buildMapEdgePortalReservations(w)
+            WorldEngine.upgradeLegacyNaturalTrees(w)
             w.markAllChunksDirty()
 
             val migratedMeta = WorldSaveMetadata(
